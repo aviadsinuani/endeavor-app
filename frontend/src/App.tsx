@@ -1,0 +1,406 @@
+import { useCallback, useEffect, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Toaster, toast } from "sonner";
+import { useLocation, useSearch } from "wouter";
+import {
+  CalendarDays,
+  Columns2,
+  ListTree,
+  LogOut,
+  UserRound,
+} from "lucide-react";
+import { AUTH_REQUIRED_EVENT, authApi } from "./api";
+import { GrayFogBackground } from "./components/GrayFogBackground";
+import { TodoPanel } from "./components/TodoPanel";
+import { CalendarPanel } from "./components/CalendarPanel";
+import { LoginScreen } from "./components/LoginScreen";
+import { AccountPanel } from "./components/AccountPanel";
+import { CrimsonStar } from "./components/ui/CrimsonStar";
+import { useMediaQuery } from "./hooks/useMediaQuery";
+import type { AuthMeResponse, User } from "./types";
+
+type AppTab = "lists" | "calendar" | "account";
+type DesktopLayout = "split" | "lists" | "calendar" | "account";
+
+const CALENDAR_OAUTH_ERROR_MESSAGES: Record<string, string> = {
+  access_denied: "Google Calendar access was cancelled.",
+  oauth_denied: "Google Calendar authorization was denied.",
+  invalid_oauth_state:
+    "Calendar authorization expired or failed verification. Please try connecting again.",
+  token_exchange_failed:
+    "Could not complete Google Calendar connection. Please try again.",
+  session_required:
+    "Please sign in to Endeavor before connecting Google Calendar.",
+};
+
+function parseNavParams(search: string): { tab: AppTab; listId: number | null } {
+  const params = new URLSearchParams(search);
+  const rawTab = params.get("tab");
+  const tab: AppTab =
+    rawTab === "calendar" || rawTab === "account" || rawTab === "lists"
+      ? rawTab
+      : "lists";
+  const rawList = params.get("list");
+  const parsed = rawList ? Number.parseInt(rawList, 10) : NaN;
+  const listId = Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+  return { tab, listId };
+}
+
+export default function App() {
+  const queryClient = useQueryClient();
+  const isDesktop = useMediaQuery("(min-width: 1024px)");
+  const [location, setLocation] = useLocation();
+  const search = useSearch();
+  const [desktopLayout, setDesktopLayout] = useState<DesktopLayout>("split");
+
+  const { tab, listId } = parseNavParams(search);
+
+  const navigateParams = useCallback(
+    (
+      next: { tab?: AppTab; listId?: number | null },
+      options?: { replace?: boolean }
+    ) => {
+      const current = parseNavParams(window.location.search);
+      const targetTab = next.tab ?? current.tab;
+      const targetListId =
+        next.listId !== undefined ? next.listId : current.listId;
+
+      if (targetTab === current.tab && targetListId === current.listId) {
+        return;
+      }
+
+      const params = new URLSearchParams(window.location.search);
+      params.set("tab", targetTab);
+      if (targetListId !== null) {
+        params.set("list", String(targetListId));
+      } else {
+        params.delete("list");
+      }
+
+      const query = params.toString();
+      const basePath = location || "/";
+      setLocation(`${basePath}${query ? `?${query}` : ""}`, {
+        replace: options?.replace ?? false,
+      });
+    },
+    [location, setLocation]
+  );
+
+  const setTab = useCallback(
+    (nextTab: AppTab, options?: { replace?: boolean }) => {
+      navigateParams({ tab: nextTab }, options);
+    },
+    [navigateParams]
+  );
+
+  const setListId = useCallback(
+    (nextListId: number | null, options?: { replace?: boolean }) => {
+      navigateParams({ listId: nextListId }, options);
+    },
+    [navigateParams]
+  );
+
+  // Parse and strip ?calendar=connected / ?calendar_error=... once at top level
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const calConnected = params.get("calendar");
+    const calError = params.get("calendar_error");
+    if (!calConnected && !calError) return;
+
+    params.delete("calendar");
+    params.delete("calendar_error");
+    params.set("tab", "calendar");
+    const nextQuery = params.toString();
+    setLocation(`${window.location.pathname}${nextQuery ? `?${nextQuery}` : ""}`, {
+      replace: true,
+    });
+
+    if (calConnected === "connected") {
+      toast.success("Google Calendar connected successfully.");
+      void queryClient.invalidateQueries({ queryKey: ["calendar"] });
+    } else if (calError) {
+      toast.error(
+        CALENDAR_OAUTH_ERROR_MESSAGES[calError] ??
+          "Google Calendar authorization did not complete. Please try again."
+      );
+    }
+  }, [queryClient, setLocation]);
+
+  const authQuery = useQuery({
+    queryKey: ["auth", "me"],
+    queryFn: ({ signal }) => authApi.me(signal),
+    retry: false,
+    staleTime: 60_000,
+  });
+
+  useEffect(() => {
+    const onUnauthorized = () => {
+      queryClient.clear();
+      queryClient.setQueryData<AuthMeResponse>(["auth", "me"], (prev) => ({
+        authenticated: false,
+        invite_required: prev?.invite_required ?? false,
+        user: null,
+      }));
+    };
+    window.addEventListener(AUTH_REQUIRED_EVENT, onUnauthorized);
+    return () => window.removeEventListener(AUTH_REQUIRED_EVENT, onUnauthorized);
+  }, [queryClient]);
+
+  const logoutMutation = useMutation({
+    mutationFn: () => authApi.logout(),
+    onSettled: (next) => {
+      queryClient.clear();
+      queryClient.setQueryData<AuthMeResponse>(
+        ["auth", "me"],
+        next ?? {
+          authenticated: false,
+          invite_required: authQuery.data?.invite_required ?? false,
+          user: null,
+        }
+      );
+      setLocation("/", { replace: true });
+      setDesktopLayout("split");
+    },
+  });
+
+  function handleUserUpdated(updatedUser: User) {
+    queryClient.setQueryData<AuthMeResponse>(["auth", "me"], (prev) =>
+      prev ? { ...prev, user: updatedUser } : prev
+    );
+  }
+
+  function openAccountView() {
+    setTab("account");
+    setDesktopLayout("account");
+  }
+
+  function selectDesktopLayout(next: DesktopLayout) {
+    setDesktopLayout(next);
+    if (next === "lists" || next === "calendar" || next === "account") {
+      setTab(next);
+    }
+  }
+
+  const auth = authQuery.data;
+  const showLists = isDesktop
+    ? desktopLayout === "split" || desktopLayout === "lists"
+    : tab === "lists";
+  const showCalendar = isDesktop
+    ? desktopLayout === "split" || desktopLayout === "calendar"
+    : tab === "calendar";
+  const showAccount = isDesktop
+    ? desktopLayout === "account"
+    : tab === "account";
+
+  return (
+    <div className="relative min-h-dvh text-ink-parchment">
+      <GrayFogBackground />
+
+      <Toaster
+        theme="dark"
+        position="top-center"
+        toastOptions={{
+          classNames: {
+            toast:
+              "sefirah-card !rounded-2xl !border-ink-silver/20 !text-ink-parchment !text-xs",
+            success: "!border-spirit-sage/55 !text-spirit-sage",
+            error: "!border-crimson-flare/55 !text-crimson-flare",
+            info: "!border-astral-gold/45 !text-ink-parchment",
+          },
+        }}
+      />
+
+      {authQuery.isLoading ? (
+        <div className="relative z-10 flex min-h-dvh items-center justify-center">
+          <div className="sefirah-card flex items-center gap-3 rounded-2xl px-5 py-3 text-sm text-ink-silver">
+            <CrimsonStar size={16} pulse />
+            <span className="font-mystic">Entering Endeavor...</span>
+          </div>
+        </div>
+      ) : !auth?.authenticated || !auth.user ? (
+        <LoginScreen
+          inviteRequired={auth?.invite_required ?? false}
+          onAuthenticated={(nextAuth) => {
+            queryClient.clear();
+            queryClient.setQueryData(["auth", "me"], nextAuth);
+          }}
+        />
+      ) : (
+        <>
+          <div className="relative z-10 mx-auto flex min-h-dvh max-w-7xl flex-col px-4 pb-24 pt-[calc(1rem+env(safe-area-inset-top))] sm:px-6 lg:pb-8 lg:pt-6">
+            {/* Header */}
+            <header className="sefirah-card mb-5 flex items-center justify-between gap-4 rounded-2xl px-4 py-3 sm:px-5">
+              <div className="flex items-center gap-3">
+                <div className="relative flex h-10 w-10 items-center justify-center rounded-xl border border-crimson-flare/40 bg-fog-abyss/90 shadow-[0_0_20px_rgba(185,28,43,0.28)]">
+                  <CrimsonStar size={20} pulse />
+                </div>
+                <div>
+                  <h1 className="font-mystic text-base font-bold tracking-wider text-ink-parchment sm:text-lg">
+                    Endeavor
+                  </h1>
+                  <p className="text-[10px] uppercase tracking-[0.2em] text-ink-ash">
+                    Above the Gray Fog
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {isDesktop && (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => selectDesktopLayout("split")}
+                      className={`inline-flex min-h-10 items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs transition ${
+                        desktopLayout === "split"
+                          ? "crimson-pill-active"
+                          : "crimson-pill"
+                      }`}
+                    >
+                      <Columns2 className="h-3.5 w-3.5" />
+                      Split
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => selectDesktopLayout("lists")}
+                      className={`inline-flex min-h-10 items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs transition ${
+                        desktopLayout === "lists"
+                          ? "crimson-pill-active"
+                          : "crimson-pill"
+                      }`}
+                    >
+                      <ListTree className="h-3.5 w-3.5" />
+                      Lists
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => selectDesktopLayout("calendar")}
+                      className={`inline-flex min-h-10 items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs transition ${
+                        desktopLayout === "calendar"
+                          ? "crimson-pill-active"
+                          : "crimson-pill"
+                      }`}
+                    >
+                      <CalendarDays className="h-3.5 w-3.5" />
+                      Calendar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => selectDesktopLayout("account")}
+                      className={`inline-flex min-h-10 items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs transition ${
+                        desktopLayout === "account"
+                          ? "crimson-pill-active"
+                          : "crimson-pill"
+                      }`}
+                    >
+                      <UserRound className="h-3.5 w-3.5" />
+                      <span className="max-w-[110px] truncate">
+                        {auth.user.display_name}
+                      </span>
+                    </button>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => logoutMutation.mutate()}
+                  disabled={logoutMutation.isPending}
+                  aria-label="Sign out"
+                  title="Sign out"
+                  className="crimson-pill inline-flex min-h-11 items-center gap-1.5 rounded-xl px-3 py-2 text-xs text-ink-silver"
+                >
+                  <LogOut className="h-4 w-4 text-crimson-flare" />
+                  <span className="hidden sm:inline">Sign Out</span>
+                </button>
+              </div>
+            </header>
+
+            {/* Main Content — Single-mounted panels */}
+            <main className="flex-1">
+              <div
+                className={
+                  isDesktop
+                    ? desktopLayout === "split"
+                      ? "grid grid-cols-12 gap-6"
+                      : "mx-auto grid max-w-3xl grid-cols-1 gap-6"
+                    : "block"
+                }
+              >
+                {showLists && (
+                  <div
+                    className={
+                      isDesktop && desktopLayout === "split" ? "col-span-7" : ""
+                    }
+                  >
+                    <TodoPanel parentId={listId} onSelectParent={setListId} />
+                  </div>
+                )}
+
+                {showCalendar && (
+                  <div
+                    className={
+                      isDesktop && desktopLayout === "split" ? "col-span-5" : ""
+                    }
+                  >
+                    <CalendarPanel
+                      timezone={auth.user.timezone || "UTC"}
+                      onOpenAccount={openAccountView}
+                    />
+                  </div>
+                )}
+
+                {showAccount && (
+                  <AccountPanel
+                    user={auth.user}
+                    onUserUpdated={handleUserUpdated}
+                    onSignedOut={() => logoutMutation.mutate()}
+                  />
+                )}
+              </div>
+            </main>
+          </div>
+
+          {/* Mobile Bottom Navigation Bar */}
+          {!isDesktop && (
+            <nav
+              aria-label="Primary navigation"
+              className="fixed inset-x-0 bottom-0 z-20 border-t border-ink-silver/15 bg-fog-abyss/90 px-3 pt-2 pb-[calc(0.6rem+env(safe-area-inset-bottom))] backdrop-blur-xl"
+            >
+              <div className="mx-auto grid max-w-md grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setTab("lists")}
+                  className={`flex min-h-11 items-center justify-center gap-1.5 rounded-2xl py-2.5 text-xs sm:text-sm transition ${
+                    tab === "lists" ? "crimson-pill-active" : "crimson-pill"
+                  }`}
+                >
+                  <ListTree className="h-4 w-4" />
+                  <span>Lists</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTab("calendar")}
+                  className={`flex min-h-11 items-center justify-center gap-1.5 rounded-2xl py-2.5 text-xs sm:text-sm transition ${
+                    tab === "calendar" ? "crimson-pill-active" : "crimson-pill"
+                  }`}
+                >
+                  <CalendarDays className="h-4 w-4" />
+                  <span>Calendar</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTab("account")}
+                  className={`flex min-h-11 items-center justify-center gap-1.5 rounded-2xl py-2.5 text-xs sm:text-sm transition ${
+                    tab === "account" ? "crimson-pill-active" : "crimson-pill"
+                  }`}
+                >
+                  <UserRound className="h-4 w-4" />
+                  <span>Account</span>
+                </button>
+              </div>
+            </nav>
+          )}
+        </>
+      )}
+    </div>
+  );
+}

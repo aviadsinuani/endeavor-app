@@ -1,0 +1,462 @@
+@import "tailwindcss";
+@import "react-day-picker/style.css";
+
+@theme {
+  --font-display: "Cinzel", Georgia, "Times New Roman", serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+
+  --color-fog-abyss: #08090d;
+  --color-fog-slate: #12151e;
+  --color-fog-ash: #1d2230;
+  --color-ink-parchment: #ece7dc;
+  --color-ink-silver: #b6bfce;
+  --color-ink-ash: #7d8699;
+  --color-crimson-deep: #881320;
+  --color-crimson-star: #b91c2b;
+  --color-crimson-flare: #e63946;
+  --color-astral-gold: #c8a96e;
+  --color-spirit-sage: #6ea88b;
+}
+
+:root {
+  color-scheme: dark;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+  background-color: var(--color-fog-abyss);
+  font-family: var(--font-sans);
+  color: var(--color-ink-parchment);
+}
+
+.font-mystic {
+  font-family: var(--font-display);
+  letter-spacing: 0.04em;
+}
+
+/* Multi-plane Sefirah Castle Gray Fog */
+@keyframes fog-drift-a {
+  0% {
+    transform: translate3d(-4%, -2%, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(4%, 3%, 0) scale(1.06);
+  }
+  100% {
+    transform: translate3d(-4%, -2%, 0) scale(1);
+  }
+}
+
+@keyframes fog-drift-b {
+  0% {
+    transform: translate3d(3%, 2%, 0) scale(1.04);
+  }
+  50% {
+    transform: translate3d(-5%, -3%, 0) scale(1);
+  }
+  100% {
+    transform: translate3d(3%, 2%, 0) scale(1.04);
+  }
+}
+
+@keyframes mote-float {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+    opacity: 0.14;
+  }
+  50% {
+    transform: translate3d(10px, -16px, 0);
+    opacity: 0.52;
+  }
+}
+
+@keyframes star-breathe {
+  0%,
+  100% {
+    opacity: 0.85;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.1);
+  }
+}
+
+@keyframes crimson-ripple {
+  0% {
+    transform: scale(0.75);
+    opacity: 0.7;
+  }
+  100% {
+    transform: scale(2.15);
+    opacity: 0;
+  }
+}
+
+@keyframes mist-emerge {
+  0% {
+    opacity: 0;
+    transform: translateY(6px);
+    filter: blur(3px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+    filter: blur(0);
+  }
+}
+
+.fog-base {
+  background: radial-gradient(
+    ellipse 80% 55% at 50% -10%,
+    #232836 0%,
+    #11141c 48%,
+    #08090d 100%
+  );
+}
+
+.fog-bank-a {
+  background: radial-gradient(
+    ellipse 60% 45% at 20% 30%,
+    rgba(182, 192, 210, 0.16),
+    transparent 70%
+  );
+  filter: blur(56px);
+  animation: fog-drift-a 32s ease-in-out infinite;
+  will-change: transform;
+}
+
+.fog-bank-b {
+  background: radial-gradient(
+    ellipse 65% 40% at 82% 70%,
+    rgba(148, 158, 178, 0.13),
+    transparent 72%
+  );
+  filter: blur(64px);
+  animation: fog-drift-b 42s ease-in-out infinite;
+  will-change: transform;
+}
+
+.fog-vignette {
+  background:
+    radial-gradient(
+      ellipse at 50% 105%,
+      rgba(154, 165, 186, 0.12) 0%,
+      transparent 55%
+    ),
+    radial-gradient(
+      circle at 50% 45%,
+      transparent 45%,
+      rgba(5, 6, 9, 0.78) 100%
+    );
+}
+
+.fog-grain {
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.04'/%3E%3C/svg%3E");
+}
+
+.fog-mote {
+  border-radius: 9999px;
+  animation-name: mote-float;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+  will-change: transform, opacity;
+}
+
+.star-breathe {
+  animation: star-breathe 4.5s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.mist-emerge {
+  animation: mist-emerge 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Sefirah Castle translucent glass surfaces (silver rim at rest, crimson on interaction) */
+.sefirah-card {
+  background: linear-gradient(
+    155deg,
+    rgba(28, 32, 43, 0.62) 0%,
+    rgba(14, 17, 24, 0.74) 100%
+  );
+  border: 1px solid rgba(198, 207, 222, 0.13);
+  box-shadow:
+    0 12px 32px rgba(0, 0, 0, 0.5),
+    inset 0 1px 0 rgba(226, 232, 240, 0.11);
+  backdrop-filter: blur(18px) saturate(115%);
+  -webkit-backdrop-filter: blur(18px) saturate(115%);
+  transition:
+    border-color 180ms ease,
+    box-shadow 200ms ease,
+    transform 150ms ease;
+}
+
+.sefirah-card-interactive:hover {
+  border-color: rgba(200, 30, 43, 0.45);
+  box-shadow:
+    0 14px 36px rgba(0, 0, 0, 0.58),
+    0 0 24px rgba(200, 30, 43, 0.14),
+    inset 0 1px 0 rgba(244, 212, 214, 0.18);
+}
+
+.sefirah-card-interactive:active {
+  transform: scale(0.99);
+}
+
+/* Native <dialog> modal backdrop */
+dialog.sefirah-dialog::backdrop {
+  background: rgba(5, 6, 9, 0.72);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+/* Refined Crimson interactive states (warm parchment ink for WCAG AA+ contrast) */
+.crimson-btn {
+  background: linear-gradient(145deg, #c92434 0%, #a31624 58%, #7f101c 100%);
+  color: #f9f3eb;
+  font-weight: 600;
+  border: 1px solid rgba(255, 160, 168, 0.32);
+  box-shadow:
+    0 4px 18px rgba(185, 28, 43, 0.35),
+    inset 0 1px 0 rgba(255, 224, 224, 0.25);
+  transition:
+    transform 150ms ease,
+    box-shadow 180ms ease,
+    filter 180ms ease;
+}
+
+.crimson-btn:hover:not(:disabled) {
+  filter: brightness(1.08);
+  box-shadow:
+    0 6px 24px rgba(230, 57, 70, 0.48),
+    inset 0 1px 0 rgba(255, 235, 235, 0.36);
+}
+
+.crimson-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.crimson-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+
+.crimson-pill {
+  background: rgba(18, 21, 30, 0.62);
+  border: 1px solid rgba(198, 207, 222, 0.14);
+  color: var(--color-ink-silver);
+  transition:
+    border-color 160ms ease,
+    box-shadow 180ms ease,
+    background-color 160ms ease,
+    color 160ms ease;
+}
+
+.crimson-pill:hover:not(:disabled) {
+  border-color: rgba(230, 57, 70, 0.52);
+  box-shadow: 0 0 16px rgba(185, 28, 43, 0.22);
+  color: var(--color-ink-parchment);
+}
+
+.crimson-pill-active {
+  background: linear-gradient(
+    145deg,
+    rgba(185, 28, 43, 0.34),
+    rgba(127, 16, 28, 0.48)
+  );
+  border: 1px solid rgba(230, 57, 70, 0.65);
+  color: #f9f3eb;
+  font-weight: 600;
+  box-shadow:
+    0 0 18px rgba(217, 38, 56, 0.28),
+    inset 0 1px 0 rgba(255, 200, 204, 0.2);
+}
+
+.crimson-input {
+  background: rgba(10, 12, 18, 0.72);
+  border: 1px solid rgba(198, 207, 222, 0.16);
+  color: var(--color-ink-parchment);
+  box-shadow: inset 0 1px 4px rgba(0, 0, 0, 0.42);
+  transition:
+    border-color 160ms ease,
+    box-shadow 180ms ease;
+}
+
+.crimson-input::placeholder {
+  color: var(--color-ink-ash);
+}
+
+.crimson-input:focus {
+  outline: none;
+  border-color: rgba(230, 57, 70, 0.78);
+  box-shadow:
+    0 0 0 3px rgba(217, 38, 56, 0.16),
+    0 0 16px rgba(217, 38, 56, 0.18);
+}
+
+.crimson-checkbox {
+  border: 1.5px solid rgba(198, 207, 222, 0.38);
+  background: rgba(10, 12, 18, 0.85);
+  transition: all 160ms ease;
+}
+
+.crimson-checkbox:hover {
+  border-color: var(--color-crimson-flare);
+  box-shadow: 0 0 12px rgba(230, 57, 70, 0.35);
+}
+
+.crimson-checkbox-checked {
+  background: linear-gradient(145deg, #c92434 0%, #a31624 60%, #7f101c 100%);
+  border-color: rgba(255, 175, 182, 0.55);
+  color: #f9f3eb;
+  box-shadow: 0 0 14px rgba(230, 57, 70, 0.48);
+}
+
+.crimson-checkbox-checked::after {
+  content: "";
+  position: absolute;
+  inset: -2px;
+  border-radius: 0.45rem;
+  border: 1.5px solid rgba(230, 57, 70, 0.75);
+  pointer-events: none;
+  animation: crimson-ripple 380ms ease-out forwards;
+}
+
+.progress-crimson-fill {
+  background: linear-gradient(90deg, #881320 0%, #b91c2b 65%, #e63946 100%);
+  box-shadow: 0 0 10px rgba(230, 57, 70, 0.45);
+  position: relative;
+}
+
+.progress-crimson-fill::after {
+  content: "";
+  position: absolute;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  border-radius: 9999px;
+  background: #f9d6da;
+  box-shadow: 0 0 8px #e63946;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fog-bank-a,
+  .fog-bank-b,
+  .fog-mote,
+  .star-breathe,
+  .mist-emerge,
+  .crimson-checkbox-checked::after {
+    animation: none;
+  }
+}
+
+/* React DayPicker v9 — Sefirah Castle & Crimson Star Theme */
+.endeavor-calendar .rdp-root {
+  --rdp-accent-color: #b91c2b;
+  --rdp-accent-background-color: rgba(185, 28, 43, 0.22);
+  --rdp-day-height: 2.75rem;
+  --rdp-day-width: 2.75rem;
+  --rdp-day_button-height: 2.5rem;
+  --rdp-day_button-width: 2.5rem;
+  --rdp-day_button-border-radius: 9999px;
+  --rdp-today-color: #e63946;
+  width: 100%;
+  margin: 0 auto;
+  color: var(--color-ink-parchment);
+}
+
+.endeavor-calendar .rdp-months,
+.endeavor-calendar .rdp-month,
+.endeavor-calendar .rdp-month_grid {
+  width: 100%;
+}
+
+.endeavor-calendar .rdp-month_caption {
+  font-family: var(--font-display);
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  color: var(--color-ink-parchment);
+}
+
+.endeavor-calendar .rdp-weekday {
+  color: var(--color-ink-silver);
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.endeavor-calendar .rdp-button_previous,
+.endeavor-calendar .rdp-button_next {
+  border-radius: 9999px;
+  border: 1px solid rgba(198, 207, 222, 0.16);
+  background: rgba(14, 17, 24, 0.8);
+  color: var(--color-crimson-flare);
+  transition: all 160ms ease;
+}
+
+.endeavor-calendar .rdp-button_previous:hover,
+.endeavor-calendar .rdp-button_next:hover {
+  border-color: rgba(230, 57, 70, 0.65);
+  box-shadow: 0 0 14px rgba(185, 28, 43, 0.35);
+}
+
+.endeavor-calendar .rdp-day_button {
+  margin: 0 auto;
+  border: 1px solid transparent;
+  font-variant-numeric: tabular-nums;
+  transition: all 150ms ease;
+}
+
+.endeavor-calendar .rdp-day_button:hover {
+  border-color: rgba(230, 57, 70, 0.45);
+  background: rgba(185, 28, 43, 0.14);
+}
+
+.endeavor-calendar .rdp-today:not(.rdp-selected) .rdp-day_button {
+  border-color: rgba(200, 169, 110, 0.7);
+  color: var(--color-astral-gold);
+  font-weight: 700;
+}
+
+.endeavor-calendar .rdp-selected .rdp-day_button {
+  background: linear-gradient(145deg, #c92434 0%, #b91c2b 58%, #881320 100%);
+  color: #f9f3eb;
+  font-weight: 700;
+  border-color: rgba(255, 175, 182, 0.55);
+  box-shadow:
+    0 0 18px rgba(185, 28, 43, 0.55),
+    inset 0 1px 0 rgba(255, 224, 224, 0.25);
+}
+
+.endeavor-calendar .rdp-has-event:not(.rdp-selected) .rdp-day_button {
+  position: relative;
+  border-color: rgba(230, 57, 70, 0.3);
+  background: radial-gradient(
+    circle,
+    rgba(185, 28, 43, 0.22) 0%,
+    rgba(185, 28, 43, 0.04) 72%
+  );
+}
+
+.endeavor-calendar .rdp-has-event .rdp-day_button::after {
+  content: "";
+  position: absolute;
+  bottom: 4px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  background: var(--color-crimson-flare);
+  box-shadow: 0 0 6px var(--color-crimson-flare);
+}
+
+.endeavor-calendar .rdp-selected.rdp-has-event .rdp-day_button::after {
+  background: #f9f3eb;
+  box-shadow: none;
+}
