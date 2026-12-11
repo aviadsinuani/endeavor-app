@@ -1,0 +1,381 @@
+# Endeavor — Engineering & UI/UX Improvement Plan
+
+This document is an actionable implementation blueprint derived from a full-stack audit of `endeavor-app` (FastAPI + SQLModel + Alembic backend; React 19 + Vite + TypeScript + Tailwind v4 PWA frontend).
+
+Execute the phases in order so structural bugs, security issues, and data-layer changes are resolved before the UI/UX overhaul.
+
+---
+
+## Global Guardrails
+
+- **Never modify, log, or commit local secret/runtime files:** `backend/credentials.json`, `backend/.session_secret`, `backend/endeavor.db`, `.env.local`, `.neon`.
+- **Dual-database compatibility:** Every SQLModel/Alembic change must work on both **SQLite** (local dev) and **PostgreSQL/Neon** (`psycopg3`). Use `op.batch_alter_table(...)` in Alembic migrations for SQLite compatibility.
+- **No breaking API surprises:** Keep existing API routes backward-compatible unless both backend and `frontend/src/api.ts` are updated together.
+- **Verify after every phase:**
+  - Backend: verify Python imports, Alembic upgrade (`python -m app.migrations`), and API behavior.
+  - Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero TypeScript or Vite errors.
+
+---
+
+## Phase 1: Backend Architecture, Refactoring & Security Hardening
+
+### 1.1 Dependencies & Configuration
+- [x] **Declare all direct dependencies in `backend/requirements.txt`:**
+  - Explicitly add `cryptography` (used in `backend/app/auth.py`) and `requests` (used in `backend/app/google_calendar.py`).
+  - Add `pydantic-settings` and `pydantic[email]` (for `EmailStr`).
+  - Add `slowapi` (or lightweight rate-limiting middleware) for auth endpoint throttling.
+- [x] **Refactor `backend/app/config.py` with `pydantic-settings`:**
+  - Replace manual `os.getenv(...)` parsing, string splitting, and `int(...)` casting with a typed `Settings(BaseSettings)` class using `SecretStr` for `SESSION_SECRET` and `TOKEN_ENCRYPTION_KEY`.
+  - Remove module-import-time disk writes (`_load_or_create_session_secret()` writing `backend/.session_secret` at import time); load or initialize local dev fallback cleanly during app startup/settings resolution.
+  - Add an `AUTO_MIGRATE: bool = True` (dev default; set `AUTO_MIGRATE=false` in `Dockerfile` since `Dockerfile` already runs `python -m app.migrations` before Uvicorn) so multi-worker production boots do not race on Alembic DDL locks.
+- [x] **Tighten `.gitignore` and `.dockerignore`:**
+  - Ignore `backend/.env*` with `!backend/.env.example` so `backend/.env.local` or `backend/.env.production` cannot be accidentally committed.
+
+### 1.2 Schema Separation, Validation & Database Migration
+- [x] **Split `backend/app/models.py` into ORM models and API schemas:**
+  - Keep SQLModel table models (`User`, `TodoNode`, `OAuthToken`) in `backend/app/models.py` and move all request/response DTOs into `backend/app/schemas.py`.
+- [x] **Replace custom validation boilerplate with standard validators:**
+  - Replace `_EMAIL_RE` in `backend/app/routers/auth.py` with Pydantic `EmailStr` on `AuthRegisterRequest` and `AuthLoginRequest`.
+  - Validate `timezone` on `AuthRegisterRequest` and `AccountProfileUpdate` against Python's stdlib `zoneinfo.available_timezones()`.
+  - Validate `start` and `end` on `CalendarEventPayload` and `CalendarEventUpdate` (valid `YYYY-MM-DD` when `all_day=True`, valid ISO-8601 datetime with timezone offset/Z when `all_day=False`).
+  - Remove duplicated `_serialize_user()` functions in `backend/app/routers/auth.py` and `backend/app/routers/account.py`; return `User` directly against `response_model=UserRead` or use `UserRead.model_validate(user, from_attributes=True)`.
+- [x] **Create Alembic migration `0004_session_version_and_tz_timestamps.py`:**
+  - Add `token_version: int = Field(default=1, nullable=False)` (`server_default="1"`) to `users` table for session revocation.
+  - Ensure `DateTime(timezone=True)` is used on `users.created_at` and `oauthtoken.updated_at` (compatible with both SQLite and PostgreSQL).
+
+### 1.3 Security Hardening
+- [x] **Implement revocable sessions via `token_version` (`backend/app/auth.py`, `backend/app/routers/account.py`):**
+  - Embed `"tv": user.token_version` alongside `"uid": user.id` in `create_session_token(user)`.
+  - In `get_optional_user`, verify that `payload.get("tv") == user.token_version`; otherwise treat the session as invalid.
+  - Increment `current_user.token_version += 1` inside `POST /api/account/password` and reissue the session cookie on the current response so other devices are immediately signed out.
+- [x] **Eliminate login email-enumeration timing oracle & add rate limiting (`backend/app/routers/auth.py`, `backend/app/routers/account.py`):**
+  - When `user is None` in `auth_login`, run a dummy Argon2 `verify_password(payload.password, DUMMY_PASSWORD_HASH)` so invalid emails take the same time as invalid passwords.
+  - Add rate limiting on `POST /api/auth/login`, `POST /api/auth/register`, and `DELETE /api/account`.
+  - Catch `sqlalchemy.exc.IntegrityError` on `auth_register` commit, roll back, and return `409 Conflict` instead of `500`.
+- [x] **Remove automatic orphan-node claiming during open signup (`backend/app/routers/auth.py`):**
+  - Remove lines 101–109 that assign all `TodoNode.user_id IS NULL` rows to the first registrant (security risk if `INVITE_CODE` is unset). If legacy claiming is still desired, provide an explicit CLI helper command instead.
+- [x] **Revoke upstream Google OAuth token on account deletion (`backend/app/routers/account.py`):**
+  - Call `disconnect_calendar(session, current_user.id)` before deleting the user in `DELETE /api/account` so refresh tokens are revoked with Google.
+- [x] **Harden OAuth callback & proxy/CORS config (`backend/app/routers/calendar.py`, `backend/app/main.py`, `Dockerfile`, `scripts/run-backend.mjs`):**
+  - In `calendar_auth_callback`, never pass raw `str(exc)` into `?calendar_error=...`. Log the exception server-side and redirect with a safe error code (e.g., `token_exchange_failed`, `session_expired`).
+  - Use `Depends(get_optional_user)` in `calendar_auth_callback`; if `current_user is None`, redirect cleanly to `_frontend_redirect({"calendar_error": "session_required"})` instead of returning raw JSON `401`.
+  - Replace wildcard `allow_methods=["*"]` and `allow_headers=["*"]` in `CORSMiddleware` with explicit methods (`["GET", "POST", "PATCH", "DELETE", "OPTIONS"]`) and headers (`["Content-Type", "Authorization", "X-Requested-With"]`).
+  - Make `--forwarded-allow-ips` configurable via env var (`FORWARDED_ALLOW_IPS`, default `127.0.0.1` locally and configurable in Docker/cloud).
+
+### 1.4 Clean Service Layer & Calendar / Todo Backend Fixes
+- [x] **Inject `Session` into `backend/app/google_calendar.py`:**
+  - Pass `session: Session` from FastAPI `Depends(get_session)` into `save_credentials`, `disconnect_calendar`, `load_credentials`, `get_calendar_status`, and `get_calendar_service` instead of creating `Session(engine)` internally.
+- [x] **Prevent concurrent OAuth token refresh races (`backend/app/google_calendar.py`):**
+  - Protect per-user token refresh + DB persistence with a per-user `threading.Lock` (or DB row lock `with_for_update()` on Postgres) so simultaneous requests with an expired token do not race to refresh and overwrite each other.
+  - Add a reasonable timeout/guard around `InstalledAppFlow.run_local_server()` (e.g., `timeout_seconds=120`) so abandoned desktop OAuth flows do not leak worker threads.
+- [x] **Fix Google Calendar `list_events` & `update_event` (`backend/app/routers/calendar.py`):**
+  - Follow `nextPageToken` in `list_events` (up to a sensible safety cap) so users with >250 events in a range aren't silently truncated.
+  - Switch `update_event` from read-modify-write (`events().get` + `events().update`) to Google's native `events().patch(...)` to avoid overwriting concurrent edits made in Google Calendar.
+  - When `all_day` changes in `update_event`, require or convert both `start` and `end` consistently so Google never receives a mismatched `{date}` + `{dateTime}` pair.
+- [x] **Centralize Google error mapping (`backend/app/main.py` & `backend/app/routers/calendar.py`):**
+  - Register FastAPI `@app.exception_handler` handlers for `GoogleCalendarNotConfiguredError`, `GoogleCalendarNotAuthenticatedError`, and `googleapiclient.errors.HttpError`, removing repetitive `try/except` wrappers across `routers/calendar.py`.
+- [x] **Extract `backend/app/services/todo_service.py` & fix todo edge cases (`backend/app/routers/todos.py`, `backend/app/routers/account.py`):**
+  - Move tree indexing, descendant stats calculation, cycle detection, and recursive export building into `services/todo_service.py` so `todos.py` and `account.py` share one implementation.
+  - Replace all production `assert current_user.id is not None` / `assert node.id is not None` statements with proper helper guards or non-optional types.
+  - In `PATCH /api/todos/{node_id}`, ignore or reject `is_completed=True` when `node.is_list` is `True` (consistent with `POST`).
+  - Avoid redundant full-table reloads in `POST /api/todos` (a newly created node has `0` children/descendants) and double reloads in `PATCH /api/todos/{node_id}`.
+
+---
+
+## Phase 2: Frontend Architecture, State Management & Bug Fixes
+
+### 2.1 Eliminate Double-Mounted Panels & Handle OAuth Redirects Properly
+- [x] **Fix dual mobile/desktop mounting in `frontend/src/App.tsx`:**
+  - Currently `App.tsx` renders `<div className="lg:hidden">` and `<div className="hidden lg:grid">` simultaneously, mounting two live instances of `TodoPanel` and `CalendarPanel` at once (firing duplicate API calls and causing state divergence).
+  - Add a `useMediaQuery("(min-width: 1024px)")` hook (or render a single panel instance per view) so only one `TodoPanel` and one `CalendarPanel` mount at any time.
+- [x] **Move `?calendar=connected` / `?calendar_error=...` handling to `frontend/src/App.tsx`:**
+  - Parse and strip `calendar` and `calendar_error` query parameters once at the top level in `App.tsx`.
+  - Automatically switch to the Calendar tab (or show a top-level dismissible toast/banner with human-readable error mapping) so mobile users always see OAuth feedback.
+
+### 2.2 Data Fetching, Race Conditions & URL Navigation
+- [x] **Adopt `@tanstack/react-query` (recommended) or implement `AbortController` + request guards:**
+  - Install `@tanstack/react-query` and wrap `<App />` in `QueryClientProvider`.
+  - Deduplicate `calendarStatus` across `CalendarPanel` and `AccountPanel`.
+  - Prevent stale-response overwrites when rapidly drilling into nested lists (`TodoPanel`) or paging months (`CalendarPanel`).
+  - Implement **optimistic updates** with rollback on error for task checkbox toggling (`handleToggleTask`) and guard against rapid double-taps / double-submits on inline edits.
+- [x] **Sync navigation state with URL search params (`?tab=lists&list=12`):**
+  - Persist `parentId` and active tab in the URL via `history.pushState` / `popstate` (or lightweight router) so:
+    1. Pressing the mobile **Back** button goes up one list level instead of closing the PWA.
+    2. Switching `Lists -> Calendar -> Lists` on mobile preserves the user's current nested list.
+- [x] **Graceful `404` recovery in `TodoPanel`:**
+  - If `GET /api/todos?parent_id=X` returns `404` (e.g., list deleted on another device), automatically reset `parentId` to `null` and show a subtle notice.
+- [x] **Fix `accountApi.downloadExport()` auth handling (`frontend/src/api.ts`):**
+  - Check for `response.status === 401 && response.headers.get("X-App-Auth-Required") === "1"` and dispatch `AUTH_REQUIRED_EVENT` consistently with `request()`.
+
+### 2.3 Calendar Bug Fixes (`frontend/src/components/CalendarPanel.tsx`)
+- [x] **Fix multi-day event display & editing:**
+  - Expand multi-day events across every day they span (`start` through exclusive `end` for all-day events, or inclusive end day for timed events) so `eventDates` dots and `dayEvents` list show the event on *every* active day, not just Day 1.
+  - Add an optional `endDate` field to `EventFormState` so editing a multi-day event preserves (and allows changing) its duration instead of truncating it to 1 day.
+- [x] **Respect `user.timezone` preference:**
+  - Pass `user.timezone` from `App.tsx` into `CalendarPanel`.
+  - Format event times and construct ISO payloads respecting `user.timezone` (e.g., using `Intl.DateTimeFormat` or `@date-fns/tz`).
+  - Validate end time vs. start time explicitly instead of silently clamping cross-midnight times (`23:00`–`01:00`) to `start + 1h`.
+
+### 2.4 Component Modularity & Missing UX
+- [x] **Decompose monolithic panels into focused components:**
+  - `frontend/src/components/todos/`: `TodoBreadcrumbs.tsx`, `TodoComposer.tsx`, `TodoListCard.tsx`, `TodoTaskRow.tsx`.
+  - `frontend/src/components/calendar/`: `CalendarStatusBanner.tsx`, `CalendarEventForm.tsx`, `CalendarEventCard.tsx`.
+  - `frontend/src/components/account/`: `ProfileCard.tsx`, `IntegrationsCard.tsx`, `SecurityCard.tsx`, `DangerZoneCard.tsx`.
+  - `frontend/src/components/ui/ConfirmDialog.tsx`: Glassmorphic themed modal replacing all native `window.confirm()` calls (`TodoPanel`, `CalendarPanel`, `AccountPanel`).
+- [x] **Allow editing/clearing task `due_date` inline** inside `TodoTaskRow` (already supported by `PATCH /api/todos/{node_id}`).
+
+---
+
+## Phase 3: PWA & Mobile-First Readiness
+
+- [x] **Replace manual `frontend/public/sw.js` with `vite-plugin-pwa`:**
+  - Install `vite-plugin-pwa` as a devDependency and configure it in `frontend/vite.config.ts` with `registerType: "autoUpdate"`.
+  - Automatically precache Vite-hashed JS/CSS/font assets, exclude `/api/` routes from caching (`navigateFallbackDenylist: [/^\/api\//]`), and provide proper SPA offline navigation fallback to `index.html`.
+  - Remove the hand-written `frontend/public/sw.js` and manual registration in `frontend/src/main.tsx` (use `virtual:pwa-register`).
+- [x] **Generate proper raster PWA icons & fix `manifest.json` / `index.html`:**
+  - Generate PNG icons from `frontend/public/icon.svg`:
+    - `public/icons/apple-touch-icon-180.png` (`180x180`, no transparency)
+    - `public/icons/icon-192.png` (`192x192`, `purpose: "any"`)
+    - `public/icons/icon-512.png` (`512x512`, `purpose: "any"`)
+    - `public/icons/icon-512-maskable.png` (`512x512`, full-bleed background with star centered inside the 80% safe zone, `purpose: "maskable"`)
+  - Update `frontend/public/manifest.json` to reference the PNG icons (keeping `icon.svg` as an extra entry if desired) and update `theme_color` / `background_color` to `#08090d`.
+  - Update `frontend/index.html` to point `<link rel="apple-touch-icon">` to `/icons/apple-touch-icon-180.png` and add `<meta name="mobile-web-app-capable" content="yes" />`.
+- [x] **Fix mobile touch targets, iOS zoom & safe areas:**
+  - Add top safe-area inset to the main wrapper in `frontend/src/App.tsx`: `pt-[calc(1rem+env(safe-area-inset-top))]`.
+  - Expand all mobile interactive controls (task checkboxes, rename/delete/external-link icon buttons) to at least **44×44px** tap targets (e.g., wrapping visual 20px checkboxes inside an `h-11 w-11 -m-2.5 flex items-center justify-center` button).
+  - Use `text-base sm:text-sm` (`16px` on mobile) on all `<input>`, `<textarea>`, and `<select>` elements to prevent iOS Safari auto-zoom on focus.
+  - Remove `background-attachment: fixed` from `frontend/src/index.css` (move the base gradient onto the `fixed inset-0` layer inside `GrayFogBackground.tsx`).
+
+---
+
+## Phase 4: UI/UX Overhaul — "Lord of the Mysteries" & Sefirah Castle Gray Fog
+
+### Design Direction
+Move away from neon-red cyberpunk dark mode toward **Sefirah Castle above the Gray Fog**:
+- **80% cool obsidian/slate/ash mist** (`#08090d` → `#1d2230`)
+- **15% warm parchment & muted silver** typography and hairline borders (`#ece7dc`, `#b6bfce`, `rgba(198,207,222,0.14)`)
+- **5% deep crimson-star focal accents** (`#b91c2b`, `#e63946`) reserved for active states, checkboxes, focus rings, and star indicators—plus subtle **Astral Brass** (`#c8a96e`) for 100% completion / ornamental dividers and **Spirit Sage** (`#6ea88b`) for success/connected notices (eliminating red success text).
+
+### 4.1 Typography (`frontend/index.html`, `frontend/src/index.css`)
+- [x] Load **`Cinzel`** (weights 500, 600, 700) for ceremonial Victorian headers (`Endeavor`, login title, list titles, calendar month caption) and **`Plus Jakarta Sans`** (weights 400, 500, 600, 700) for clean mobile body legibility:
+
+```html
+<!-- frontend/index.html -->
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link
+  href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+  rel="stylesheet"
+/>
+```
+
+- [x] Apply `font-variant-numeric: tabular-nums` on completion percentages, task counters, and calendar event times.
+
+### 4.2 Design Tokens, Layered Gray Fog & Sefirah Frosted Glass (`frontend/src/index.css`, `frontend/src/components/GrayFogBackground.tsx`)
+- [x] Define Tailwind v4 `@theme` tokens and layered fog/glass primitives in `frontend/src/index.css`:
+
+```css
+@theme {
+  --font-display: "Cinzel", Georgia, "Times New Roman", serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+
+  --color-fog-abyss: #08090d;
+  --color-fog-slate: #12151e;
+  --color-fog-ash: #1d2230;
+  --color-ink-parchment: #ece7dc;
+  --color-ink-silver: #b6bfce;
+  --color-ink-ash: #7d8699;
+  --color-crimson-deep: #881320;
+  --color-crimson-star: #b91c2b;
+  --color-crimson-flare: #e63946;
+  --color-astral-gold: #c8a96e;
+  --color-spirit-sage: #6ea88b;
+}
+
+.font-mystic {
+  font-family: var(--font-display);
+  letter-spacing: 0.04em;
+}
+
+/* Multi-plane Gray Fog */
+.fog-base {
+  background: radial-gradient(ellipse 80% 55% at 50% -10%, #232836 0%, #11141c 48%, #08090d 100%);
+}
+
+.fog-bank-a {
+  background: radial-gradient(ellipse 60% 45% at 20% 30%, rgba(182, 192, 210, 0.16), transparent 70%);
+  filter: blur(56px);
+  animation: fog-drift-a 32s ease-in-out infinite;
+  will-change: transform;
+}
+
+.fog-bank-b {
+  background: radial-gradient(ellipse 65% 40% at 82% 70%, rgba(148, 158, 178, 0.13), transparent 72%);
+  filter: blur(64px);
+  animation: fog-drift-b 42s ease-in-out infinite;
+  will-change: transform;
+}
+
+.fog-vignette {
+  background:
+    radial-gradient(ellipse at 50% 105%, rgba(154, 165, 186, 0.12) 0%, transparent 55%),
+    radial-gradient(circle at 50% 45%, transparent 45%, rgba(5, 6, 9, 0.78) 100%);
+}
+
+.fog-grain {
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.04'/%3E%3C/svg%3E");
+}
+
+/* Sefirah Castle translucent glass surfaces (silver rim at rest, crimson on interaction) */
+.sefirah-card {
+  background: linear-gradient(155deg, rgba(28, 32, 43, 0.62) 0%, rgba(14, 17, 24, 0.74) 100%);
+  border: 1px solid rgba(198, 207, 222, 0.13);
+  box-shadow:
+    0 12px 32px rgba(0, 0, 0, 0.5),
+    inset 0 1px 0 rgba(226, 232, 240, 0.11);
+  backdrop-filter: blur(18px) saturate(115%);
+  -webkit-backdrop-filter: blur(18px) saturate(115%);
+  transition: border-color 180ms ease, box-shadow 200ms ease, transform 150ms ease;
+}
+
+.sefirah-card-interactive:hover {
+  border-color: rgba(200, 30, 43, 0.45);
+  box-shadow:
+    0 14px 36px rgba(0, 0, 0, 0.58),
+    0 0 24px rgba(200, 30, 43, 0.14),
+    inset 0 1px 0 rgba(244, 212, 214, 0.18);
+}
+
+/* Refined Crimson interactive states (warm parchment ink for WCAG AA+ contrast) */
+.crimson-btn {
+  background: linear-gradient(145deg, #c92434 0%, #a31624 58%, #7f101c 100%);
+  color: #f9f3eb;
+  font-weight: 600;
+  border: 1px solid rgba(255, 160, 168, 0.32);
+  box-shadow:
+    0 4px 18px rgba(185, 28, 43, 0.35),
+    inset 0 1px 0 rgba(255, 224, 224, 0.25);
+}
+
+.crimson-pill {
+  background: rgba(18, 21, 30, 0.62);
+  border: 1px solid rgba(198, 207, 222, 0.14);
+  color: var(--color-ink-silver);
+}
+
+.crimson-pill-active {
+  background: linear-gradient(145deg, rgba(185, 28, 43, 0.34), rgba(127, 16, 28, 0.48));
+  border: 1px solid rgba(230, 57, 70, 0.65);
+  color: #f9f3eb;
+  font-weight: 600;
+  box-shadow: 0 0 18px rgba(217, 38, 56, 0.28), inset 0 1px 0 rgba(255, 200, 204, 0.2);
+}
+
+.crimson-input {
+  background: rgba(10, 12, 18, 0.72);
+  border: 1px solid rgba(198, 207, 222, 0.16);
+  color: var(--color-ink-parchment);
+}
+
+.crimson-input::placeholder {
+  color: var(--color-ink-ash);
+}
+
+.crimson-input:focus {
+  outline: none;
+  border-color: rgba(230, 57, 70, 0.78);
+  box-shadow: 0 0 0 3px rgba(217, 38, 56, 0.16), 0 0 16px rgba(217, 38, 56, 0.18);
+}
+```
+
+- [x] Update `frontend/src/components/GrayFogBackground.tsx`:
+  - Render `.fog-base`, `.fog-bank-a`, `.fog-bank-b`, `.fog-vignette`, and `.fog-grain`.
+  - Shrink `tsParticles` sizes to `{ min: 1, max: 3 }` (subtle starlight & distant crimson motes instead of large 22px solid circles) with colors `["#cbd5e1", "#94a3b8", "#e63946"]` and soft opacity animation.
+
+### 4.3 Mystical Micro-Interactions & Component Updates
+- [x] **Create `frontend/src/components/ui/CrimsonStar.tsx`:**
+  - Reusable 4-pointed star SVG matching `frontend/public/icon.svg` (`M256 92 L286 226 L420 256 L286 286 L256 420 L226 286 L92 256 L226 226 Z`), supporting `size`, `pulse`, and `variant="crimson" | "gold" | "dim"`.
+  - Use it in `App.tsx` header emblem, `LoginScreen.tsx`, `TodoPanel.tsx` list indicators & empty states, and `CalendarPanel.tsx` status beacon / event items.
+- [x] **Add GPU-only keyframes in `frontend/src/index.css` (all disabled under `@media (prefers-reduced-motion: reduce)`):**
+  - `star-breathe` (`4.5s ease-in-out infinite`) for active list stars and connected calendar indicators.
+  - `crimson-ripple` (`380ms`) on `.crimson-checkbox-checked::after` for satisfying task completion feedback.
+  - `mist-emerge` (`240ms`, opacity + `translateY(6px)` + `blur(3px)` → clear) keyed on `parentId ?? "root"` in `TodoPanel.tsx` when drilling into or out of sub-lists.
+- [x] **Upgrade progress bars & semantic badges:**
+  - In `TodoPanel.tsx`, add a subtle glowing tip on active progress bars and transition the fill to `--color-astral-gold` (`#c8a96e`) when `completion_percent === 100`.
+  - In `AccountPanel.tsx`, style `"Profile saved."`, `"Password updated successfully."`, and `"Connected"` badges using `--color-spirit-sage` (`#6ea88b`) instead of red.
+  - Add ceremonial hairline dividers (`bg-gradient-to-r from-transparent via-slate-400/25 to-transparent` with a tiny centered `<CrimsonStar />`) in `LoginScreen.tsx` and empty states.
+  - Update `DayPicker` styles in `frontend/src/index.css` so selected dates use warm parchment `#f9f3eb` text on deep crimson `#b91c2b`, weekday labels use `--color-ink-silver`, and `.rdp-month_caption` uses `.font-mystic`.
+
+---
+
+## Phase 5: Verification Checklist
+
+- [x] Backend: install updated `requirements.txt`, run `python -m app.migrations` cleanly on SQLite, confirm `/api/health`, auth register/login/logout/password-change (verifying old token is invalidated), todo CRUD (verifying `is_completed` cannot be set on lists), and calendar status/events error handling.
+- [x] Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors and verify generated PWA manifest & service worker in `frontend/dist`.
+- [x] Responsive & visual check: verify single-mounted panels across `< 1024px` and `>= 1024px`, URL back-button navigation through nested lists, 44×44px mobile touch targets, no iOS input zoom (`16px` inputs), top/bottom safe-area padding, and `prefers-reduced-motion` compliance.
+
+
+---
+
+## Phase 6: Lean Code & Library Consolidation Pass
+
+Goal: Strip remaining dead code, reduce bundle bloat, and replace hand-rolled utilities with established packages or native platform APIs.
+
+### 6.1 Backend Trimming & Built-in Simplifications
+- [x] **Remove unused `python-dotenv` from `backend/requirements.txt`:**
+  - `pydantic-settings` reads `.env` natively via `SettingsConfigDict(env_file=...)`; `python-dotenv` has zero imports in `backend/`.
+- [x] **Deduplicate secret resolution & remove 8 unused module constants in `backend/app/config.py`:**
+  - Delete unused constants `CORS_ORIGINS`, `SESSION_COOKIE_NAME`, `SESSION_MAX_AGE_SECONDS`, `GOOGLE_CREDENTIALS_FILE`, `GOOGLE_REDIRECT_URI`, `FRONTEND_URL`, `FRONTEND_DIST_DIR`, and `AUTO_MIGRATE` (keep `DATABASE_URL` only if needed by `database.py`/`migrations.py`/`alembic/env.py`, or switch those to `settings.database_url`).
+  - Merge `init_runtime_secrets()` and `get_session_secret()` into a single clean helper (e.g., `get_session_secret(persist_if_missing: bool = False)`).
+- [x] **Cache serializers & lazy-compute `DUMMY_PASSWORD_HASH` in `backend/app/auth.py`:**
+  - Cache `_get_session_serializer()`, `_get_oauth_serializer()`, and `_get_fernet()` with `@functools.lru_cache(maxsize=1)` (clearing/initializing once after `init_runtime_secrets()` on startup) instead of re-hashing SHA-256 and constructing `Fernet` / `URLSafeTimedSerializer` on every request.
+  - Lazy-compute `get_dummy_password_hash()` via `@functools.lru_cache(maxsize=1)` (or a static precomputed Argon2id hash string) so module imports don't run Argon2 synchronously.
+- [x] **Use Pydantic v2 built-in string stripping & datetime types (`backend/app/schemas.py`, `backend/app/routers/todos.py`):**
+  - Set `model_config = ConfigDict(str_strip_whitespace=True)` on request schemas (`TodoNodeCreate`, `TodoNodeUpdate`, `AuthRegisterRequest`, `AccountProfileUpdate`, `CalendarEventPayload`, `CalendarEventUpdate`).
+  - Delete manual `_clean_display_name` validators in `schemas.py` and redundant `title.strip()` / blank-check `HTTPException(422)` blocks in `routers/todos.py` (`min_length=1` now rejects whitespace-only strings automatically).
+  - Simplify `_validate_calendar_bound` using Pydantic's `AwareDatetime` / stdlib `date.fromisoformat` and Python 3.11+ native `"Z"` support in `datetime.fromisoformat`.
+- [x] **Use `weakref.WeakValueDictionary` for per-user OAuth refresh locks (`backend/app/google_calendar.py`):**
+  - Replace the unbounded `_user_refresh_locks: dict[int, threading.Lock]` with a `WeakValueDictionary` (or bounded LRU cache) so locks for inactive/deleted users don't leak memory.
+- [x] **Delete duplicate `serialize_fresh_node()` & simplify deletes (`backend/app/services/todo_service.py`, `backend/app/routers/todos.py`):**
+  - Remove `serialize_fresh_node(node)` and call `serialize_node(node, {}, {})` directly.
+  - Rely on the database's `ON DELETE CASCADE` foreign key on `TodoNode.parent_id` (verified with `PRAGMA foreign_keys=ON` on SQLite and PostgreSQL) so `DELETE /api/todos/{node_id}` deletes the target node without loading the entire user tree into Python (remove `collect_subtree_ids` if unused after verifying cascade behavior on SQLite).
+
+### 6.2 Frontend Trimming & Library Adoption
+- [x] **Remove `@tsparticles/*` (3 packages) and replace with lightweight pure-CSS starlight motes:**
+  - Uninstall `@tsparticles/engine`, `@tsparticles/react`, and `@tsparticles/slim` from `frontend/package.json`.
+  - In `frontend/src/components/GrayFogBackground.tsx`, replace `<Particles />` with ~18 lightweight GPU-composited pure-CSS motes (tiny `1–3px` silver/crimson dots with gentle drift/twinkle animations, disabled under `prefers-reduced-motion`). Target a significant reduction from the current `557 KB` main JS bundle.
+  - Reuse `useMediaQuery` inside `GrayFogBackground.tsx` instead of duplicating `window.matchMedia` and `resize` listeners (and simplify `frontend/src/hooks/useMediaQuery.ts` using React's `useSyncExternalStore`).
+- [x] **Replace hand-rolled `useUrlNavigation.ts` (101 lines) with `wouter` (fixes StrictMode double-`pushState` bug):**
+  - Install `wouter` (`~2 KB`) and replace `frontend/src/hooks/useUrlNavigation.ts` (which currently calls `window.history.pushState` inside a `setState` updater—causing duplicate history entries under React 19 StrictMode).
+  - Keep clean URL query/path navigation for `tab` (`lists` / `calendar` / `account`) and `listId` so mobile Back button navigates up the list hierarchy cleanly.
+- [x] **Replace hand-rolled `ConfirmDialog` div with native `<dialog>` (or `@radix-ui/react-alert-dialog`):**
+  - Refactor `frontend/src/components/ui/ConfirmDialog.tsx` to use the native HTML `<dialog>` element with `.showModal()` / `.close()` and styled `::backdrop` (giving built-in focus trapping, Escape handling, top-layer stacking, and scroll isolation with less code) — OR adopt `@radix-ui/react-alert-dialog`.
+- [x] **Replace custom toast in `App.tsx` & repetitive transient notices with `sonner`:**
+  - Install `sonner`, mount `<Toaster />` once in `App.tsx` styled to match the Sefirah Castle dark theme (`sefirah-card` aesthetic, spirit-sage success, crimson-flare errors), and replace the custom `toast` state in `App.tsx` plus transient success/error notices in account cards (`ProfileCard`, `SecurityCard`, `DangerZoneCard`) and `TodoPanel` 404 recovery.
+- [x] **Use `@tanstack/react-query` consistently across Auth & Account components:**
+  - Refactor `authApi.me()` in `App.tsx` to `useQuery`, and convert manual `useState(saving/error)` + `try/catch/finally` mutations in `LoginScreen.tsx`, `ProfileCard.tsx`, `SecurityCard.tsx`, and `DangerZoneCard.tsx` to `useMutation`.
+- [x] **Consolidate `api.ts` error handling:**
+  - Extract a shared `assertOk(response, fallbackMessage)` helper in `frontend/src/api.ts` used by both `request()` and `accountApi.downloadExport()`.
+- [x] **Use Tailwind v4 `@theme` utilities instead of hardcoded hex codes & drop dead CSS:**
+  - Replace hardcoded hex arbitrary classes (`text-[#ece7dc]`, `text-[#b6bfce]`, `text-[#7d8699]`, `text-[#e63946]`, `text-[#c8a96e]`, `text-[#6ea88b]`, etc.) across `frontend/src/**/*.tsx` with the generated `@theme` utilities (`text-ink-parchment`, `text-ink-silver`, `text-ink-ash`, `text-crimson-flare`, `text-astral-gold`, `text-spirit-sage`, etc.).
+  - Remove the unused `.crimson-card` and `.crimson-card-interactive` aliases from `frontend/src/index.css` and remove the redundant `crimson-card` class from `ConfirmDialog.tsx`.
+
+### 6.3 Phase 6 Verification
+- [x] Backend: install updated `requirements.txt`, run `python -m app.migrations`, and verify auth login/register/password-change, Pydantic whitespace rejection (`"   "` -> `422`), calendar event validation, and cascading nested list deletion on SQLite.
+- [x] Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors, verify the main JS chunk in `frontend/dist/assets/` is substantially smaller than `557 KB`, and verify `wouter` back-button navigation, `<dialog>` focus/Escape behavior, and `sonner` toasts.
+
+
+---
+
+## Phase 7: Final Bug Fix & Polish
+
+- [x] **Fix password whitespace stripping mismatch in `backend/app/schemas.py`:**
+  - Remove `model_config = ConfigDict(str_strip_whitespace=True)` from `AuthRegisterRequest` so `password` is never silently trimmed during registration (matching `AuthLoginRequest` and `AccountPasswordChange`).
+  - Use `Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]` on `display_name` and `Annotated[Optional[str], StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]` on `timezone` (and strip `invite_code` or keep `verify_invite_code` stripping it) while leaving `password` untouched.
+- [x] **Fix `<dialog>` padding backdrop-click false positive in `frontend/src/components/ui/ConfirmDialog.tsx`:**
+  - Set `p-0` on `<dialog>` and wrap its inner contents in `<div className="p-5">` so `e.target === dialogRef.current` only fires when clicking the backdrop outside the card, not on the 20px inner padding.
+- [x] **Skip duplicate `wouter` history entries in `frontend/src/App.tsx`:**
+  - In `navigateParams`, return early without calling `setLocation(...)` if `targetTab === current.tab && targetListId === current.listId`.
+- [x] **Verify:**
+  - Backend: confirm registering + logging in with a password containing a leading/trailing space succeeds, and whitespace-only `display_name` (`"   "`) still returns `422`.
+  - Frontend: run `npm --prefix frontend run build` with zero errors.

@@ -1,0 +1,238 @@
+import type {
+  AuthMeResponse,
+  CalendarEvent,
+  CalendarEventInput,
+  CalendarStatus,
+  TodoNode,
+  TodoViewResponse,
+  User,
+} from "./types";
+
+const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "";
+export const AUTH_REQUIRED_EVENT = "endeavor:auth-required";
+
+export class ApiError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+async function assertOk(
+  response: Response,
+  fallbackPrefix: string
+): Promise<void> {
+  if (response.ok) return;
+
+  if (
+    response.status === 401 &&
+    response.headers.get("X-App-Auth-Required") === "1"
+  ) {
+    window.dispatchEvent(new CustomEvent(AUTH_REQUIRED_EVENT));
+  }
+
+  let detail = `${fallbackPrefix} (${response.status})`;
+  try {
+    const data = await response.json();
+    if (typeof data?.detail === "string") {
+      detail = data.detail;
+    } else if (Array.isArray(data?.detail) && data.detail[0]?.msg) {
+      detail = data.detail[0].msg;
+    }
+  } catch {
+    // ignore non-JSON error bodies
+  }
+  throw new ApiError(detail, response.status);
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(`${API_BASE}${path}`, {
+    credentials: "include",
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+    ...init,
+  });
+
+  await assertOk(response, "Request failed");
+
+  if (response.status === 204) {
+    return undefined as T;
+  }
+  return (await response.json()) as T;
+}
+
+export const authApi = {
+  me(signal?: AbortSignal): Promise<AuthMeResponse> {
+    return request<AuthMeResponse>("/api/auth/me", { signal });
+  },
+
+  register(payload: {
+    email: string;
+    display_name: string;
+    password: string;
+    timezone?: string;
+    invite_code?: string;
+  }): Promise<AuthMeResponse> {
+    return request<AuthMeResponse>("/api/auth/register", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  login(payload: { email: string; password: string }): Promise<AuthMeResponse> {
+    return request<AuthMeResponse>("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  logout(): Promise<AuthMeResponse> {
+    return request<AuthMeResponse>("/api/auth/logout", { method: "POST" });
+  },
+};
+
+export const accountApi = {
+  updateProfile(payload: {
+    display_name?: string;
+    timezone?: string;
+  }): Promise<User> {
+    return request<User>("/api/account/profile", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  changePassword(payload: {
+    current_password: string;
+    new_password: string;
+  }): Promise<void> {
+    return request<void>("/api/account/password", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async downloadExport(): Promise<void> {
+    const response = await fetch(`${API_BASE}/api/account/export`, {
+      credentials: "include",
+    });
+    await assertOk(response, "Export failed");
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "endeavor-export.json";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  },
+
+  deleteAccount(password: string): Promise<void> {
+    return request<void>("/api/account", {
+      method: "DELETE",
+      body: JSON.stringify({ password }),
+    });
+  },
+};
+
+export const todosApi = {
+  getView(parentId: number | null, signal?: AbortSignal): Promise<TodoViewResponse> {
+    const query = parentId !== null ? `?parent_id=${parentId}` : "";
+    return request<TodoViewResponse>(`/api/todos${query}`, { signal });
+  },
+
+  create(payload: {
+    parent_id: number | null;
+    title: string;
+    is_list: boolean;
+    due_date?: string | null;
+  }): Promise<TodoNode> {
+    return request<TodoNode>("/api/todos", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  update(
+    id: number,
+    payload: Partial<
+      Pick<
+        TodoNode,
+        "title" | "is_completed" | "due_date" | "position" | "parent_id"
+      >
+    >
+  ): Promise<TodoNode> {
+    return request<TodoNode>(`/api/todos/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  remove(id: number): Promise<void> {
+    return request<void>(`/api/todos/${id}`, { method: "DELETE" });
+  },
+};
+
+export const calendarApi = {
+  getStatus(signal?: AbortSignal): Promise<CalendarStatus> {
+    return request<CalendarStatus>("/api/calendar/status", { signal });
+  },
+
+  authenticate(): Promise<CalendarStatus> {
+    return request<CalendarStatus>("/api/calendar/auth", { method: "POST" });
+  },
+
+  disconnect(): Promise<CalendarStatus> {
+    return request<CalendarStatus>("/api/calendar/auth", { method: "DELETE" });
+  },
+
+  listEvents(
+    timeMin: string,
+    timeMax: string,
+    signal?: AbortSignal
+  ): Promise<CalendarEvent[]> {
+    const params = new URLSearchParams({
+      time_min: timeMin,
+      time_max: timeMax,
+    });
+    return request<CalendarEvent[]>(
+      `/api/calendar/events?${params.toString()}`,
+      { signal }
+    );
+  },
+
+  createEvent(payload: CalendarEventInput): Promise<CalendarEvent> {
+    return request<CalendarEvent>("/api/calendar/events", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateEvent(
+    eventId: string,
+    payload: Partial<CalendarEventInput>
+  ): Promise<CalendarEvent> {
+    return request<CalendarEvent>(
+      `/api/calendar/events/${encodeURIComponent(eventId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  deleteEvent(eventId: string): Promise<void> {
+    return request<void>(
+      `/api/calendar/events/${encodeURIComponent(eventId)}`,
+      {
+        method: "DELETE",
+      }
+    );
+  },
+};
