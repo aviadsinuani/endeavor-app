@@ -1,6 +1,6 @@
 """Add users.token_version and timezone-aware timestamps
 
-Revision ID: 0004_session_version_and_tz_timestamps
+Revision ID: 0004_session_version_tz
 Revises: 0003_multi_user_accounts
 Create Date: 2026-12-11 00:00:00.000000
 """
@@ -11,7 +11,7 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision: str = "0004_session_version_and_tz_timestamps"
+revision: str = "0004_session_version_tz"
 down_revision: Union[str, Sequence[str], None] = "0003_multi_user_accounts"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None

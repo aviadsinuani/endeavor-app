@@ -10,6 +10,9 @@ from .database import is_sqlite
 logger = logging.getLogger("endeavor.migrations")
 
 INITIAL_REVISION = "0001_initial_todonode"
+LEGACY_REVISION_RENAMES = {
+    "0004_session_version_and_tz_timestamps": "0004_session_version_tz",
+}
 
 
 def _build_alembic_config() -> Config:
@@ -47,6 +50,27 @@ def run_migrations() -> None:
                     INITIAL_REVISION,
                 )
                 command.stamp(cfg, INITIAL_REVISION)
+
+            if "alembic_version" in existing_tables:
+                current_versions = (
+                    connection.execute(text("SELECT version_num FROM alembic_version"))
+                    .scalars()
+                    .all()
+                )
+                for old_rev, new_rev in LEGACY_REVISION_RENAMES.items():
+                    if old_rev in current_versions:
+                        logger.info(
+                            "Normalizing alembic_version from %s to %s.",
+                            old_rev,
+                            new_rev,
+                        )
+                        connection.execute(
+                            text(
+                                "UPDATE alembic_version SET version_num = :new_rev "
+                                "WHERE version_num = :old_rev"
+                            ),
+                            {"old_rev": old_rev, "new_rev": new_rev},
+                        )
 
             command.upgrade(cfg, "head")
 
