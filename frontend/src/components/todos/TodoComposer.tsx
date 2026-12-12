@@ -69,6 +69,7 @@ export function TodoComposer({
       <div className="flex flex-col gap-2 sm:flex-row">
         <input
           type="text"
+          dir="auto"
           value={title}
           onChange={(e) => setTitle(e.target.value)}
           placeholder={
@@ -78,7 +79,7 @@ export function TodoComposer({
                 ? "Name a nested sub-list..."
                 : "Add a task (e.g., Wash the car)..."
           }
-          className="crimson-input flex-1 rounded-xl px-3.5 py-2.5 text-base sm:text-sm"
+          className="crimson-input bidi-text flex-1 rounded-xl px-3.5 py-2.5 text-base sm:text-sm"
         />
 
         {!effectiveIsList && (

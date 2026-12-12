@@ -2,8 +2,8 @@
 @import "react-day-picker/style.css";
 
 @theme {
-  --font-display: "Cinzel", Georgia, "Times New Roman", serif;
-  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-display: "Cinzel", "Heebo", Georgia, "Times New Roman", serif;
+  --font-sans: "Plus Jakarta Sans", "Heebo", system-ui, -apple-system, sans-serif;
 
   --color-fog-abyss: #08090d;
   --color-fog-slate: #12151e;
@@ -34,6 +34,16 @@ body,
 .font-mystic {
   font-family: var(--font-display);
   letter-spacing: 0.04em;
+}
+
+/* Automatic per-item/per-paragraph BiDi support for Hebrew & mixed Hebrew/English text */
+.bidi-text {
+  unicode-bidi: plaintext;
+  text-align: start;
+}
+
+.bidi-isolate {
+  unicode-bidi: isolate;
 }
 
 /* Multi-plane Sefirah Castle Gray Fog */
@@ -309,7 +319,8 @@ dialog.sefirah-dialog::backdrop {
   box-shadow: 0 0 12px rgba(230, 57, 70, 0.35);
 }
 
-.crimson-checkbox-checked {
+.crimson-checkbox-checked,
+.crimson-checkbox-checked-static {
   background: linear-gradient(145deg, #c92434 0%, #a31624 60%, #7f101c 100%);
   border-color: rgba(255, 175, 182, 0.55);
   color: #f9f3eb;

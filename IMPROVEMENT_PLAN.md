@@ -379,3 +379,44 @@ Goal: Strip remaining dead code, reduce bundle bloat, and replace hand-rolled ut
 - [x] **Verify:**
   - Backend: confirm registering + logging in with a password containing a leading/trailing space succeeds, and whitespace-only `display_name` (`"   "`) still returns `422`.
   - Frontend: run `npm --prefix frontend run build` with zero errors.
+
+
+---
+
+## Phase 8: Session Hardening, BiDi Polish & Auth Test Coverage
+
+### 8.1 Backend Session Security & Validation
+- [x] **Add `get_current_session` dependency (`backend/app/auth.py`, `backend/app/routers/account.py`):**
+  - Mirror `get_optional_session` with a `get_current_session` dependency returning `tuple[User, SessionInfo]` (raising the same `401` with `X-App-Auth-Required: 1` when unauthenticated).
+  - Use `get_current_session` in `POST /api/account/password` instead of manually decoding the session cookie a second time.
+  - Tighten `decode_session_token` integer checks to `type(payload.get("uid")) is int and type(payload.get("tv")) is int` (so booleans are not accepted as ints).
+- [x] **Add "Sign out all devices" endpoint (`backend/app/routers/account.py`, `frontend/src/api.ts`, `frontend/src/components/account/SecurityCard.tsx`):**
+  - Add `POST /api/account/logout-all` (`204 No Content`) that increments `current_user.token_version += 1`, commits, clears the current session cookie, and sets `Cache-Control: no-store`.
+  - Expose a "Sign Out All Devices" button in `SecurityCard` (with `ConfirmDialog` confirmation) so users have a quick way to revoke lost/stolen 90-day persistent sessions without changing their password.
+- [x] **Add cross-field session TTL validation in `backend/app/config.py`:**
+  - Add a `@model_validator(mode="after")` on `Settings` ensuring `session_ephemeral_max_age_seconds <= session_max_age_seconds` and `session_renew_after_seconds < session_max_age_seconds`.
+- [x] **Add `.gitattributes` at repository root (`endeavor-app/.gitattributes`):**
+  - Set `* text=auto eol=lf` to eliminate CRLF/LF drift warnings across Windows and Linux/Docker builds.
+- [x] **Add focused backend auth/session test suite (`backend/tests/test_auth_sessions.py`):**
+  - Add `pytest` (and `httpx` if needed for FastAPI `TestClient`) to a dev requirements file or verify in `.venv`, and test against an in-memory SQLite DB:
+    1. `remember_me=True` sets persistent cookie (`Max-Age` / `Expires`), `remember_me=False` sets session cookie and expires server-side after `session_ephemeral_max_age_seconds`.
+    2. Sliding renewal on `GET /api/auth/me` reissues the cookie once older than `session_renew_after_seconds` (and never renews `remember_me=False` cookies).
+    3. `POST /api/account/password` and `POST /api/account/logout-all` increment `token_version` and immediately reject previously issued tokens.
+    4. `Cache-Control: no-store` is present on `/api/auth/me`, `/api/auth/login`, `/api/auth/register`, and `/api/auth/logout`.
+    5. Passwords with leading/trailing spaces register and log in identically, while whitespace-only `display_name` returns `422`.
+
+### 8.2 Frontend Session Reliability & BiDi Polish
+- [x] **Enable sliding session renewal for long-lived PWA sessions (`frontend/src/App.tsx`):**
+  - On `authQuery` (`["auth", "me"]`), set `staleTime: 60 * 60 * 1000` (1 hour), `refetchOnWindowFocus: true`, and `refetchOnReconnect: true` so installed mobile PWAs and pinned tabs periodically hit `/api/auth/me` and renew the 90-day cookie without requiring full page reloads.
+- [x] **Cancel in-flight non-auth queries on logout / 401 (`frontend/src/App.tsx`):**
+  - Inside `clearNonAuthQueries()`, call `void queryClient.cancelQueries({ predicate })` immediately before `queryClient.removeQueries({ predicate })` so slow in-flight requests from a signed-out user cannot repopulate the cache after logout/account switch.
+- [x] **Prevent initial-load checkbox ripple flash on `LoginScreen.tsx`:**
+  - Because `rememberMe` defaults to `true`, `.crimson-checkbox-checked::after` fires `crimson-ripple` on mount. Avoid running the ripple animation on initial render (e.g., use a dedicated `crimson-checkbox-checked-static` class or only apply the ripple class after user interaction).
+- [x] **Fix Unicode surrogate-pair slicing for avatar initial (`frontend/src/components/AccountPanel.tsx`):**
+  - Replace `user.display_name.slice(0, 1).toUpperCase()` with `Array.from(user.display_name.trim())[0]?.toUpperCase() ?? "?"` so emoji/surrogate-pair display names don't render a broken character.
+- [x] **Refine compact row BiDi alignment (`frontend/src/components/todos/TodoTaskRow.tsx`, `frontend/src/components/todos/TodoListCard.tsx`, `frontend/src/components/calendar/CalendarEventCard.tsx`):**
+  - Keep `dir="auto"` (for accurate Hebrew/mixed-text BiDi ordering and punctuation) on single-line titles, and ensure inputs, textareas, and multi-line descriptions keep `.bidi-text` (`text-align: start`), while keeping compact single-line task/list/event rows aligned cleanly next to their left-side checkboxes/icons (`text-left` with `dir="auto"`) so short Hebrew items do not detach across wide cards.
+
+### 8.3 Phase 8 Verification
+- [x] Backend: run `pytest backend/tests/test_auth_sessions.py` and confirm all tests pass cleanly.
+- [x] Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero TypeScript or Vite errors.

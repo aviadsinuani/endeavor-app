@@ -205,6 +205,7 @@ class AuthRegisterRequest(BaseModel):
     invite_code: Optional[
         Annotated[str, StringConstraints(strip_whitespace=True)]
     ] = None
+    remember_me: bool = True
 
     @field_validator("email", mode="after")
     @classmethod
@@ -220,6 +221,7 @@ class AuthRegisterRequest(BaseModel):
 class AuthLoginRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=1, max_length=256)
+    remember_me: bool = True
 
     @field_validator("email", mode="after")
     @classmethod

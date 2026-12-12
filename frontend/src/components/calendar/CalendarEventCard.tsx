@@ -21,7 +21,10 @@ export function CalendarEventCard({
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
           <CrimsonStar size={12} variant="crimson" />
-          <p className="truncate text-sm font-medium text-ink-parchment">
+          <p
+            dir="auto"
+            className="min-w-0 flex-1 truncate text-left text-sm font-medium text-ink-parchment"
+          >
             {event.summary}
           </p>
         </div>
@@ -32,15 +35,17 @@ export function CalendarEventCard({
             {formatEventTimeRange(event, timezone)}
           </span>
           {event.location && (
-            <span className="inline-flex items-center gap-1 truncate">
-              <MapPin className="h-3 w-3 text-ink-ash" />
-              {event.location}
+            <span className="inline-flex min-w-0 items-center gap-1">
+              <MapPin className="h-3 w-3 shrink-0 text-ink-ash" />
+              <bdi dir="auto" className="bidi-isolate truncate text-left">
+                {event.location}
+              </bdi>
             </span>
           )}
         </div>
 
         {event.description && (
-          <p className="mt-1.5 line-clamp-2 text-xs text-ink-ash">
+          <p dir="auto" className="bidi-text mt-1.5 line-clamp-2 text-xs text-ink-ash">
             {event.description}
           </p>
         )}

@@ -1,6 +1,14 @@
 import { useState } from "react";
 import { useMutation } from "@tanstack/react-query";
-import { KeyRound, Lock, Mail, Ticket, UserPlus, UserRound } from "lucide-react";
+import {
+  Check,
+  KeyRound,
+  Lock,
+  Mail,
+  Ticket,
+  UserPlus,
+  UserRound,
+} from "lucide-react";
 import { authApi } from "../api";
 import type { AuthMeResponse } from "../types";
 import { CrimsonStar } from "./ui/CrimsonStar";
@@ -29,6 +37,8 @@ export function LoginScreen({
   const [displayName, setDisplayName] = useState("");
   const [password, setPassword] = useState("");
   const [inviteCode, setInviteCode] = useState("");
+  const [rememberMe, setRememberMe] = useState(true);
+  const [rememberInteracted, setRememberInteracted] = useState(false);
 
   const authMutation = useMutation({
     mutationFn: () =>
@@ -39,10 +49,12 @@ export function LoginScreen({
             password,
             timezone: detectBrowserTimezone(),
             invite_code: inviteRequired ? inviteCode.trim() : undefined,
+            remember_me: rememberMe,
           })
         : authApi.login({
             email: email.trim(),
             password,
+            remember_me: rememberMe,
           }),
     onSuccess: (response) => {
       setPassword("");
@@ -121,12 +133,13 @@ export function LoginScreen({
               </span>
               <input
                 type="text"
+                dir="auto"
                 autoComplete="name"
                 required
                 value={displayName}
                 onChange={(e) => setDisplayName(e.target.value)}
                 placeholder="How should Endeavor greet you?"
-                className="crimson-input rounded-xl px-3.5 py-2.5 text-base sm:text-sm"
+                className="crimson-input bidi-text rounded-xl px-3.5 py-2.5 text-base sm:text-sm"
               />
             </label>
           )}
@@ -186,6 +199,32 @@ export function LoginScreen({
               />
             </label>
           )}
+
+          <div className="flex items-center">
+            <button
+              type="button"
+              role="checkbox"
+              aria-checked={rememberMe}
+              onClick={() => {
+                setRememberInteracted(true);
+                setRememberMe((prev) => !prev);
+              }}
+              className="inline-flex min-h-11 -ml-2 cursor-pointer items-center gap-2.5 rounded-xl px-2 text-xs text-ink-silver hover:text-ink-parchment"
+            >
+              <span
+                className={`relative flex h-5 w-5 shrink-0 items-center justify-center rounded-md ${
+                  rememberMe
+                    ? rememberInteracted
+                      ? "crimson-checkbox-checked"
+                      : "crimson-checkbox-checked-static"
+                    : "crimson-checkbox"
+                }`}
+              >
+                {rememberMe && <Check className="h-3.5 w-3.5 stroke-[3]" />}
+              </span>
+              <span>Stay signed in on this device</span>
+            </button>
+          </div>
 
           {errorMessage && (
             <div className="rounded-xl border border-crimson-flare/50 bg-crimson-deep/65 px-3.5 py-2 text-xs text-ink-parchment">

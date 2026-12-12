@@ -9,22 +9,30 @@ interface AccountPanelProps {
   user: User;
   onUserUpdated: (user: User) => void;
   onSignedOut: () => void;
+  onSessionRevoked: () => void;
 }
 
 export function AccountPanel({
   user,
   onUserUpdated,
   onSignedOut,
+  onSessionRevoked,
 }: AccountPanelProps) {
+  const avatarInitial =
+    Array.from(user.display_name.trim())[0]?.toUpperCase() ?? "?";
+
   return (
     <section className="mx-auto flex w-full max-w-3xl flex-col gap-5">
       <div className="sefirah-card flex flex-wrap items-center justify-between gap-4 rounded-2xl p-5">
         <div className="flex min-w-0 items-center gap-3.5">
           <div className="font-mystic flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-crimson-flare/40 bg-fog-slate text-base font-bold text-ink-parchment shadow-[0_0_20px_rgba(185,28,43,0.28)]">
-            {user.display_name.slice(0, 1).toUpperCase()}
+            {avatarInitial}
           </div>
           <div className="min-w-0">
-            <h2 className="font-mystic truncate text-lg font-semibold text-ink-parchment">
+            <h2
+              dir="auto"
+              className="font-mystic bidi-text truncate text-lg font-semibold text-ink-parchment"
+            >
               {user.display_name}
             </h2>
             <p className="truncate text-xs text-ink-silver">{user.email}</p>
@@ -43,8 +51,8 @@ export function AccountPanel({
 
       <ProfileCard user={user} onUserUpdated={onUserUpdated} />
       <IntegrationsCard />
-      <SecurityCard />
-      <DangerZoneCard onAccountDeleted={onSignedOut} />
+      <SecurityCard onSignedOutAll={onSessionRevoked} />
+      <DangerZoneCard onAccountDeleted={onSessionRevoked} />
     </section>
   );
 }

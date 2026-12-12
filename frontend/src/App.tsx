@@ -130,12 +130,38 @@ export default function App() {
     queryKey: ["auth", "me"],
     queryFn: ({ signal }) => authApi.me(signal),
     retry: false,
-    staleTime: 60_000,
+    staleTime: 60 * 60 * 1000,
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
   });
+
+  const clearNonAuthQueries = useCallback(() => {
+    const predicate = (query: { queryKey: readonly unknown[] }) =>
+      query.queryKey[0] !== "auth";
+    void queryClient.cancelQueries({ predicate });
+    queryClient.removeQueries({ predicate });
+  }, [queryClient]);
+
+  const finishLocalSignOut = useCallback(
+    (nextAuth?: AuthMeResponse) => {
+      clearNonAuthQueries();
+      queryClient.setQueryData<AuthMeResponse>(
+        ["auth", "me"],
+        nextAuth ?? {
+          authenticated: false,
+          invite_required: authQuery.data?.invite_required ?? false,
+          user: null,
+        }
+      );
+      setLocation("/", { replace: true });
+      setDesktopLayout("split");
+    },
+    [authQuery.data?.invite_required, clearNonAuthQueries, queryClient, setLocation]
+  );
 
   useEffect(() => {
     const onUnauthorized = () => {
-      queryClient.clear();
+      clearNonAuthQueries();
       queryClient.setQueryData<AuthMeResponse>(["auth", "me"], (prev) => ({
         authenticated: false,
         invite_required: prev?.invite_required ?? false,
@@ -144,22 +170,12 @@ export default function App() {
     };
     window.addEventListener(AUTH_REQUIRED_EVENT, onUnauthorized);
     return () => window.removeEventListener(AUTH_REQUIRED_EVENT, onUnauthorized);
-  }, [queryClient]);
+  }, [clearNonAuthQueries, queryClient]);
 
   const logoutMutation = useMutation({
     mutationFn: () => authApi.logout(),
     onSettled: (next) => {
-      queryClient.clear();
-      queryClient.setQueryData<AuthMeResponse>(
-        ["auth", "me"],
-        next ?? {
-          authenticated: false,
-          invite_required: authQuery.data?.invite_required ?? false,
-          user: null,
-        }
-      );
-      setLocation("/", { replace: true });
-      setDesktopLayout("split");
+      finishLocalSignOut(next);
     },
   });
 
@@ -221,8 +237,8 @@ export default function App() {
         <LoginScreen
           inviteRequired={auth?.invite_required ?? false}
           onAuthenticated={(nextAuth) => {
-            queryClient.clear();
-            queryClient.setQueryData(["auth", "me"], nextAuth);
+            clearNonAuthQueries();
+            queryClient.setQueryData<AuthMeResponse>(["auth", "me"], nextAuth);
           }}
         />
       ) : (
@@ -293,9 +309,12 @@ export default function App() {
                       }`}
                     >
                       <UserRound className="h-3.5 w-3.5" />
-                      <span className="max-w-[110px] truncate">
+                      <bdi
+                        dir="auto"
+                        className="bidi-isolate max-w-[110px] truncate"
+                      >
                         {auth.user.display_name}
-                      </span>
+                      </bdi>
                     </button>
                   </div>
                 )}
@@ -353,6 +372,7 @@ export default function App() {
                     user={auth.user}
                     onUserUpdated={handleUserUpdated}
                     onSignedOut={() => logoutMutation.mutate()}
+                    onSessionRevoked={() => finishLocalSignOut()}
                   />
                 )}
               </div>

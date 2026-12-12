@@ -20,27 +20,29 @@ description: Comprehensive architecture, design philosophy, data model, security
 5. **Single-Server Simplicity in Production:** In development, Vite HMR proxies `/api/*` to FastAPI; in production (and Docker), FastAPI serves both the REST API and the built `frontend/dist` PWA from one process/port.
 
 ### Core Aesthetic: "Above the Gray Fog" (LOTM-Inspired)
-- **Atmosphere & Canvas:** Deep obsidian-to-ash charcoal backdrop (`#070709` -> `#101116` -> `#181a1f`) with subtle, GPU-composited CSS drifting gray-fog layers (`fog-layer-a`, `fog-layer-b`, `fog-veil`) plus a lightweight `@tsparticles/react` + `@tsparticles/slim` mist layer.
-- **Mobile Performance Budget:** Never add heavy full-screen WebGL smoke or high-particle canvases that drain phone batteries. `@tsparticles` is intentionally capped on mobile (`14` particles, `30` fps, `detectRetina: false`) and disabled entirely when `prefers-reduced-motion: reduce` is set.
-- **Interactive Controls ("Crimson Stars"):** Every interactive control—buttons (`.crimson-btn`), list/sub-list cards (`.crimson-card`), checkboxes (`.crimson-checkbox`), pills/tabs (`.crimson-pill` / `.crimson-pill-active`), inputs (`.crimson-input`), and calendar day cells—uses the glowing **Crimson Star** palette (`#ff3b30` / `#ef4444` / `#dc2626`) with soft radial starlight glow, subtle hover/active illumination, and crisp high-contrast text (dark obsidian `#070709` on filled crimson stars; bright ash `#f4f4f6` on dark obsidian cards/inputs).
+- **Atmosphere & Canvas:** Deep obsidian-to-ash charcoal backdrop (`#08090d` -> `#12151e` -> `#1d2230`) with lightweight, GPU-composited CSS drifting gray-fog layers (`.fog-layer-a`, `.fog-layer-b`, `.fog-veil`) and `.sefirah-card` surfaces.
+- **Mobile Performance Budget:** Never add heavy full-screen WebGL smoke or high-particle canvases that drain phone batteries; respect `prefers-reduced-motion: reduce`.
+- **Interactive Controls ("Crimson Stars") & Accents:** Interactive controls (`.crimson-btn`, `.crimson-checkbox`, `.crimson-pill` / `.crimson-pill-active`, `.crimson-input`) use glowing crimson (`#b91c2b` / `#e63946`), paired with parchment ink (`#ece7dc`), Astral Gold (`#c8a96e`) for dates & 100% completion, and Spirit Sage (`#6ea88b`) for confirmations. Typography uses `Cinzel`, `Plus Jakarta Sans`, and `Heebo` (Hebrew).
+- **Bilingual BiDi (Hebrew + English):** App chrome stays LTR while all user-authored text inputs and displays use `dir="auto"`, `.bidi-text` (`unicode-bidi: plaintext; text-align: start`), and `<bdi>` isolation so Hebrew, English, and mixed sentences render cleanly.
 
 ---
 
 ## 2. Tech Stack & Monorepo Layout
 
 ### Minimal Dependency Stack
-- **Backend (`/backend` — Python 3.12+):** `fastapi`, `uvicorn[standard]`, `sqlmodel`, `alembic`, `psycopg[binary]`, `itsdangerous`, `pwdlib[argon2]`, `python-dotenv`, `google-api-python-client`, `google-auth-oauthlib` (+ transitive `cryptography` for Fernet encryption).
-- **Frontend (`/frontend` — Node.js / TypeScript):** `react` 19, `react-dom`, `vite` 6, `typescript`, `tailwindcss` v4 + `@tailwindcss/vite`, `lucide-react`, `react-day-picker` v9, `date-fns`, `@tsparticles/react`, `@tsparticles/engine`, `@tsparticles/slim`.
+- **Backend (`/backend` — Python 3.12+):** `fastapi`, `uvicorn[standard]`, `sqlmodel`, `alembic`, `psycopg[binary]`, `pydantic-settings`, `pydantic[email]`, `slowapi`, `itsdangerous`, `pwdlib[argon2]`, `cryptography`, `requests`, `tzdata`, `google-api-python-client`, `google-auth-oauthlib`.
+- **Frontend (`/frontend` — Node.js / TypeScript):** `react` 19, `react-dom`, `vite` 6, `typescript`, `tailwindcss` v4 + `@tailwindcss/vite`, `vite-plugin-pwa`, `@tanstack/react-query` v5, `wouter`, `sonner`, `lucide-react`, `react-day-picker` v9, `date-fns` v4 + `@date-fns/tz`.
 - **Root Dev Runner (`/package.json`):** `concurrently` + `scripts/run-backend.mjs`.
 
 ### Repository Structure
 ```text
 endeavor-app/
 ├── AGENTS.md                        # This file (auto-read project context for AI chats)
+├── VISION.md                        # Human-facing product vision, capabilities & roadmap (don't read unless updating)
 ├── README.md                        # Setup, local dev, cloud/Tailscale deployment & backups
 ├── SETUP_GOOGLE.md                  # Multi-user Google Cloud OAuth setup (local & cloud)
 ├── Dockerfile                       # Multi-stage build (Node frontend build -> Python runtime)
-├── .dockerignore / .gitignore       # Keeps secrets, DBs, venvs, and builds out of git/Docker
+├── .dockerignore / .gitignore       # Keeps secrets, DBs, venvs, .neon, .env.local, and builds out of git/Docker
 ├── package.json                     # Root scripts: dev, dev:backend, dev:frontend, build, start
 ├── scripts/
 │   └── run-backend.mjs              # Cross-platform launcher for backend/.venv (dev & --prod)
@@ -49,18 +51,22 @@ endeavor-app/
 │   ├── .env.example
 │   ├── alembic.ini
 │   ├── alembic/
-│   │   ├── env.py                   # Wired to app.config.DATABASE_URL & SQLModel.metadata
+│   │   ├── env.py                   # Wired to app.config.settings.database_url & SQLModel.metadata
 │   │   └── versions/
 │   │       ├── 0001_initial_todonode.py
 │   │       ├── 0002_add_oauth_token.py
-│   │       └── 0003_multi_user_accounts.py
+│   │       ├── 0003_multi_user_accounts.py
+│   │       └── 0004_session_version_and_tz_timestamps.py
 │   └── app/
-│       ├── main.py                  # FastAPI app, lifespan migrations, CORS, routers, SPA serving
-│       ├── config.py                # Env vars, Postgres URL normalization, secrets, Fernet key
-│       ├── database.py              # SQLModel engine + SQLite PRAGMA foreign_keys=ON
+│       ├── main.py                  # FastAPI app, lifespan migrations, rate limiter, CORS, routers, SPA serving
+│       ├── config.py                # pydantic-settings config, Postgres URL normalization, secrets, Fernet key
+│       ├── database.py              # SQLModel engine (pool_pre_ping) + SQLite PRAGMA foreign_keys=ON
 │       ├── migrations.py            # Safe startup/CLI Alembic runner + legacy DB auto-stamp
-│       ├── models.py                # SQLModel tables (User, TodoNode, OAuthToken) & schemas
-│       ├── auth.py                  # Argon2id hashing, signed cookies, Fernet crypto, get_current_user
+│       ├── claim_legacy.py          # Legacy single-user node claiming helper
+│       ├── rate_limit.py            # slowapi rate limiter
+│       ├── models.py                # SQLModel tables (User, TodoNode, OAuthToken)
+│       ├── schemas.py               # Pydantic request/response schemas & validators
+│       ├── auth.py                  # Argon2id hashing, signed cookies (remember_me + sliding renewal), Fernet crypto
 │       ├── google_calendar.py       # App-level client config + per-user encrypted OAuth & API client
 │       └── routers/
 │           ├── auth.py              # /api/auth/{me,register,login,logout}
@@ -68,24 +74,26 @@ endeavor-app/
 │           ├── todos.py             # /api/todos recursive nested list CRUD
 │           └── calendar.py          # /api/calendar/{status,auth,auth/start,auth/callback,events}
 └── frontend/
-    ├── index.html                   # PWA meta tags, theme-color #070709, manifest link
-    ├── vite.config.ts               # Tailwind v4 plugin + /api proxy to 127.0.0.1:8000
+    ├── index.html                   # PWA meta tags, Google Fonts (Cinzel, Plus Jakarta Sans, Heebo), manifest link
+    ├── vite.config.ts               # Tailwind v4 + VitePWA (autoUpdate Workbox) + /api proxy to 127.0.0.1:8000
     ├── public/
     │   ├── manifest.json            # "Endeavor" PWA manifest ("Add to Home Screen")
     │   ├── icon.svg                 # Maskable Crimson Star vector app icon
-    │   └── sw.js                    # Minimal network-first service worker (bypasses /api/*)
+    │   └── icons/                   # PNG app & Apple touch icons
     └── src/
-        ├── main.tsx                 # React mount + production SW registration
-        ├── index.css                # Tailwind v4, Gray Fog keyframes, Crimson Star & DayPicker styles
+        ├── main.tsx                 # React mount, QueryClientProvider, virtual:pwa-register
+        ├── index.css                # Tailwind v4, Gray Fog keyframes, Crimson Star, BiDi & DayPicker styles
         ├── types.ts                 # TypeScript interfaces matching FastAPI schemas
         ├── api.ts                   # Fetch wrapper (credentials: include, 401 session event handling)
-        ├── App.tsx                  # Auth gate, mobile 3-tab bottom nav, desktop split/focused views
+        ├── App.tsx                  # Auth gate, wouter nav params, mobile bottom nav, desktop split/focused views
+        ├── hooks/                   # useMediaQuery
         └── components/
             ├── GrayFogBackground.tsx
-            ├── LoginScreen.tsx      # Sign In / Create Account tabs (+ optional invite code)
-            ├── TodoPanel.tsx        # Breadcrumbs, progress bar, quick-add task/sub-list, inline edit
-            ├── CalendarPanel.tsx    # react-day-picker v9 + Google Calendar event CRUD
-            └── AccountPanel.tsx     # Profile, Connected Integrations, Security, Export & Delete
+            ├── LoginScreen.tsx      # Sign In / Create Account tabs, Stay signed in toggle, optional invite code
+            ├── TodoPanel.tsx        # Nested todo view + subcomponents in components/todos/
+            ├── CalendarPanel.tsx    # react-day-picker v9 + Google Calendar CRUD in components/calendar/
+            ├── AccountPanel.tsx     # Profile, Integrations, Security, Export & Delete in components/account/
+            └── ui/                  # ConfirmDialog, CrimsonStar
 ```
 
 ---
@@ -155,3 +163,4 @@ Three SQLModel tables power Endeavor:
 4. **Stay package-first & minimal:** Check current library docs before adding code; reuse existing packages (`date-fns`, `react-day-picker`, `lucide-react`, `sqlmodel`, `pwdlib`, `itsdangerous`, etc.) rather than writing custom utilities.
 5. **Preserve the Gray Fog & Crimson Star aesthetic and mobile smoothness:** Keep interactive elements cohesive with the `.crimson-*` tokens in `frontend/src/index.css`, maintain high text contrast, respect `prefers-reduced-motion`, and never add battery-heavy background shaders on mobile.
 6. **Verify both dev and prod builds:** After changes, confirm `npm run build` (`tsc -b && vite build`) passes cleanly and backend migrations/endpoints work on both fresh and pre-existing databases.
+7. **Keep `AGENTS.md` and `VISION.md` up to date (without wasting context):** Do **not** read `VISION.md` during routine bug fixes or minor tasks. Only when adding/changing user-facing features, architecture decisions, tables, or dependencies, make small targeted updates to `AGENTS.md` (technical reference) and the relevant section of `VISION.md` (user-facing capabilities & roadmap) at the end of the task.

@@ -6,7 +6,9 @@ from sqlalchemy import delete, update
 from sqlmodel import Session
 
 from ..auth import (
+    SessionInfo,
     clear_session_cookie,
+    get_current_session,
     get_current_user,
     hash_password,
     require_user_id,
@@ -53,9 +55,13 @@ def change_password(
     payload: AccountPasswordChange,
     request: Request,
     response: Response,
-    current_user: User = Depends(get_current_user),
+    current_session: tuple[User, SessionInfo] = Depends(get_current_session),
     session: Session = Depends(get_session),
 ) -> None:
+    current_user, session_info = current_session
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
     if not verify_password(payload.current_password, current_user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -68,7 +74,25 @@ def change_password(
     session.add(current_user)
     session.commit()
     session.refresh(current_user)
-    set_session_cookie(response, request, current_user)
+    set_session_cookie(
+        response, request, current_user, remember_me=session_info.remember_me
+    )
+
+
+@router.post("/logout-all", status_code=status.HTTP_204_NO_CONTENT)
+def logout_all_devices(
+    request: Request,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> None:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
+    current_user.token_version += 1
+    session.add(current_user)
+    session.commit()
+    clear_session_cookie(response, request)
 
 
 @router.get("/export")

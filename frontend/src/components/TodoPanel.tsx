@@ -206,7 +206,10 @@ export function TodoPanel({ parentId, onSelectParent }: TodoPanelProps) {
                 <ArrowLeft className="h-4 w-4 text-crimson-flare" />
               </button>
               <div className="min-w-0">
-                <h2 className="font-mystic truncate text-lg font-semibold text-ink-parchment">
+                <h2
+                  dir="auto"
+                  className="font-mystic bidi-text truncate text-lg font-semibold text-ink-parchment"
+                >
                   {current.title}
                 </h2>
                 <p className="text-xs text-ink-silver tabular-nums">
@@ -337,9 +340,18 @@ export function TodoPanel({ parentId, onSelectParent }: TodoPanelProps) {
         open={pendingDelete !== null}
         title="Delete Nested List"
         description={
-          pendingDelete
-            ? `Delete "${pendingDelete.title}" and all ${pendingDelete.child_count} nested item(s) inside it? This cannot be undone.`
-            : ""
+          pendingDelete ? (
+            <>
+              Delete &ldquo;
+              <bdi dir="auto" className="bidi-isolate font-medium text-ink-parchment">
+                {pendingDelete.title}
+              </bdi>
+              &rdquo; and all {pendingDelete.child_count} nested item(s) inside
+              it? This cannot be undone.
+            </>
+          ) : (
+            ""
+          )
         }
         confirmLabel="Delete List"
         loading={deleteMutation.isPending}

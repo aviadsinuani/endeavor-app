@@ -46,11 +46,12 @@ export function CalendarEventForm({
 
       <input
         type="text"
+        dir="auto"
         required
         placeholder="Event title"
         value={form.summary}
         onChange={(e) => onChange({ ...form, summary: e.target.value })}
-        className="crimson-input rounded-xl px-3.5 py-2.5 text-base sm:text-sm"
+        className="crimson-input bidi-text rounded-xl px-3.5 py-2.5 text-base sm:text-sm"
       />
 
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -123,18 +124,20 @@ export function CalendarEventForm({
 
       <input
         type="text"
+        dir="auto"
         placeholder="Location (optional)"
         value={form.location}
         onChange={(e) => onChange({ ...form, location: e.target.value })}
-        className="crimson-input rounded-xl px-3.5 py-2.5 text-base sm:text-sm"
+        className="crimson-input bidi-text rounded-xl px-3.5 py-2.5 text-base sm:text-sm"
       />
 
       <textarea
         rows={2}
+        dir="auto"
         placeholder="Notes / description (optional)"
         value={form.description}
         onChange={(e) => onChange({ ...form, description: e.target.value })}
-        className="crimson-input rounded-xl px-3.5 py-2.5 text-base sm:text-sm"
+        className="crimson-input bidi-text rounded-xl px-3.5 py-2.5 text-base sm:text-sm"
       />
 
       {validationError && (
