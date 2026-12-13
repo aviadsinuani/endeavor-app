@@ -3,6 +3,9 @@ import type {
   CalendarEvent,
   CalendarEventInput,
   CalendarStatus,
+  JournalPreferencesUpdate,
+  JournalStatus,
+  JournalToken,
   TodoNode,
   TodoViewResponse,
   User,
@@ -107,6 +110,13 @@ export const accountApi = {
     timezone?: string;
   }): Promise<User> {
     return request<User>("/api/account/profile", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updatePreferences(payload: JournalPreferencesUpdate): Promise<User> {
+    return request<User>("/api/account/preferences", {
       method: "PATCH",
       body: JSON.stringify(payload),
     });
@@ -243,5 +253,23 @@ export const calendarApi = {
         method: "DELETE",
       }
     );
+  },
+};
+
+export const journalApi = {
+  getStatus(signal?: AbortSignal): Promise<JournalStatus> {
+    return request<JournalStatus>("/api/journal/status", { signal });
+  },
+
+  authenticate(): Promise<JournalStatus> {
+    return request<JournalStatus>("/api/journal/auth", { method: "POST" });
+  },
+
+  disconnect(): Promise<JournalStatus> {
+    return request<JournalStatus>("/api/journal/auth", { method: "DELETE" });
+  },
+
+  mintToken(): Promise<JournalToken> {
+    return request<JournalToken>("/api/journal/token", { method: "POST" });
   },
 };

@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "react-day-picker/style.css";
+@import "./styles/journal-themes.css";
 
 @theme {
   --font-display: "Cinzel", "Heebo", Georgia, "Times New Roman", serif;
@@ -468,6 +469,34 @@ dialog.sefirah-dialog::backdrop {
 }
 
 .endeavor-calendar .rdp-selected.rdp-has-event .rdp-day_button::after {
+  background: #f9f3eb;
+  box-shadow: none;
+}
+
+.endeavor-calendar .rdp-has-journal:not(.rdp-selected) .rdp-day_button {
+  position: relative;
+  border-color: rgba(200, 169, 110, 0.36);
+  background: radial-gradient(
+    circle,
+    rgba(200, 169, 110, 0.2) 0%,
+    rgba(200, 169, 110, 0.04) 72%
+  );
+}
+
+.endeavor-calendar .rdp-has-journal .rdp-day_button::after {
+  content: "";
+  position: absolute;
+  bottom: 4px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  background: var(--color-astral-gold);
+  box-shadow: 0 0 6px var(--color-astral-gold);
+}
+
+.endeavor-calendar .rdp-selected.rdp-has-journal .rdp-day_button::after {
   background: #f9f3eb;
   box-shadow: none;
 }

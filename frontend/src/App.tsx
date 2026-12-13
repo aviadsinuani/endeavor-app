@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Toaster, toast } from "sonner";
 import { useLocation, useSearch } from "wouter";
 import {
+  BookOpen,
   CalendarDays,
   Columns2,
   ListTree,
@@ -13,14 +14,16 @@ import { AUTH_REQUIRED_EVENT, authApi } from "./api";
 import { GrayFogBackground } from "./components/GrayFogBackground";
 import { TodoPanel } from "./components/TodoPanel";
 import { CalendarPanel } from "./components/CalendarPanel";
+import { JournalPanel } from "./components/JournalPanel";
 import { LoginScreen } from "./components/LoginScreen";
 import { AccountPanel } from "./components/AccountPanel";
 import { CrimsonStar } from "./components/ui/CrimsonStar";
 import { useMediaQuery } from "./hooks/useMediaQuery";
+import { clearDriveAccessToken } from "./lib/googleDriveJournal";
 import type { AuthMeResponse, User } from "./types";
 
-type AppTab = "lists" | "calendar" | "account";
-type DesktopLayout = "split" | "lists" | "calendar" | "account";
+type AppTab = "lists" | "calendar" | "journal" | "account";
+type DesktopLayout = "split" | "lists" | "calendar" | "journal" | "account";
 
 const CALENDAR_OAUTH_ERROR_MESSAGES: Record<string, string> = {
   access_denied: "Google Calendar access was cancelled.",
@@ -33,11 +36,25 @@ const CALENDAR_OAUTH_ERROR_MESSAGES: Record<string, string> = {
     "Please sign in to Endeavor before connecting Google Calendar.",
 };
 
+const JOURNAL_OAUTH_ERROR_MESSAGES: Record<string, string> = {
+  access_denied: "Google Drive access was cancelled.",
+  oauth_denied: "Google Drive authorization was denied.",
+  invalid_oauth_state:
+    "Google Drive authorization expired or failed verification. Please try connecting again.",
+  token_exchange_failed:
+    "Could not complete Google Drive connection. Please try again.",
+  session_required:
+    "Please sign in to Endeavor before connecting Google Drive.",
+};
+
 function parseNavParams(search: string): { tab: AppTab; listId: number | null } {
   const params = new URLSearchParams(search);
   const rawTab = params.get("tab");
   const tab: AppTab =
-    rawTab === "calendar" || rawTab === "account" || rawTab === "lists"
+    rawTab === "calendar" ||
+    rawTab === "journal" ||
+    rawTab === "account" ||
+    rawTab === "lists"
       ? rawTab
       : "lists";
   const rawList = params.get("list");
@@ -51,7 +68,14 @@ export default function App() {
   const isDesktop = useMediaQuery("(min-width: 1024px)");
   const [location, setLocation] = useLocation();
   const search = useSearch();
-  const [desktopLayout, setDesktopLayout] = useState<DesktopLayout>("split");
+  const [desktopLayout, setDesktopLayout] = useState<DesktopLayout>(() => {
+    const initialTab = parseNavParams(window.location.search).tab;
+    if (initialTab === "journal" || initialTab === "account") {
+      return initialTab;
+    }
+    return "split";
+  });
+  const [journalAutoSyncToken, setJournalAutoSyncToken] = useState(0);
 
   const { tab, listId } = parseNavParams(search);
 
@@ -100,29 +124,58 @@ export default function App() {
     [navigateParams]
   );
 
-  // Parse and strip ?calendar=connected / ?calendar_error=... once at top level
+  // Parse and strip OAuth redirect params (?calendar=... / ?journal=...) once at top level
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const calConnected = params.get("calendar");
     const calError = params.get("calendar_error");
-    if (!calConnected && !calError) return;
+    const journalConnected = params.get("journal");
+    const journalError = params.get("journal_error");
 
-    params.delete("calendar");
-    params.delete("calendar_error");
-    params.set("tab", "calendar");
-    const nextQuery = params.toString();
-    setLocation(`${window.location.pathname}${nextQuery ? `?${nextQuery}` : ""}`, {
-      replace: true,
-    });
-
-    if (calConnected === "connected") {
-      toast.success("Google Calendar connected successfully.");
-      void queryClient.invalidateQueries({ queryKey: ["calendar"] });
-    } else if (calError) {
-      toast.error(
-        CALENDAR_OAUTH_ERROR_MESSAGES[calError] ??
-          "Google Calendar authorization did not complete. Please try again."
+    if (calConnected || calError) {
+      params.delete("calendar");
+      params.delete("calendar_error");
+      params.set("tab", "calendar");
+      const nextQuery = params.toString();
+      setLocation(
+        `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ""}`,
+        { replace: true }
       );
+
+      if (calConnected === "connected") {
+        toast.success("Google Calendar connected successfully.");
+        void queryClient.invalidateQueries({ queryKey: ["calendar"] });
+      } else if (calError) {
+        toast.error(
+          CALENDAR_OAUTH_ERROR_MESSAGES[calError] ??
+            "Google Calendar authorization did not complete. Please try again."
+        );
+      }
+      return;
+    }
+
+    if (journalConnected || journalError) {
+      params.delete("journal");
+      params.delete("journal_error");
+      params.set("tab", "journal");
+      const nextQuery = params.toString();
+      setLocation(
+        `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ""}`,
+        { replace: true }
+      );
+      setDesktopLayout("journal");
+
+      if (journalConnected === "connected") {
+        clearDriveAccessToken();
+        toast.success("Google Drive connected for Journal.");
+        void queryClient.invalidateQueries({ queryKey: ["journal"] });
+        setJournalAutoSyncToken((prev) => prev + 1);
+      } else if (journalError) {
+        toast.error(
+          JOURNAL_OAUTH_ERROR_MESSAGES[journalError] ??
+            "Google Drive authorization did not complete. Please try again."
+        );
+      }
     }
   }, [queryClient, setLocation]);
 
@@ -144,6 +197,7 @@ export default function App() {
 
   const finishLocalSignOut = useCallback(
     (nextAuth?: AuthMeResponse) => {
+      clearDriveAccessToken();
       clearNonAuthQueries();
       queryClient.setQueryData<AuthMeResponse>(
         ["auth", "me"],
@@ -161,6 +215,7 @@ export default function App() {
 
   useEffect(() => {
     const onUnauthorized = () => {
+      clearDriveAccessToken();
       clearNonAuthQueries();
       queryClient.setQueryData<AuthMeResponse>(["auth", "me"], (prev) => ({
         authenticated: false,
@@ -192,7 +247,12 @@ export default function App() {
 
   function selectDesktopLayout(next: DesktopLayout) {
     setDesktopLayout(next);
-    if (next === "lists" || next === "calendar" || next === "account") {
+    if (
+      next === "lists" ||
+      next === "calendar" ||
+      next === "journal" ||
+      next === "account"
+    ) {
       setTab(next);
     }
   }
@@ -204,6 +264,9 @@ export default function App() {
   const showCalendar = isDesktop
     ? desktopLayout === "split" || desktopLayout === "calendar"
     : tab === "calendar";
+  const showJournal = isDesktop
+    ? desktopLayout === "journal"
+    : tab === "journal";
   const showAccount = isDesktop
     ? desktopLayout === "account"
     : tab === "account";
@@ -237,6 +300,7 @@ export default function App() {
         <LoginScreen
           inviteRequired={auth?.invite_required ?? false}
           onAuthenticated={(nextAuth) => {
+            clearDriveAccessToken();
             clearNonAuthQueries();
             queryClient.setQueryData<AuthMeResponse>(["auth", "me"], nextAuth);
           }}
@@ -298,6 +362,18 @@ export default function App() {
                     >
                       <CalendarDays className="h-3.5 w-3.5" />
                       Calendar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => selectDesktopLayout("journal")}
+                      className={`inline-flex min-h-10 items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs transition ${
+                        desktopLayout === "journal"
+                          ? "crimson-pill-active"
+                          : "crimson-pill"
+                      }`}
+                    >
+                      <BookOpen className="h-3.5 w-3.5" />
+                      Journal
                     </button>
                     <button
                       type="button"
@@ -367,6 +443,16 @@ export default function App() {
                   </div>
                 )}
 
+                {showJournal && (
+                  <JournalPanel
+                    userId={auth.user.id}
+                    timezone={auth.user.timezone || "UTC"}
+                    serverJournalPrefs={auth.user.journal_prefs}
+                    autoSyncToken={journalAutoSyncToken}
+                    onOpenAccount={openAccountView}
+                  />
+                )}
+
                 {showAccount && (
                   <AccountPanel
                     user={auth.user}
@@ -383,13 +469,13 @@ export default function App() {
           {!isDesktop && (
             <nav
               aria-label="Primary navigation"
-              className="fixed inset-x-0 bottom-0 z-20 border-t border-ink-silver/15 bg-fog-abyss/90 px-3 pt-2 pb-[calc(0.6rem+env(safe-area-inset-bottom))] backdrop-blur-xl"
+              className="fixed inset-x-0 bottom-0 z-20 border-t border-ink-silver/15 bg-fog-abyss/90 px-2.5 pt-2 pb-[calc(0.6rem+env(safe-area-inset-bottom))] backdrop-blur-xl"
             >
-              <div className="mx-auto grid max-w-md grid-cols-3 gap-2">
+              <div className="mx-auto grid max-w-md grid-cols-4 gap-1.5">
                 <button
                   type="button"
                   onClick={() => setTab("lists")}
-                  className={`flex min-h-11 items-center justify-center gap-1.5 rounded-2xl py-2.5 text-xs sm:text-sm transition ${
+                  className={`flex min-h-12 flex-col items-center justify-center gap-0.5 rounded-2xl px-1 py-1.5 text-[11px] transition sm:flex-row sm:gap-1.5 sm:text-xs ${
                     tab === "lists" ? "crimson-pill-active" : "crimson-pill"
                   }`}
                 >
@@ -399,7 +485,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setTab("calendar")}
-                  className={`flex min-h-11 items-center justify-center gap-1.5 rounded-2xl py-2.5 text-xs sm:text-sm transition ${
+                  className={`flex min-h-12 flex-col items-center justify-center gap-0.5 rounded-2xl px-1 py-1.5 text-[11px] transition sm:flex-row sm:gap-1.5 sm:text-xs ${
                     tab === "calendar" ? "crimson-pill-active" : "crimson-pill"
                   }`}
                 >
@@ -408,8 +494,18 @@ export default function App() {
                 </button>
                 <button
                   type="button"
+                  onClick={() => setTab("journal")}
+                  className={`flex min-h-12 flex-col items-center justify-center gap-0.5 rounded-2xl px-1 py-1.5 text-[11px] transition sm:flex-row sm:gap-1.5 sm:text-xs ${
+                    tab === "journal" ? "crimson-pill-active" : "crimson-pill"
+                  }`}
+                >
+                  <BookOpen className="h-4 w-4" />
+                  <span>Journal</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setTab("account")}
-                  className={`flex min-h-11 items-center justify-center gap-1.5 rounded-2xl py-2.5 text-xs sm:text-sm transition ${
+                  className={`flex min-h-12 flex-col items-center justify-center gap-0.5 rounded-2xl px-1 py-1.5 text-[11px] transition sm:flex-row sm:gap-1.5 sm:text-xs ${
                     tab === "account" ? "crimson-pill-active" : "crimson-pill"
                   }`}
                 >

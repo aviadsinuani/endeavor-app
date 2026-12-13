@@ -10,7 +10,7 @@
 
 At its core, Endeavor is built around three ideas:
 1. **Think recursively, not in flat lists:** Real goals and projects branch into sub-projects and sub-tasks. Endeavor lets you nest lists inside lists to unlimited depth while automatically rolling up progress from the bottom to the top.
-2. **One calm hub for tasks, time, and reflection:** Bring together your nested to-dos, your real Google Calendar, and (next) a personal journal in one cohesive, distraction-free space.
+2. **One calm hub for tasks, time, and reflection:** Bring together your nested to-dos, your real Google Calendar, and your private Markdown journal in one cohesive, distraction-free space.
 3. **Evolve the software without risking your information:** Code updates ship effortlessly over the web to your phone while your data stays safely separated, backed up, and migrated without data loss.
 
 ---
@@ -46,13 +46,23 @@ Inspired by *Lord of the Mysteries* (Sefirah Castle / Above the Gray Fog), Endea
 - **Stay Signed In:** Optional **"Stay signed in"** checkbox (on by default) backed by persistent signed `HttpOnly` cookies with automatic sliding session renewal so phones stay logged in without constantly re-entering passwords, plus instant login/logout UI transitions without manual page refreshes.
 - **Account Management:** Dedicated **Account** tab to edit display name and timezone, manage connected integrations, change password, **export all lists as JSON** anytime, or permanently delete an account.
 
+### Private Journal ("Diary Above the Fog")
+- **Zero Server Storage:** Zero diary text is ever stored in Neon PostgreSQL or passed through Render. Entries live offline-first on your device (IndexedDB namespaced per user) and sync directly from your browser to `Endeavor Journal/YYYY-MM-DD.md` in your own Google Drive (`drive.file` scope) via a short-lived, memory-only token broker.
+- **Per-User Journal Styles & Reading Comfort:** Every user can pick their own Journal look from a unified `Aa / Style` picker (synced per-user via a tiny `User.journal_prefs` setting + instant `localStorage` mirror):
+  1. **Default (Clean)** *(default for new users)* — unthemed, low-glare Soft Light / Soft Dark design built for calm, effortless daily reading.
+  2. **Roselle's Diary** — stretched goatskin parchment with SVG-displaced organic edges, rawhide spine lacing, wax seal, and Daylight / Candlelight modes.
+  3. **Sefirah Castle** — live `<canvas>` drifting gray fog and clickable orbiting crimson/gold prayer stars with starlight ripples.
+  4. **0-08: Real Notebook** — open 2-page hardcover spread on desktop with baseline-locked lined paper (Cream / Dark Paper).
+  5. **Nighthawk Cabinet** — brushed metal filing drawer with pullable manila folder tabs, typed report sheets, rubber stamps, and a red-string detective corkboard (Day / Noir Slate).
+- **Writing, Navigation & Rich Markdown UX:** Supports **Append** (quick timestamped `### HH:MM` notes), **Edit** (full entry editing with autosave), **Rewrite** (fresh start behind a confirmation dialog), **Write / Preview** toggle, mobile Markdown formatting toolbar, **Day Page / Scroll All / Cards (Tarot Deck)** archive views, **Focus Mode**, plain-English dates (no Roman numerals), and full rich Markdown rendering (GFM tables, task lists, YAML frontmatter, TOC, syntax-highlighted code blocks, KaTeX math, footnotes, safe collapsible `<details>` disclosures, definition lists, and Hebrew+English BiDi — strictly no unsafe raw HTML execution).
+
 ### Bilingual Hebrew + English (BiDi) Support
 - **Automatic Per-Item Direction:** User-authored inputs, task titles, list names, breadcrumbs, calendar events, display names, and dialogs use `dir="auto"`, `unicode-bidi: plaintext`, and `<bdi>` isolation.
 - **Natural Mixed Text:** Pure Hebrew, pure English, and mixed Hebrew+English sentences maintain proper word order, punctuation placement, and alignment without disturbing the LTR app chrome.
 
 ### Installable Mobile PWA & Single-Server Deployment
 - **Add to Home Screen:** Installable directly from Safari (iOS) or Chrome (Android) with an auto-updating service worker—no App Store or Play Store required.
-- **Adaptive Layout:** Bottom navigation bar on mobile (`Lists` | `Calendar` | `Account`) and a multi-column **Split** or focused layout on desktop.
+- **Adaptive Layout:** Bottom navigation bar on mobile (`Lists` | `Calendar` | `Journal` | `Account`) and a multi-column **Split** or focused layout on desktop.
 - **Single-Server Production:** FastAPI serves both the REST API (`/api/*`) and the built React frontend (`frontend/dist`) from one container/port.
 
 ---
@@ -64,6 +74,8 @@ Inspired by *Lord of the Mysteries* (Sefirah Castle / Above the Gray Fog), Endea
 | **Mobile Distribution** | **PWA** instead of native App Store / Play Store app | Zero store fees or review delays; pushing code updates the app on your phone automatically. |
 | **Task Storage** | **Self-referencing `TodoNode` in PostgreSQL/SQLite** instead of Google Tasks | Google Tasks only supports flat 2-level checklists and would break Endeavor's core unlimited nesting, instant speed, and ability to work without Google connected. |
 | **Calendar Storage** | **Google Calendar API directly** | Calendars live best in an existing shared ecosystem (invites, phone alerts, other apps) without duplicating and drifting out of sync. |
+| **Journal Storage** | **User's own IndexedDB + Google Drive (`drive.file`) via Backend Token Broker** | Follows the core principle of using users' own resources for their data: 0 bytes in Neon, zero diary text ever passes through Render, instant offline phone writing, and zero Safari OAuth popup bugs. |
+| **Journal Styles & Preferences** | **5 selectable themes (Default Clean + 4 LOTM) via shared engine + `User.journal_prefs` + `localStorage`** | New users start on a calm, unthemed default; enthusiasts can switch live to any LOTM style. One shared journal engine + CSS tokens + lazy-loaded shells avoids duplicating logic and keeps bundle size lean while syncing preferences across devices. |
 | **Hosting & Database** | **Render (Free Docker) + Neon PostgreSQL (Free, Frankfurt)** | \$0/month with **no credit card required**, database separated from app container, Neon Postgres never expires, and Frankfurt region keeps latency low for UTC+2. |
 | **Safe Updates** | **Alembic Migrations** (`render_as_batch=True`) + Git `dev` -> `main` workflow | Develop and test safely on `dev` (local SQLite or a Neon dev branch); merging to `main` redeploys code and migrates schema safely without wiping existing data. |
 | **Code Philosophy** | **Minimal, package-first stack** | Prefer proven libraries (`FastAPI`, `SQLModel`, `Alembic`, `TanStack Query`, `Tailwind v4`, `react-day-picker`, `date-fns`) over custom plumbing so the app stays easy to understand and maintain. |
@@ -72,15 +84,23 @@ Inspired by *Lord of the Mysteries* (Sefirah Castle / Above the Gray Fog), Endea
 
 ## 5. Planned Features & Future Roadmap
 
-### Next Major Feature Under Consideration: **Journal ("Diary Above the Fog")**
-- A distraction-free personal journal tab inside Endeavor (expanding mobile nav to `Lists` | `Calendar` | `Journal` | `Account`).
-- **Key goals:** Auto-save while typing on mobile, full Hebrew/English BiDi support, clean calendar/date browsing, and privacy-first storage.
-- **Storage strategy decided:**
-  - **Primary (recommended for speed & reliability):** Store in **Neon PostgreSQL** (`journalentry` table via Alembic, optionally **Fernet-encrypted at rest** using Endeavor's existing encryption utilities, and included in JSON Account Export).
-  - **Optional Google Drive integration (`drive.file` scope):** Mirror or store entries inside each user's own `Endeavor Journal/` folder in Google Drive (non-sensitive permission—Endeavor can only see files it created, giving users direct ownership in Drive/Docs).
+### Planned Iterative Improvements
+- **Improving & Polishing Journal Designs:** Continuously refine the 5 Journal styles (tactile materials, mobile ergonomics, micro-interactions, typography, and readability across rich Markdown elements), revisit archived earlier UI concepts when useful, and optionally add new user-selectable journal themes over time.
 
 ### Future Lightweight Ideas *(Only Add If Daily Use Calls For Them)*
 - **Task-to-Calendar Visibility:** One-way push of dated tasks to Google Tasks, or a simple read-only `.ics` calendar feed (avoiding messy 2-way task sync conflicts).
 - **Portable Plain-Text Backups:** Markdown export/sync (e.g., for Obsidian), since indented Markdown checklists map 1-to-1 to Endeavor's unlimited nesting depth.
 - **Fast Mobile Capture & Reminders:** Personal API token for Apple Shortcuts / Android Quick Tiles ("quick add to Inbox") and PWA Web Push notifications or a private reminder bot.
 - **Additional Integrations:** Microsoft Outlook / Microsoft 365 calendar support if other multi-user accounts need work calendars alongside Google.
+
+---
+
+## 6. Possible Future Architectural Changes
+
+### Switching Journal Sync to Render as a "Butler" (Backend-for-Frontend Pattern)
+- **Current choice (V1):** **Token Broker + Direct Phone-to-Drive** — Render holds the encrypted refresh token and hands the phone a short-lived (1-hour), RAM-only `drive.file` access token so journal text travels strictly **Phone ↔ Google Drive** and never passes through Render.
+- **Alternative we may switch to later ("Butler" / Backend Proxy):** Keep **both** the refresh token and the 1-hour access token strictly on Render (identical to how Google Calendar already works). When the user taps **Sync to Drive**, the phone sends the entry to FastAPI on Render, which forwards it straight to the user's Google Drive without storing a copy in Neon or on disk.
+- **When it makes sense to switch:**
+  - If Endeavor ever expands to broader/more sensitive Google scopes or strict enterprise/XSS hardening where **zero** OAuth access tokens should ever exist in browser JavaScript.
+  - If Endeavor moves to an always-on host (eliminating Render's free-tier cold-start wait during sync).
+- **What stays identical if we switch:** Users' `.md` files in `Endeavor Journal/` on Google Drive, the `oauthtoken` table in Neon, and the entire offline-first IndexedDB + `Append / Edit / Rewrite` + `Write / Preview` UI remain completely untouched—only the sync transport moves from frontend `fetch` to FastAPI routes.

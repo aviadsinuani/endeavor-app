@@ -4,6 +4,7 @@ import logging
 import secrets
 from pathlib import Path
 from typing import Annotated, Optional
+from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -55,6 +56,7 @@ class Settings(BaseSettings):
     google_credentials_file: str = Field(default="credentials.json")
     google_credentials_json: Optional[SecretStr] = Field(default=None)
     google_redirect_uri: Optional[str] = Field(default=None)
+    google_drive_redirect_uri: Optional[str] = Field(default=None)
 
     frontend_url: str = Field(default="/")
     frontend_dist_dir: Optional[str] = Field(default=None)
@@ -86,7 +88,12 @@ class Settings(BaseSettings):
             return None
         return value
 
-    @field_validator("google_redirect_uri", "frontend_dist_dir", mode="before")
+    @field_validator(
+        "google_redirect_uri",
+        "google_drive_redirect_uri",
+        "frontend_dist_dir",
+        mode="before",
+    )
     @classmethod
     def _empty_str_to_none(cls, value: object) -> Optional[str]:
         if value is None:
@@ -115,6 +122,16 @@ class Settings(BaseSettings):
     @property
     def resolved_google_credentials_file(self) -> Path:
         return _resolve_backend_path(self.google_credentials_file)
+
+    @property
+    def resolved_google_drive_redirect_uri(self) -> Optional[str]:
+        if self.google_drive_redirect_uri:
+            return self.google_drive_redirect_uri
+        if self.google_redirect_uri:
+            parts = urlsplit(self.google_redirect_uri)
+            if parts.scheme and parts.netloc:
+                return f"{parts.scheme}://{parts.netloc}/api/journal/auth/callback"
+        return None
 
     @property
     def resolved_frontend_dist_dir(self) -> Path:

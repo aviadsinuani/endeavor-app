@@ -14,7 +14,7 @@ description: Comprehensive architecture, design philosophy, data model, security
 
 ### Core Design Ideas
 1. **Unlimited Recursive Thinking for To-Dos:** Real projects rarely fit into flat two-level checklists. Endeavor models all lists and tasks in a **single self-referencing tree (`TodoNode`)** with unlimited nesting depth, breadcrumb drill-down navigation, and live completion percentages rolled up recursively from all descendant tasks.
-2. **Google Calendar as the Calendar Database:** Rather than syncing and duplicating calendar data into a local copy that drifts out of sync, Endeavor talks directly to each user's **primary Google Calendar** via OAuth2. One server-level Google OAuth client serves every Endeavor user; individual users simply click **Connect Google Calendar** in their Account page.
+2. **User-Owned Cloud Resources (Google Calendar & Drive Journal):** Rather than duplicating external data into a local database copy, Endeavor talks directly to each user's **primary Google Calendar** via OAuth2, and stores personal **Journal** Markdown files (`Endeavor Journal/YYYY-MM-DD.md`) strictly in the user's on-device **IndexedDB** + their own **Google Drive** (`drive.file` scope) via a backend token broker—zero diary text ever touches Neon PostgreSQL or FastAPI. One server-level Google OAuth client serves every Endeavor user.
 3. **Minimal Code, Package-First Rule:** Always prefer well-maintained open-source packages over hand-written widgets, date math, CSS resets, cryptography, or OAuth plumbing. Keep every file concise, readable, and focused.
 4. **Upgradeable Without Data Loss:** Every schema change goes through **Alembic** migrations (`render_as_batch=True`), and `DATABASE_URL` works identically on local SQLite (`sqlite:///./endeavor.db`) and cloud PostgreSQL (`postgresql+psycopg://...`).
 5. **Single-Server Simplicity in Production:** In development, Vite HMR proxies `/api/*` to FastAPI; in production (and Docker), FastAPI serves both the REST API and the built `frontend/dist` PWA from one process/port.
@@ -31,7 +31,7 @@ description: Comprehensive architecture, design philosophy, data model, security
 
 ### Minimal Dependency Stack
 - **Backend (`/backend` — Python 3.12+):** `fastapi`, `uvicorn[standard]`, `sqlmodel`, `alembic`, `psycopg[binary]`, `pydantic-settings`, `pydantic[email]`, `slowapi`, `itsdangerous`, `pwdlib[argon2]`, `cryptography`, `requests`, `tzdata`, `google-api-python-client`, `google-auth-oauthlib`.
-- **Frontend (`/frontend` — Node.js / TypeScript):** `react` 19, `react-dom`, `vite` 6, `typescript`, `tailwindcss` v4 + `@tailwindcss/vite`, `vite-plugin-pwa`, `@tanstack/react-query` v5, `wouter`, `sonner`, `lucide-react`, `react-day-picker` v9, `date-fns` v4 + `@date-fns/tz`.
+- **Frontend (`/frontend` — Node.js / TypeScript):** `react` 19, `react-dom`, `vite` 6, `typescript`, `tailwindcss` v4 + `@tailwindcss/vite`, `vite-plugin-pwa`, `@tanstack/react-query` v5, `wouter`, `sonner`, `lucide-react`, `react-day-picker` v9, `date-fns` v4 + `@date-fns/tz`, `idb-keyval`, `react-markdown`, `remark-gfm`, `remark-math`, `rehype-katex`, `katex`, `rehype-highlight`, `rehype-slug`, `github-slugger`.
 - **Root Dev Runner (`/package.json`):** `concurrently` + `scripts/run-backend.mjs`.
 
 ### Repository Structure
@@ -56,7 +56,8 @@ endeavor-app/
 │   │       ├── 0001_initial_todonode.py
 │   │       ├── 0002_add_oauth_token.py
 │   │       ├── 0003_multi_user_accounts.py
-│   │       └── 0004_session_version_and_tz_timestamps.py
+│   │       ├── 0004_session_version_and_tz_timestamps.py
+│   │       └── 0005_user_journal_prefs.py
 │   └── app/
 │       ├── main.py                  # FastAPI app, lifespan migrations, rate limiter, CORS, routers, SPA serving
 │       ├── config.py                # pydantic-settings config, Postgres URL normalization, secrets, Fernet key
@@ -64,15 +65,20 @@ endeavor-app/
 │       ├── migrations.py            # Safe startup/CLI Alembic runner + legacy DB auto-stamp
 │       ├── claim_legacy.py          # Legacy single-user node claiming helper
 │       ├── rate_limit.py            # slowapi rate limiter
-│       ├── models.py                # SQLModel tables (User, TodoNode, OAuthToken)
+│       ├── models.py                # SQLModel tables (User + journal_prefs, TodoNode, OAuthToken)
 │       ├── schemas.py               # Pydantic request/response schemas & validators
 │       ├── auth.py                  # Argon2id hashing, signed cookies (remember_me + sliding renewal), Fernet crypto
 │       ├── google_calendar.py       # App-level client config + per-user encrypted OAuth & API client
+│       ├── google_drive.py          # Per-user encrypted Google Drive (drive.file) OAuth & token broker
+│       ├── services/
+│       │   ├── todo_service.py      # Recursive todo tree & export builders
+│       │   └── google_oauth.py      # Shared Google OAuth broker (locks, refresh, shared-client-safe revoke)
 │       └── routers/
 │           ├── auth.py              # /api/auth/{me,register,login,logout}
-│           ├── account.py           # /api/account/{profile,password,export,""}
+│           ├── account.py           # /api/account/{profile,preferences,password,logout-all,export,""}
 │           ├── todos.py             # /api/todos recursive nested list CRUD
-│           └── calendar.py          # /api/calendar/{status,auth,auth/start,auth/callback,events}
+│           ├── calendar.py          # /api/calendar/{status,auth,auth/start,auth/callback,events}
+│           └── journal.py           # /api/journal/{status,auth,auth/start,auth/callback,token} (zero diary text)
 └── frontend/
     ├── index.html                   # PWA meta tags, Google Fonts (Cinzel, Plus Jakarta Sans, Heebo), manifest link
     ├── vite.config.ts               # Tailwind v4 + VitePWA (autoUpdate Workbox) + /api proxy to 127.0.0.1:8000
@@ -83,15 +89,18 @@ endeavor-app/
     └── src/
         ├── main.tsx                 # React mount, QueryClientProvider, virtual:pwa-register
         ├── index.css                # Tailwind v4, Gray Fog keyframes, Crimson Star, BiDi & DayPicker styles
+        ├── styles/                  # journal-themes.css (semantic [data-journal-theme] tokens & 5 theme skins)
         ├── types.ts                 # TypeScript interfaces matching FastAPI schemas
         ├── api.ts                   # Fetch wrapper (credentials: include, 401 session event handling)
-        ├── App.tsx                  # Auth gate, wouter nav params, mobile bottom nav, desktop split/focused views
-        ├── hooks/                   # useMediaQuery
+        ├── App.tsx                  # Auth gate, wouter nav params, 4-tab mobile nav, desktop split/focused views
+        ├── hooks/                   # useMediaQuery, useJournalPreferences (hybrid localStorage + PATCH sync)
+        ├── lib/                     # frontmatter.ts, journalDb.ts (IndexedDB vault), googleDriveJournal.ts (RAM token + Drive v3)
         └── components/
             ├── GrayFogBackground.tsx
             ├── LoginScreen.tsx      # Sign In / Create Account tabs, Stay signed in toggle, optional invite code
             ├── TodoPanel.tsx        # Nested todo view + subcomponents in components/todos/
             ├── CalendarPanel.tsx    # react-day-picker v9 + Google Calendar CRUD in components/calendar/
+            ├── JournalPanel.tsx     # Shared journal engine + 5 React.lazy theme shells in components/journal/themes/
             ├── AccountPanel.tsx     # Profile, Integrations, Security, Export & Delete in components/account/
             └── ui/                  # ConfirmDialog, CrimsonStar
 ```
@@ -102,7 +111,7 @@ endeavor-app/
 
 ### A. Database & Alembic Migrations (`backend/app/models.py`, `backend/app/migrations.py`)
 Three SQLModel tables power Endeavor:
-1. **`users`**: `id`, `email` (unique, indexed), `display_name`, `password_hash` (Argon2id), `timezone` (default `"UTC"`), `created_at`.
+1. **`users`**: `id`, `email` (unique, indexed), `display_name`, `password_hash` (Argon2id), `timezone` (default `"UTC"`), `token_version`, `journal_prefs` (nullable JSON string storing only `{ theme, mode, font, size }` — zero diary text), `created_at`.
 2. **`todonode`**: `id`, `user_id` (FK -> `users.id` `ON DELETE CASCADE`, indexed), `parent_id` (self-referencing FK -> `todonode.id` `ON DELETE CASCADE`, indexed), `title`, `is_list`, `is_completed`, `due_date`, `position`.
 3. **`oauthtoken`**: `id`, `user_id` (FK -> `users.id` `ON DELETE CASCADE`, indexed), `provider` (e.g., `"google_calendar"`), `account_email`, `token_json` (Fernet-encrypted ciphertext), `updated_at`, with unique constraint `(user_id, provider)`.
 
@@ -136,9 +145,15 @@ Three SQLModel tables power Endeavor:
 - **Disconnect:** `DELETE /api/calendar/auth` deletes the user's `OAuthToken` row and performs best-effort token revocation with Google.
 - **Events CRUD:** `GET/POST/PATCH/DELETE /api/calendar/events` reads/mutates the user's `primary` Google Calendar directly (`singleEvents=True`, `orderBy="startTime"`, supporting both timed ISO datetimes and all-day dates).
 
-### E. Frontend PWA & Single-Server Serving (`main.py`, `App.tsx`)
+### E. Private Journal — "Diary Above the Fog" (`google_drive.py`, `routers/journal.py`, `journalDb.ts`, `googleDriveJournal.ts`, `JournalPanel.tsx`)
+- **Zero Server/DB Diary Storage:** Reuses `oauthtoken` with `provider = "google_drive"` (strictly scoped to `https://www.googleapis.com/auth/drive.file`). No journal table exists in Neon/SQLite and no diary text ever passes through FastAPI.
+- **Token Broker (`POST /api/journal/token`):** Rate-limited (`30/minute`), `Cache-Control: no-store`, refreshes expired credentials with a weakref per-user lock, and returns only `{ access_token, expires_in, account_email }`. Unconnected/expired errors return `401` **without** `X-App-Auth-Required: 1` so Drive expiry never signs the user out of Endeavor.
+- **RAM-Only Frontend Token + IndexedDB Vault:** `googleDriveJournal.ts` holds `access_token` strictly in JS memory (cleared on logout/401/disconnect) and calls Google Drive REST v3 directly from the browser (`Endeavor Journal/YYYY-MM-DD.md` with YAML frontmatter including `bookmarked` and `appProperties` for 1-call listing). `journalDb.ts` persists entries in `idb-keyval` namespaced by `user.id` + `YYYY-MM-DD` for instant offline `Append` / `Edit` / `Rewrite`, `.md` export, and explicit **Sync to Drive**.
+- **Per-User Styles, Shared Engine & Rich Markdown:** `JournalPanel.tsx` owns all state and lazily loads 5 visual shells (`DefaultShell`, `RoselleShell`, `SefirahShell`, `QuillNotebookShell`, `NighthawkShell`) backed by shared UI subcomponents (`components/journal/shared/`) and semantic `[data-journal-theme][data-journal-mode]` tokens (`styles/journal-themes.css`), synced via `useJournalPreferences.ts` (`localStorage` + `PATCH /api/account/preferences`, defaulting to `default`/`light`/`sans`/`md`). The 4 optional LOTM shells (`journal-theme-*.js`), the lazy `JournalMarkdownPreviewImpl` (`journal-markdown-preview-*.{js,css}` using `lowlight`'s `common` language set), and KaTeX fonts are excluded from upfront Workbox precaching and cached on demand (`CacheFirst`), with stale-theme cache pruning on switch and an offline Error Boundary fallback to precached `DefaultShell`. `JournalMarkdownPreview` renders GFM tables/task-lists/footnotes, KaTeX math, YAML frontmatter cards (via shared `lib/frontmatter.ts`), `[[TOC]]`, syntax-highlighted code blocks, definition lists, and safe `<details>` disclosures with **no `rehype-raw`** and **no Roman numerals**.
+
+### F. Frontend PWA & Single-Server Serving (`main.py`, `App.tsx`)
 - In `backend/app/main.py`, all `/api/*` routers are registered first. When `frontend/dist/index.html` exists, FastAPI mounts `/assets` and serves root static PWA files (`/manifest.json`, `/sw.js`, `/icon.svg` with `Cache-Control: no-cache` on `sw.js`, `manifest.json`, and `index.html`), falling back to `index.html` for client routes while ensuring unknown `/api/*` paths always return JSON `404`.
-- **Responsive Navigation:** Mobile (`< lg`) uses a fixed 3-tab bottom bar (`Lists` | `Calendar` | `Account`) with iOS safe-area inset padding; desktop (`>= lg`) defaults to a 12-column **Split** view (`Lists` 7 cols + `Calendar` 5 cols) with header pills to switch between `Split`, `Lists`, `Calendar`, and `Account`.
+- **Responsive Navigation:** Mobile (`< lg`) uses a fixed 4-tab bottom bar (`Lists` | `Calendar` | `Journal` | `Account`) with iOS safe-area inset padding; desktop (`>= lg`) defaults to a 12-column **Split** view (`Lists` 7 cols + `Calendar` 5 cols) with header pills to switch between `Split`, `Lists`, `Calendar`, `Journal`, and `Account`.
 
 ---
 

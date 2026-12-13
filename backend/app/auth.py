@@ -21,6 +21,7 @@ from .models import User
 _password_hasher = PasswordHash.recommended()
 
 OAUTH_STATE_COOKIE_NAME = "endeavor_oauth_state"
+DRIVE_OAUTH_STATE_COOKIE_NAME = "endeavor_drive_oauth_state"
 OAUTH_STATE_MAX_AGE_SECONDS = 600  # 10 minutes
 
 
@@ -252,12 +253,19 @@ def set_oauth_state_cookie(
     user_id: int,
     state: str,
     code_verifier: Optional[str],
+    provider: str = "google_calendar",
+    cookie_name: str = OAUTH_STATE_COOKIE_NAME,
 ) -> None:
     value = _get_oauth_serializer().dumps(
-        {"uid": user_id, "state": state, "code_verifier": code_verifier}
+        {
+            "uid": user_id,
+            "state": state,
+            "code_verifier": code_verifier,
+            "provider": provider,
+        }
     )
     response.set_cookie(
-        key=OAUTH_STATE_COOKIE_NAME,
+        key=cookie_name,
         value=value,
         max_age=OAUTH_STATE_MAX_AGE_SECONDS,
         httponly=True,
@@ -267,8 +275,12 @@ def set_oauth_state_cookie(
     )
 
 
-def read_oauth_state_cookie(request: Request) -> Optional[dict[str, Any]]:
-    raw = request.cookies.get(OAUTH_STATE_COOKIE_NAME)
+def read_oauth_state_cookie(
+    request: Request,
+    *,
+    cookie_name: str = OAUTH_STATE_COOKIE_NAME,
+) -> Optional[dict[str, Any]]:
+    raw = request.cookies.get(cookie_name)
     if not raw:
         return None
     try:
@@ -278,9 +290,14 @@ def read_oauth_state_cookie(request: Request) -> Optional[dict[str, Any]]:
         return None
 
 
-def clear_oauth_state_cookie(response: Response, request: Request) -> None:
+def clear_oauth_state_cookie(
+    response: Response,
+    request: Request,
+    *,
+    cookie_name: str = OAUTH_STATE_COOKIE_NAME,
+) -> None:
     response.delete_cookie(
-        key=OAUTH_STATE_COOKIE_NAME,
+        key=cookie_name,
         httponly=True,
         samesite="lax",
         secure=is_secure_request(request),

@@ -50,9 +50,9 @@ export function AccountPanel({
       </div>
 
       <ProfileCard user={user} onUserUpdated={onUserUpdated} />
-      <IntegrationsCard />
+      <IntegrationsCard userId={user.id} />
       <SecurityCard onSignedOutAll={onSessionRevoked} />
-      <DangerZoneCard onAccountDeleted={onSessionRevoked} />
+      <DangerZoneCard userId={user.id} onAccountDeleted={onSessionRevoked} />
     </section>
   );
 }

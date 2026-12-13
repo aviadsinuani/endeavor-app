@@ -3,12 +3,18 @@ import { useMutation } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Download, ShieldAlert, Trash2 } from "lucide-react";
 import { accountApi } from "../../api";
+import { clearDriveAccessToken } from "../../lib/googleDriveJournal";
+import { clearUserJournalData } from "../../lib/journalDb";
 
 interface DangerZoneCardProps {
+  userId: number;
   onAccountDeleted: () => void;
 }
 
-export function DangerZoneCard({ onAccountDeleted }: DangerZoneCardProps) {
+export function DangerZoneCard({
+  userId,
+  onAccountDeleted,
+}: DangerZoneCardProps) {
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [deletePassword, setDeletePassword] = useState("");
 
@@ -21,7 +27,14 @@ export function DangerZoneCard({ onAccountDeleted }: DangerZoneCardProps) {
 
   const deleteMutation = useMutation({
     mutationFn: () => accountApi.deleteAccount(deletePassword),
-    onSuccess: () => {
+    onSuccess: async () => {
+      clearDriveAccessToken();
+      try {
+        await clearUserJournalData(userId);
+        window.localStorage.removeItem(`endeavor:journal_prefs:${userId}`);
+      } catch {
+        // Best-effort cleanup of local diary & prefs on this device
+      }
       toast.success("Account deleted.");
       onAccountDeleted();
     },

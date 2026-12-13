@@ -20,6 +20,7 @@ backend/token.json
 node_modules/
 frontend/node_modules/
 frontend/dist/
+*.tsbuildinfo
 frontend/.env*
 !frontend/.env.example
 
