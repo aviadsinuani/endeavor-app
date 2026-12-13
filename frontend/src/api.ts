@@ -3,6 +3,9 @@ import type {
   CalendarEvent,
   CalendarEventInput,
   CalendarStatus,
+  JournalPreferencesUpdate,
+  JournalStatus,
+  JournalToken,
   TodoNode,
   TodoViewResponse,
   User,
@@ -77,6 +80,7 @@ export const authApi = {
     password: string;
     timezone?: string;
     invite_code?: string;
+    remember_me?: boolean;
   }): Promise<AuthMeResponse> {
     return request<AuthMeResponse>("/api/auth/register", {
       method: "POST",
@@ -84,7 +88,11 @@ export const authApi = {
     });
   },
 
-  login(payload: { email: string; password: string }): Promise<AuthMeResponse> {
+  login(payload: {
+    email: string;
+    password: string;
+    remember_me?: boolean;
+  }): Promise<AuthMeResponse> {
     return request<AuthMeResponse>("/api/auth/login", {
       method: "POST",
       body: JSON.stringify(payload),
@@ -107,6 +115,13 @@ export const accountApi = {
     });
   },
 
+  updatePreferences(payload: JournalPreferencesUpdate): Promise<User> {
+    return request<User>("/api/account/preferences", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  },
+
   changePassword(payload: {
     current_password: string;
     new_password: string;
@@ -115,6 +130,10 @@ export const accountApi = {
       method: "POST",
       body: JSON.stringify(payload),
     });
+  },
+
+  logoutAll(): Promise<void> {
+    return request<void>("/api/account/logout-all", { method: "POST" });
   },
 
   async downloadExport(): Promise<void> {
@@ -234,5 +253,23 @@ export const calendarApi = {
         method: "DELETE",
       }
     );
+  },
+};
+
+export const journalApi = {
+  getStatus(signal?: AbortSignal): Promise<JournalStatus> {
+    return request<JournalStatus>("/api/journal/status", { signal });
+  },
+
+  authenticate(): Promise<JournalStatus> {
+    return request<JournalStatus>("/api/journal/auth", { method: "POST" });
+  },
+
+  disconnect(): Promise<JournalStatus> {
+    return request<JournalStatus>("/api/journal/auth", { method: "DELETE" });
+  },
+
+  mintToken(): Promise<JournalToken> {
+    return request<JournalToken>("/api/journal/token", { method: "POST" });
   },
 };

@@ -94,10 +94,11 @@ export function ProfileCard({ user, onUserUpdated }: ProfileCardProps) {
           <span className="text-xs text-ink-silver">Display Name</span>
           <input
             type="text"
+            dir="auto"
             required
             value={displayName}
             onChange={(e) => setDisplayName(e.target.value)}
-            className="crimson-input rounded-xl px-3.5 py-2.5 text-base sm:text-sm"
+            className="crimson-input bidi-text rounded-xl px-3.5 py-2.5 text-base sm:text-sm"
           />
         </label>
 

@@ -348,9 +348,17 @@ export function CalendarPanel({ timezone, onOpenAccount }: CalendarPanelProps) {
         open={pendingDelete !== null}
         title="Delete Calendar Event"
         description={
-          pendingDelete
-            ? `Delete "${pendingDelete.summary}" from your primary Google Calendar?`
-            : ""
+          pendingDelete ? (
+            <>
+              Delete &ldquo;
+              <bdi dir="auto" className="bidi-isolate font-medium text-ink-parchment">
+                {pendingDelete.summary}
+              </bdi>
+              &rdquo; from your primary Google Calendar?
+            </>
+          ) : (
+            ""
+          )
         }
         confirmLabel="Delete Event"
         loading={deleteMutation.isPending}

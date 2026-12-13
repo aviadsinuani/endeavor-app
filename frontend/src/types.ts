@@ -33,6 +33,21 @@ export interface CalendarStatus {
   message: string;
 }
 
+export interface JournalStatus {
+  configured: boolean;
+  authenticated: boolean;
+  auth_mode: "web" | "local";
+  auth_start_url: string | null;
+  account_email: string | null;
+  message: string;
+}
+
+export interface JournalToken {
+  access_token: string;
+  expires_in: number;
+  account_email: string | null;
+}
+
 export interface CalendarEvent {
   id: string;
   summary: string;
@@ -53,11 +68,31 @@ export interface CalendarEventInput {
   all_day: boolean;
 }
 
+export type JournalTheme =
+  | "default"
+  | "roselle"
+  | "sefirah"
+  | "quill"
+  | "nighthawk";
+export type JournalMode = "light" | "dark";
+export type JournalFont = "sans" | "serif";
+export type JournalSize = "sm" | "md" | "lg";
+
+export interface JournalPreferences {
+  theme: JournalTheme;
+  mode: JournalMode;
+  font: JournalFont;
+  size: JournalSize;
+}
+
+export type JournalPreferencesUpdate = Partial<JournalPreferences>;
+
 export interface User {
   id: number;
   email: string;
   display_name: string;
   timezone: string;
+  journal_prefs?: JournalPreferences;
   created_at: string;
 }
 

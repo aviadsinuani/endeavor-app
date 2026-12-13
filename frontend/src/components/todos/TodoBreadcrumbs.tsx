@@ -45,7 +45,9 @@ export function TodoBreadcrumbs({
               }`}
               title={crumb.title}
             >
-              {crumb.title}
+              <bdi dir="auto" className="bidi-isolate">
+                {crumb.title}
+              </bdi>
             </button>
           </div>
         );

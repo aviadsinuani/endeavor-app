@@ -15,9 +15,13 @@ from .google_calendar import (
     GoogleCalendarNotAuthenticatedError,
     GoogleCalendarNotConfiguredError,
 )
+from .google_drive import (
+    GoogleDriveNotAuthenticatedError,
+    GoogleDriveNotConfiguredError,
+)
 from .migrations import run_migrations
 from .rate_limit import limiter
-from .routers import account, auth, calendar, todos
+from .routers import account, auth, calendar, journal, todos
 
 logger = logging.getLogger("endeavor.main")
 
@@ -62,15 +66,38 @@ async def _handle_calendar_not_authenticated(
     )
 
 
+@app.exception_handler(GoogleDriveNotConfiguredError)
+async def _handle_drive_not_configured(
+    _request: Request, exc: GoogleDriveNotConfiguredError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={"detail": str(exc)},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.exception_handler(GoogleDriveNotAuthenticatedError)
+async def _handle_drive_not_authenticated(
+    _request: Request, exc: GoogleDriveNotAuthenticatedError
+) -> JSONResponse:
+    # Intentionally omits X-App-Auth-Required so Drive 401 never logs the user out of Endeavor
+    return JSONResponse(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        content={"detail": str(exc)},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.exception_handler(HttpError)
 async def _handle_google_http_error(
     _request: Request, exc: HttpError
 ) -> JSONResponse:
     code = exc.resp.status if exc.resp is not None else status.HTTP_502_BAD_GATEWAY
-    logger.warning("Google Calendar API HTTP %s: %s", code, exc._get_reason())
+    logger.warning("Google API HTTP %s: %s", code, exc._get_reason())
     return JSONResponse(
         status_code=code,
-        content={"detail": f"Google Calendar API error: {exc._get_reason()}"},
+        content={"detail": f"Google API error: {exc._get_reason()}"},
     )
 
 
@@ -87,6 +114,7 @@ app.include_router(auth.router)
 app.include_router(account.router)
 app.include_router(todos.router)
 app.include_router(calendar.router)
+app.include_router(journal.router)
 
 
 @app.get("/api/health")

@@ -1,5 +1,6 @@
 # Python / Backend
 backend/.venv/
+backend/.pytest_cache/
 backend/__pycache__/
 backend/app/__pycache__/
 backend/app/routers/__pycache__/
@@ -19,6 +20,7 @@ backend/token.json
 node_modules/
 frontend/node_modules/
 frontend/dist/
+*.tsbuildinfo
 frontend/.env*
 !frontend/.env.example
 

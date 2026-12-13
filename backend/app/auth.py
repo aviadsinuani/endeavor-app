@@ -1,3 +1,5 @@
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 import hmac
 from typing import Any, Optional
@@ -19,7 +21,16 @@ from .models import User
 _password_hasher = PasswordHash.recommended()
 
 OAUTH_STATE_COOKIE_NAME = "endeavor_oauth_state"
+DRIVE_OAUTH_STATE_COOKIE_NAME = "endeavor_drive_oauth_state"
 OAUTH_STATE_MAX_AGE_SECONDS = 600  # 10 minutes
+
+
+@dataclass(frozen=True, slots=True)
+class SessionInfo:
+    user_id: int
+    token_version: int
+    remember_me: bool
+    issued_at: datetime
 
 
 @lru_cache(maxsize=1)
@@ -94,7 +105,7 @@ def is_secure_request(request: Request) -> bool:
     )
     if forwarded_proto:
         return forwarded_proto == "https"
-    return request.url.scheme == "https"
+    return request.url.scheme == "https" or request.scope.get("scheme") == "https"
 
 
 def require_user_id(user: User) -> int:
@@ -106,34 +117,81 @@ def require_user_id(user: User) -> int:
     return user.id
 
 
-def create_session_token(user: User) -> str:
+def create_session_token(user: User, *, remember_me: bool = True) -> str:
     uid = require_user_id(user)
-    return _get_session_serializer().dumps({"uid": uid, "tv": user.token_version})
+    return _get_session_serializer().dumps(
+        {"uid": uid, "tv": user.token_version, "rm": remember_me}
+    )
 
 
-def decode_session_token(token: Optional[str]) -> Optional[tuple[int, int]]:
+def decode_session_token(token: Optional[str]) -> Optional[SessionInfo]:
     if not token:
         return None
     try:
-        payload = _get_session_serializer().loads(
-            token, max_age=settings.session_max_age_seconds
+        payload, issued_at = _get_session_serializer().loads(
+            token,
+            max_age=settings.session_max_age_seconds,
+            return_timestamp=True,
         )
-        if (
-            isinstance(payload, dict)
-            and isinstance(payload.get("uid"), int)
-            and isinstance(payload.get("tv"), int)
-        ):
-            return payload["uid"], payload["tv"]
-        return None
     except (BadSignature, SignatureExpired):
         return None
 
+    if not (
+        isinstance(payload, dict)
+        and type(payload.get("uid")) is int
+        and type(payload.get("tv")) is int
+    ):
+        return None
 
-def set_session_cookie(response: Response, request: Request, user: User) -> None:
+    # Backward-compatible: tokens issued before "rm" default to remembered=True
+    remember_me = bool(payload.get("rm", True))
+
+    if issued_at.tzinfo is None:
+        issued_at = issued_at.replace(tzinfo=timezone.utc)
+
+    # Enforce shorter server-side TTL for non-remembered browser session cookies
+    if not remember_me:
+        age_seconds = (datetime.now(timezone.utc) - issued_at).total_seconds()
+        if age_seconds > settings.session_ephemeral_max_age_seconds:
+            return None
+
+    return SessionInfo(
+        user_id=payload["uid"],
+        token_version=payload["tv"],
+        remember_me=remember_me,
+        issued_at=issued_at,
+    )
+
+
+def should_renew_session(info: SessionInfo) -> bool:
+    if not info.remember_me:
+        return False
+    age_seconds = (datetime.now(timezone.utc) - info.issued_at).total_seconds()
+    return age_seconds >= settings.session_renew_after_seconds
+
+
+def set_session_cookie(
+    response: Response,
+    request: Request,
+    user: User,
+    *,
+    remember_me: bool = True,
+) -> None:
+    token = create_session_token(user, remember_me=remember_me)
+    if remember_me:
+        max_age: Optional[int] = settings.session_max_age_seconds
+        expires: Optional[datetime] = datetime.now(timezone.utc) + timedelta(
+            seconds=settings.session_max_age_seconds
+        )
+    else:
+        max_age = None
+        expires = None
+
     response.set_cookie(
         key=settings.session_cookie_name,
-        value=create_session_token(user),
-        max_age=settings.session_max_age_seconds,
+        value=token,
+        max_age=max_age,
+        expires=expires,
         httponly=True,
         samesite="lax",
         secure=is_secure_request(request),
@@ -151,30 +209,41 @@ def clear_session_cookie(response: Response, request: Request) -> None:
     )
 
 
-def get_optional_user(
+def get_optional_session(
     request: Request,
     session: Session = Depends(get_session),
+) -> Optional[tuple[User, SessionInfo]]:
+    info = decode_session_token(request.cookies.get(settings.session_cookie_name))
+    if info is None:
+        return None
+    user = session.get(User, info.user_id)
+    if user is None or user.token_version != info.token_version:
+        return None
+    return user, info
+
+
+def get_optional_user(
+    current: Optional[tuple[User, SessionInfo]] = Depends(get_optional_session),
 ) -> Optional[User]:
-    decoded = decode_session_token(request.cookies.get(settings.session_cookie_name))
-    if decoded is None:
-        return None
-    uid, token_version = decoded
-    user = session.get(User, uid)
-    if user is None or user.token_version != token_version:
-        return None
-    return user
+    return current[0] if current is not None else None
 
 
-def get_current_user(
-    user: Optional[User] = Depends(get_optional_user),
-) -> User:
-    if user is None or user.id is None:
+def get_current_session(
+    current: Optional[tuple[User, SessionInfo]] = Depends(get_optional_session),
+) -> tuple[User, SessionInfo]:
+    if current is None or current[0].id is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required",
             headers={"X-App-Auth-Required": "1"},
         )
-    return user
+    return current
+
+
+def get_current_user(
+    current: tuple[User, SessionInfo] = Depends(get_current_session),
+) -> User:
+    return current[0]
 
 
 def set_oauth_state_cookie(
@@ -184,12 +253,19 @@ def set_oauth_state_cookie(
     user_id: int,
     state: str,
     code_verifier: Optional[str],
+    provider: str = "google_calendar",
+    cookie_name: str = OAUTH_STATE_COOKIE_NAME,
 ) -> None:
     value = _get_oauth_serializer().dumps(
-        {"uid": user_id, "state": state, "code_verifier": code_verifier}
+        {
+            "uid": user_id,
+            "state": state,
+            "code_verifier": code_verifier,
+            "provider": provider,
+        }
     )
     response.set_cookie(
-        key=OAUTH_STATE_COOKIE_NAME,
+        key=cookie_name,
         value=value,
         max_age=OAUTH_STATE_MAX_AGE_SECONDS,
         httponly=True,
@@ -199,8 +275,12 @@ def set_oauth_state_cookie(
     )
 
 
-def read_oauth_state_cookie(request: Request) -> Optional[dict[str, Any]]:
-    raw = request.cookies.get(OAUTH_STATE_COOKIE_NAME)
+def read_oauth_state_cookie(
+    request: Request,
+    *,
+    cookie_name: str = OAUTH_STATE_COOKIE_NAME,
+) -> Optional[dict[str, Any]]:
+    raw = request.cookies.get(cookie_name)
     if not raw:
         return None
     try:
@@ -210,9 +290,14 @@ def read_oauth_state_cookie(request: Request) -> Optional[dict[str, Any]]:
         return None
 
 
-def clear_oauth_state_cookie(response: Response, request: Request) -> None:
+def clear_oauth_state_cookie(
+    response: Response,
+    request: Request,
+    *,
+    cookie_name: str = OAUTH_STATE_COOKIE_NAME,
+) -> None:
     response.delete_cookie(
-        key=OAUTH_STATE_COOKIE_NAME,
+        key=cookie_name,
         httponly=True,
         samesite="lax",
         secure=is_secure_request(request),

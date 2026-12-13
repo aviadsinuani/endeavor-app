@@ -4,8 +4,9 @@ import logging
 import secrets
 from pathlib import Path
 from typing import Annotated, Optional
+from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 logger = logging.getLogger("endeavor.config")
@@ -47,12 +48,15 @@ class Settings(BaseSettings):
     session_secret: Optional[SecretStr] = Field(default=None)
     token_encryption_key: Optional[SecretStr] = Field(default=None)
     session_cookie_name: str = Field(default="endeavor_session")
-    session_max_age_seconds: int = Field(default=60 * 60 * 24 * 30, ge=60)
+    session_max_age_seconds: int = Field(default=60 * 60 * 24 * 90, ge=60)
+    session_ephemeral_max_age_seconds: int = Field(default=60 * 60 * 24, ge=60)
+    session_renew_after_seconds: int = Field(default=60 * 60 * 24, ge=60)
     invite_code: Optional[SecretStr] = Field(default=None)
 
     google_credentials_file: str = Field(default="credentials.json")
     google_credentials_json: Optional[SecretStr] = Field(default=None)
     google_redirect_uri: Optional[str] = Field(default=None)
+    google_drive_redirect_uri: Optional[str] = Field(default=None)
 
     frontend_url: str = Field(default="/")
     frontend_dist_dir: Optional[str] = Field(default=None)
@@ -84,7 +88,12 @@ class Settings(BaseSettings):
             return None
         return value
 
-    @field_validator("google_redirect_uri", "frontend_dist_dir", mode="before")
+    @field_validator(
+        "google_redirect_uri",
+        "google_drive_redirect_uri",
+        "frontend_dist_dir",
+        mode="before",
+    )
     @classmethod
     def _empty_str_to_none(cls, value: object) -> Optional[str]:
         if value is None:
@@ -98,9 +107,31 @@ class Settings(BaseSettings):
         cleaned = str(value or "/").strip()
         return cleaned if cleaned else "/"
 
+    @model_validator(mode="after")
+    def _validate_session_ttls(self) -> "Settings":
+        if self.session_ephemeral_max_age_seconds > self.session_max_age_seconds:
+            raise ValueError(
+                "session_ephemeral_max_age_seconds must be <= session_max_age_seconds"
+            )
+        if self.session_renew_after_seconds >= self.session_max_age_seconds:
+            raise ValueError(
+                "session_renew_after_seconds must be < session_max_age_seconds"
+            )
+        return self
+
     @property
     def resolved_google_credentials_file(self) -> Path:
         return _resolve_backend_path(self.google_credentials_file)
+
+    @property
+    def resolved_google_drive_redirect_uri(self) -> Optional[str]:
+        if self.google_drive_redirect_uri:
+            return self.google_drive_redirect_uri
+        if self.google_redirect_uri:
+            parts = urlsplit(self.google_redirect_uri)
+            if parts.scheme and parts.netloc:
+                return f"{parts.scheme}://{parts.netloc}/api/journal/auth/callback"
+        return None
 
     @property
     def resolved_frontend_dist_dir(self) -> Path:
@@ -129,6 +160,13 @@ def get_session_secret(*, persist_if_missing: bool = False) -> str:
         try:
             stored = secret_file.read_text(encoding="utf-8").strip()
             if stored:
+                if persist_if_missing:
+                    logger.warning(
+                        "SESSION_SECRET env var is not set; using local %s. "
+                        "In cloud/container production (e.g., Render/Docker), ephemeral filesystems "
+                        "lose .session_secret on restart and log out all users—set SESSION_SECRET in env.",
+                        secret_file.name,
+                    )
                 _runtime_session_secret = stored
                 return stored
         except OSError:
@@ -139,12 +177,14 @@ def get_session_secret(*, persist_if_missing: bool = False) -> str:
         try:
             secret_file.write_text(generated, encoding="utf-8")
             logger.warning(
-                "SESSION_SECRET not set; initialized local secret file. "
-                "Set SESSION_SECRET in production."
+                "SESSION_SECRET env var is not set; initialized local %s. "
+                "Set SESSION_SECRET in production so restarts/redeploys do not invalidate mobile sessions.",
+                secret_file.name,
             )
         except OSError:
             logger.warning(
-                "SESSION_SECRET not set and filesystem is read-only; using ephemeral secret."
+                "SESSION_SECRET env var is not set and filesystem is read-only; using ephemeral secret. "
+                "All sessions will be invalidated on server restart—set SESSION_SECRET in env!"
             )
     _runtime_session_secret = generated
     return generated

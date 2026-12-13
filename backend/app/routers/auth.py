@@ -5,12 +5,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from ..auth import (
+    SessionInfo,
     clear_session_cookie,
     get_dummy_password_hash,
-    get_optional_user,
+    get_optional_session,
     hash_password,
     is_invite_required,
     set_session_cookie,
+    should_renew_session,
     verify_invite_code,
     verify_password,
 )
@@ -27,18 +29,34 @@ from ..schemas import (
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 
+def _set_no_store(response: Response) -> None:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
+
 @router.get("/me", response_model=AuthMeResponse)
 def auth_me(
-    current_user: Optional[User] = Depends(get_optional_user),
+    request: Request,
+    response: Response,
+    current_session: Optional[tuple[User, SessionInfo]] = Depends(get_optional_session),
 ) -> AuthMeResponse:
+    _set_no_store(response)
+
+    if current_session is None:
+        return AuthMeResponse(
+            authenticated=False,
+            invite_required=is_invite_required(),
+            user=None,
+        )
+
+    current_user, session_info = current_session
+    if should_renew_session(session_info):
+        set_session_cookie(response, request, current_user, remember_me=True)
+
     return AuthMeResponse(
-        authenticated=current_user is not None,
+        authenticated=True,
         invite_required=is_invite_required(),
-        user=(
-            UserRead.model_validate(current_user, from_attributes=True)
-            if current_user is not None
-            else None
-        ),
+        user=UserRead.model_validate(current_user, from_attributes=True),
     )
 
 
@@ -52,6 +70,8 @@ def auth_register(
     response: Response,
     session: Session = Depends(get_session),
 ) -> AuthMeResponse:
+    _set_no_store(response)
+
     if not verify_invite_code(payload.invite_code):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -82,7 +102,7 @@ def auth_register(
         ) from None
     session.refresh(user)
 
-    set_session_cookie(response, request, user)
+    set_session_cookie(response, request, user, remember_me=payload.remember_me)
     return AuthMeResponse(
         authenticated=True,
         invite_required=is_invite_required(),
@@ -98,6 +118,8 @@ def auth_login(
     response: Response,
     session: Session = Depends(get_session),
 ) -> AuthMeResponse:
+    _set_no_store(response)
+
     user = session.exec(select(User).where(User.email == payload.email)).first()
 
     if user is None or user.id is None:
@@ -114,7 +136,7 @@ def auth_login(
             detail="Invalid email or password",
         )
 
-    set_session_cookie(response, request, user)
+    set_session_cookie(response, request, user, remember_me=payload.remember_me)
     return AuthMeResponse(
         authenticated=True,
         invite_required=is_invite_required(),
@@ -124,6 +146,7 @@ def auth_login(
 
 @router.post("/logout", response_model=AuthMeResponse)
 def auth_logout(request: Request, response: Response) -> AuthMeResponse:
+    _set_no_store(response)
     clear_session_cookie(response, request)
     return AuthMeResponse(
         authenticated=False,

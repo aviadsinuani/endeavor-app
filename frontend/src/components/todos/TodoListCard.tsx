@@ -50,6 +50,7 @@ export function TodoListCard({
           <div className="flex flex-1 items-center gap-1.5">
             <input
               type="text"
+              dir="auto"
               value={draftTitle}
               onChange={(e) => setDraftTitle(e.target.value)}
               onKeyDown={(e) => {
@@ -57,7 +58,7 @@ export function TodoListCard({
                 if (e.key === "Escape") setEditing(false);
               }}
               autoFocus
-              className="crimson-input flex-1 rounded-lg px-2.5 py-2 text-base sm:text-sm"
+              className="crimson-input bidi-text flex-1 rounded-lg px-2.5 py-2 text-base sm:text-sm"
             />
             <button
               type="button"
@@ -91,7 +92,10 @@ export function TodoListCard({
                       isComplete ? "text-astral-gold" : "text-crimson-flare"
                     }`}
                   />
-                  <span className="font-mystic truncate text-sm font-semibold text-ink-parchment sm:text-base">
+                  <span
+                    dir="auto"
+                    className="font-mystic block min-w-0 flex-1 truncate text-left text-sm font-semibold text-ink-parchment sm:text-base"
+                  >
                     {node.title}
                   </span>
                 </div>

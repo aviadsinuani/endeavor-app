@@ -1,9 +1,10 @@
 @import "tailwindcss";
 @import "react-day-picker/style.css";
+@import "./styles/journal-themes.css";
 
 @theme {
-  --font-display: "Cinzel", Georgia, "Times New Roman", serif;
-  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-display: "Cinzel", "Heebo", Georgia, "Times New Roman", serif;
+  --font-sans: "Plus Jakarta Sans", "Heebo", system-ui, -apple-system, sans-serif;
 
   --color-fog-abyss: #08090d;
   --color-fog-slate: #12151e;
@@ -34,6 +35,16 @@ body,
 .font-mystic {
   font-family: var(--font-display);
   letter-spacing: 0.04em;
+}
+
+/* Automatic per-item/per-paragraph BiDi support for Hebrew & mixed Hebrew/English text */
+.bidi-text {
+  unicode-bidi: plaintext;
+  text-align: start;
+}
+
+.bidi-isolate {
+  unicode-bidi: isolate;
 }
 
 /* Multi-plane Sefirah Castle Gray Fog */
@@ -309,7 +320,8 @@ dialog.sefirah-dialog::backdrop {
   box-shadow: 0 0 12px rgba(230, 57, 70, 0.35);
 }
 
-.crimson-checkbox-checked {
+.crimson-checkbox-checked,
+.crimson-checkbox-checked-static {
   background: linear-gradient(145deg, #c92434 0%, #a31624 60%, #7f101c 100%);
   border-color: rgba(255, 175, 182, 0.55);
   color: #f9f3eb;
@@ -457,6 +469,34 @@ dialog.sefirah-dialog::backdrop {
 }
 
 .endeavor-calendar .rdp-selected.rdp-has-event .rdp-day_button::after {
+  background: #f9f3eb;
+  box-shadow: none;
+}
+
+.endeavor-calendar .rdp-has-journal:not(.rdp-selected) .rdp-day_button {
+  position: relative;
+  border-color: rgba(200, 169, 110, 0.36);
+  background: radial-gradient(
+    circle,
+    rgba(200, 169, 110, 0.2) 0%,
+    rgba(200, 169, 110, 0.04) 72%
+  );
+}
+
+.endeavor-calendar .rdp-has-journal .rdp-day_button::after {
+  content: "";
+  position: absolute;
+  bottom: 4px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  background: var(--color-astral-gold);
+  box-shadow: 0 0 6px var(--color-astral-gold);
+}
+
+.endeavor-calendar .rdp-selected.rdp-has-journal .rdp-day_button::after {
   background: #f9f3eb;
   box-shadow: none;
 }

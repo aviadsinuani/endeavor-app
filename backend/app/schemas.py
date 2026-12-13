@@ -1,5 +1,6 @@
 from datetime import date, datetime
-from typing import Annotated, Optional
+import json
+from typing import Annotated, Any, Literal, Optional
 from zoneinfo import available_timezones
 
 from pydantic import (
@@ -174,7 +175,64 @@ class CalendarStatusResponse(BaseModel):
     message: str
 
 
-# --- Auth & Account Schemas ---
+# --- Journal (Google Drive Token Broker) Schemas ---
+
+
+class JournalStatusResponse(BaseModel):
+    configured: bool
+    authenticated: bool
+    auth_mode: str = "local"
+    auth_start_url: Optional[str] = None
+    account_email: Optional[str] = None
+    message: str
+
+
+class JournalTokenResponse(BaseModel):
+    access_token: str
+    expires_in: int
+    account_email: Optional[str] = None
+
+
+# --- Journal Preferences & Auth/Account Schemas ---
+
+JournalTheme = Literal["default", "roselle", "sefirah", "quill", "nighthawk"]
+JournalMode = Literal["light", "dark"]
+JournalFont = Literal["sans", "serif"]
+JournalSize = Literal["sm", "md", "lg"]
+
+
+class JournalPreferences(BaseModel):
+    theme: JournalTheme = "default"
+    mode: JournalMode = "light"
+    font: JournalFont = "sans"
+    size: JournalSize = "md"
+
+
+class JournalPreferencesUpdate(BaseModel):
+    theme: Optional[JournalTheme] = None
+    mode: Optional[JournalMode] = None
+    font: Optional[JournalFont] = None
+    size: Optional[JournalSize] = None
+
+
+def resolve_journal_prefs(raw: Any) -> JournalPreferences:
+    """Resolve stored JSON string (or None / dict) into validated JournalPreferences."""
+    if isinstance(raw, JournalPreferences):
+        return raw
+    if not raw:
+        return JournalPreferences()
+    data: Any = raw
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            return JournalPreferences()
+    if not isinstance(data, dict):
+        return JournalPreferences()
+    try:
+        return JournalPreferences.model_validate(data)
+    except ValidationError:
+        return JournalPreferences()
 
 
 class UserRead(BaseModel):
@@ -184,7 +242,13 @@ class UserRead(BaseModel):
     email: str
     display_name: str
     timezone: str
+    journal_prefs: JournalPreferences = Field(default_factory=JournalPreferences)
     created_at: datetime
+
+    @field_validator("journal_prefs", mode="before")
+    @classmethod
+    def _parse_journal_prefs(cls, value: Any) -> JournalPreferences:
+        return resolve_journal_prefs(value)
 
 
 class AuthMeResponse(BaseModel):
@@ -205,6 +269,7 @@ class AuthRegisterRequest(BaseModel):
     invite_code: Optional[
         Annotated[str, StringConstraints(strip_whitespace=True)]
     ] = None
+    remember_me: bool = True
 
     @field_validator("email", mode="after")
     @classmethod
@@ -220,6 +285,7 @@ class AuthRegisterRequest(BaseModel):
 class AuthLoginRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=1, max_length=256)
+    remember_me: bool = True
 
     @field_validator("email", mode="after")
     @classmethod

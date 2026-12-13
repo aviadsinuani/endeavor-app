@@ -79,6 +79,7 @@ export function TodoTaskRow({
         <div className="flex flex-1 flex-col gap-2 sm:flex-row sm:items-center">
           <input
             type="text"
+            dir="auto"
             value={draftTitle}
             onChange={(e) => setDraftTitle(e.target.value)}
             onKeyDown={(e) => {
@@ -86,7 +87,7 @@ export function TodoTaskRow({
               if (e.key === "Escape") setEditing(false);
             }}
             autoFocus
-            className="crimson-input flex-1 rounded-lg px-2.5 py-2 text-base sm:text-sm"
+            className="crimson-input bidi-text flex-1 rounded-lg px-2.5 py-2 text-base sm:text-sm"
           />
           <div className="flex items-center gap-1.5">
             <input
@@ -130,7 +131,8 @@ export function TodoTaskRow({
         <>
           <div className="min-w-0 flex-1">
             <p
-              className={`truncate text-sm transition ${
+              dir="auto"
+              className={`truncate text-left text-sm transition ${
                 task.is_completed
                   ? "text-ink-ash line-through"
                   : "text-ink-parchment"

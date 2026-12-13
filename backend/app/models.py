@@ -23,6 +23,10 @@ class User(SQLModel, table=True):
         default=1,
         sa_column=Column(Integer, nullable=False, server_default="1"),
     )
+    journal_prefs: Optional[str] = Field(
+        default=None,
+        sa_column=Column(Text, nullable=True),
+    )
     created_at: datetime = Field(
         default_factory=_utc_now,
         sa_column=Column(DateTime(timezone=True), nullable=False),

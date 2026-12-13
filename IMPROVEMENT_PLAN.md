@@ -379,3 +379,216 @@ Goal: Strip remaining dead code, reduce bundle bloat, and replace hand-rolled ut
 - [x] **Verify:**
   - Backend: confirm registering + logging in with a password containing a leading/trailing space succeeds, and whitespace-only `display_name` (`"   "`) still returns `422`.
   - Frontend: run `npm --prefix frontend run build` with zero errors.
+
+
+---
+
+## Phase 8: Session Hardening, BiDi Polish & Auth Test Coverage
+
+### 8.1 Backend Session Security & Validation
+- [x] **Add `get_current_session` dependency (`backend/app/auth.py`, `backend/app/routers/account.py`):**
+  - Mirror `get_optional_session` with a `get_current_session` dependency returning `tuple[User, SessionInfo]` (raising the same `401` with `X-App-Auth-Required: 1` when unauthenticated).
+  - Use `get_current_session` in `POST /api/account/password` instead of manually decoding the session cookie a second time.
+  - Tighten `decode_session_token` integer checks to `type(payload.get("uid")) is int and type(payload.get("tv")) is int` (so booleans are not accepted as ints).
+- [x] **Add "Sign out all devices" endpoint (`backend/app/routers/account.py`, `frontend/src/api.ts`, `frontend/src/components/account/SecurityCard.tsx`):**
+  - Add `POST /api/account/logout-all` (`204 No Content`) that increments `current_user.token_version += 1`, commits, clears the current session cookie, and sets `Cache-Control: no-store`.
+  - Expose a "Sign Out All Devices" button in `SecurityCard` (with `ConfirmDialog` confirmation) so users have a quick way to revoke lost/stolen 90-day persistent sessions without changing their password.
+- [x] **Add cross-field session TTL validation in `backend/app/config.py`:**
+  - Add a `@model_validator(mode="after")` on `Settings` ensuring `session_ephemeral_max_age_seconds <= session_max_age_seconds` and `session_renew_after_seconds < session_max_age_seconds`.
+- [x] **Add `.gitattributes` at repository root (`endeavor-app/.gitattributes`):**
+  - Set `* text=auto eol=lf` to eliminate CRLF/LF drift warnings across Windows and Linux/Docker builds.
+- [x] **Add focused backend auth/session test suite (`backend/tests/test_auth_sessions.py`):**
+  - Add `pytest` (and `httpx` if needed for FastAPI `TestClient`) to a dev requirements file or verify in `.venv`, and test against an in-memory SQLite DB:
+    1. `remember_me=True` sets persistent cookie (`Max-Age` / `Expires`), `remember_me=False` sets session cookie and expires server-side after `session_ephemeral_max_age_seconds`.
+    2. Sliding renewal on `GET /api/auth/me` reissues the cookie once older than `session_renew_after_seconds` (and never renews `remember_me=False` cookies).
+    3. `POST /api/account/password` and `POST /api/account/logout-all` increment `token_version` and immediately reject previously issued tokens.
+    4. `Cache-Control: no-store` is present on `/api/auth/me`, `/api/auth/login`, `/api/auth/register`, and `/api/auth/logout`.
+    5. Passwords with leading/trailing spaces register and log in identically, while whitespace-only `display_name` returns `422`.
+
+### 8.2 Frontend Session Reliability & BiDi Polish
+- [x] **Enable sliding session renewal for long-lived PWA sessions (`frontend/src/App.tsx`):**
+  - On `authQuery` (`["auth", "me"]`), set `staleTime: 60 * 60 * 1000` (1 hour), `refetchOnWindowFocus: true`, and `refetchOnReconnect: true` so installed mobile PWAs and pinned tabs periodically hit `/api/auth/me` and renew the 90-day cookie without requiring full page reloads.
+- [x] **Cancel in-flight non-auth queries on logout / 401 (`frontend/src/App.tsx`):**
+  - Inside `clearNonAuthQueries()`, call `void queryClient.cancelQueries({ predicate })` immediately before `queryClient.removeQueries({ predicate })` so slow in-flight requests from a signed-out user cannot repopulate the cache after logout/account switch.
+- [x] **Prevent initial-load checkbox ripple flash on `LoginScreen.tsx`:**
+  - Because `rememberMe` defaults to `true`, `.crimson-checkbox-checked::after` fires `crimson-ripple` on mount. Avoid running the ripple animation on initial render (e.g., use a dedicated `crimson-checkbox-checked-static` class or only apply the ripple class after user interaction).
+- [x] **Fix Unicode surrogate-pair slicing for avatar initial (`frontend/src/components/AccountPanel.tsx`):**
+  - Replace `user.display_name.slice(0, 1).toUpperCase()` with `Array.from(user.display_name.trim())[0]?.toUpperCase() ?? "?"` so emoji/surrogate-pair display names don't render a broken character.
+- [x] **Refine compact row BiDi alignment (`frontend/src/components/todos/TodoTaskRow.tsx`, `frontend/src/components/todos/TodoListCard.tsx`, `frontend/src/components/calendar/CalendarEventCard.tsx`):**
+  - Keep `dir="auto"` (for accurate Hebrew/mixed-text BiDi ordering and punctuation) on single-line titles, and ensure inputs, textareas, and multi-line descriptions keep `.bidi-text` (`text-align: start`), while keeping compact single-line task/list/event rows aligned cleanly next to their left-side checkboxes/icons (`text-left` with `dir="auto"`) so short Hebrew items do not detach across wide cards.
+
+### 8.3 Phase 8 Verification
+- [x] Backend: run `pytest backend/tests/test_auth_sessions.py` and confirm all tests pass cleanly.
+- [x] Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero TypeScript or Vite errors.
+
+
+---
+
+## Phase 9: Journal Feature ("Diary Above the Fog" — Token Broker + Direct Drive + IndexedDB Vault)
+
+> **Core Principle:** Users' own resources hold their journal data. Zero journal text is ever stored in Neon PostgreSQL or passed through/logged by the FastAPI/Render backend.
+
+### 9.1 Backend Google Drive OAuth & Token Broker
+- [x] **Reuse existing `oauthtoken` table (zero new DB tables / migrations needed):**
+  - Store each user's Google Drive refresh token Fernet-encrypted under `provider = "google_drive"`, strictly scoped to `https://www.googleapis.com/auth/drive.file` (independent from `google_calendar`).
+- [x] **Configuration (`backend/app/config.py`, `backend/.env.example`, `SETUP_GOOGLE.md`):**
+  - Add optional `google_drive_redirect_uri: Optional[str] = None` to `Settings`. When unset but `google_redirect_uri` is set, automatically derive `https://<same-origin>/api/journal/auth/callback`.
+  - Document enabling **Google Drive API** and registering `https://<your-domain>/api/journal/auth/callback` in Google Cloud Console in `SETUP_GOOGLE.md`.
+- [x] **Drive OAuth service (`backend/app/google_drive.py`):**
+  - Mirror `google_calendar.py`'s clean architecture: injected `Session`, per-user `threading.Lock` on token refresh to avoid race conditions, `InstalledAppFlow` timeout guard for local desktop dev, and PKCE web OAuth flow (`endeavor_drive_oauth_state` or provider-tagged signed state cookie bound to `user_id`).
+  - Add `disconnect_drive(session, user_id)` with best-effort token revocation and call it inside `DELETE /api/account` (`backend/app/routers/account.py`) alongside `disconnect_calendar`.
+  - Register centralized exception handlers in `backend/app/main.py` for Drive not-configured / not-authenticated errors (ensuring `401` responses **never** include `X-App-Auth-Required: 1`).
+- [x] **Journal auth & token router (`backend/app/routers/journal.py`, `backend/app/schemas.py`):**
+  - Register under `/api/journal` (all endpoints set `Cache-Control: no-store` and use `Depends(get_current_user)` except OAuth callback using `Depends(get_optional_user)` with clean frontend error redirects):
+    - `GET /api/journal/status` -> `{ configured, authenticated, auth_mode, auth_start_url, account_email, message }`
+    - `POST /api/journal/auth` -> local desktop OAuth flow
+    - `GET /api/journal/auth/start` & `GET /api/journal/auth/callback` -> cloud web OAuth redirect back to `/?tab=journal&journal=connected` (or `journal_error=<code>` — never raw exception text)
+    - `DELETE /api/journal/auth` -> disconnect & revoke Drive token
+    - `POST /api/journal/token` (rate-limited via `slowapi`) -> decrypts `google_drive` token, refreshes if expired, and returns ONLY `{ access_token, expires_in, account_email }`. Returns `401` (without `X-App-Auth-Required: 1`) if unconnected or revoked.
+
+### 9.2 Frontend IndexedDB Vault, Offline Outbox & Direct Phone-to-Drive Client
+- [x] **In-memory-only Drive token handling (`frontend/src/lib/googleDriveJournal.ts`, `frontend/src/api.ts`):**
+  - Keep `access_token` strictly in JS memory (RAM) with expiry tracking—**never** write it to `localStorage`, `sessionStorage`, or IndexedDB. Clear it immediately on logout and `AUTH_REQUIRED_EVENT`.
+- [x] **On-device IndexedDB vault & offline outbox (`frontend/src/lib/journalDb.ts`):**
+  - Use a minimal package (e.g., `idb-keyval`) or clean IndexedDB wrapper, strictly namespaced by `user.id` + `YYYY-MM-DD` so multiple accounts on one device never share drafts.
+  - Store `{ date, title, content, updatedAt, driveFileId?, driveModifiedTime?, dirty: boolean }` locally so reading cached entries and writing/appending/editing is 0ms instant (works offline, works while Render sleeps, and lets non-Google users journal immediately on-device).
+  - Queue unsynced edits across multiple days safely—never discard local drafts on page reload, network drop, or 7-day OAuth expiry.
+- [x] **Direct Phone ↔ Google Drive REST client (`frontend/src/lib/googleDriveJournal.ts`):**
+  - Call Google Drive REST v3 (`https://www.googleapis.com/drive/v3/files` & `https://www.googleapis.com/upload/drive/v3/files`) directly from the browser over HTTPS/CORS with `Authorization: Bearer <access_token>`.
+  - Find or create the `Endeavor Journal` folder tagged with `appProperties: { endeavor_role: "journal_root" }` (so renaming/moving the folder in Drive still works; re-resolve if 404).
+  - Store one UTF-8 Markdown file per day (`YYYY-MM-DD.md`) with clean YAML frontmatter (`date`, `title`) + body, and Drive `appProperties` (`endeavor_date`, `endeavor_title`) so listing all dates/titles requires **1 single Drive `files.list` call**.
+  - On Drive `401`, refresh the in-memory token once via `POST /api/journal/token`; if that fails with `401`, keep all local drafts untouched and surface the inline 1-tap **Reconnect Google Drive** banner inside Journal.
+  - Explicit **Sync to Drive** flow: uploads all `dirty` local entries to Drive, pulls remote metadata/entries without overwriting unsynced local drafts, and updates sync status cleanly.
+
+### 9.3 Journal UI, Navigation & Account Integrations
+- [x] **Navigation & URL State (`frontend/src/App.tsx`, `frontend/src/components/account/IntegrationsCard.tsx`):**
+  - Expand mobile bottom nav to 4 tabs (`Lists` | `Calendar` | `Journal` | `Account`, 44px+ touch targets) and add a `Journal` pill in the desktop header (`Split | Lists | Calendar | Journal | Account`).
+  - Support `?tab=journal` in `parseNavParams`, handle `?journal=connected` / `?journal_error=...` toasts, and clear in-memory Drive tokens on logout/401.
+  - Add **Google Drive (Journal)** connect/disconnect card in `Account -> Integrations` alongside Google Calendar.
+- [x] **Journal Panel (`frontend/src/components/JournalPanel.tsx` + focused subcomponents under `frontend/src/components/journal/`):**
+  - **Minimal V1 (NO Mood strip).**
+  - **Date Navigation & Archive:** `< Prev` | clickable date opening a compact `react-day-picker` popover marking dates with entries (Astral Gold indicators) | `Next >` | `Today` + an **Archive** view with instant search across local/synced entries.
+  - **Three Writing Modes — `Append` | `Edit` | `Rewrite`:**
+    - **Append (default quick mode):** Displays the day's existing entry above and a quick bottom composer box. Tapping **Append** adds a timestamped Markdown section (`### HH:MM\n<text>`) to that day's entry in IndexedDB immediately.
+    - **Edit:** Opens the full day's title & Markdown body in an auto-growing textarea to modify existing text in place.
+    - **Rewrite:** Prompts via `ConfirmDialog` before clearing the body to start a fresh version safely.
+  - **Write / Preview Toggle:** Toggle between raw Markdown editing and rendered Markdown preview using `react-markdown` (**strictly NO raw HTML rendering — no `rehype-raw`, no `dangerouslySetInnerHTML`**), styled for Gray Fog / Parchment / Astral Gold headings.
+  - **Sync & Onboarding Controls:** Status pill (`On device` / `Pending sync (N)` / `Synced to Drive` in Spirit Sage), explicit **Sync to Drive** button, inline 1-tap **Connect / Reconnect Google Drive** banner (preserving unsynced drafts), and 1-click **Download `.md`** export.
+  - **Full Hebrew + English BiDi Support:** Apply `dir="auto"`, `.bidi-text`, and `<bdi>` on journal titles, composer/edit textareas, rendered Markdown paragraphs/headings/list items, and archive snippets.
+
+### 9.4 Phase 9 Verification & Doc Sync
+- [x] Backend: add `backend/tests/test_journal_auth.py` verifying `/api/journal/status`, `/api/journal/token` (`Cache-Control: no-store`, `401` without `X-App-Auth-Required`, token refresh, rate limit), disconnect, account deletion revocation, and multi-tenant isolation; run `pytest` and confirm all tests pass.
+- [x] Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors, and verify offline IndexedDB `Append`/`Edit`/`Rewrite`, `Write`/`Preview` toggle (no raw HTML execution), Hebrew + English BiDi rendering, and `.md` download.
+- [x] Update `AGENTS.md` (and `VISION.md` if anything changed during implementation) per Rule #7.
+
+
+---
+
+## Phase 10: Per-User Journal Styles, Rich Markdown & Reading UX
+
+> **Goal:** Let every user choose their own Journal style (`Default (Clean)` + 4 LOTM themes) with instant local load + cross-device sync, zero duplicated Journal logic, and complete rich `.md` Markdown rendering across every style.
+
+### 10.1 Backend Per-User Journal Preferences (`User.journal_prefs`)
+- [x] **Database & Migration (`backend/app/models.py`, `backend/alembic/versions/0005_user_journal_prefs.py`):**
+  - Add nullable `journal_prefs: Optional[str] = Field(default=None, sa_column=Column(Text, nullable=True))` on `User` storing compact JSON (`{"theme":"default","mode":"light","font":"sans","size":"md"}`), strictly preference metadata only (zero diary text).
+  - Create Alembic migration `0005_user_journal_prefs.py` (batch-safe for SQLite and PostgreSQL).
+- [x] **Schemas & API (`backend/app/schemas.py`, `backend/app/routers/account.py`):**
+  - Define strict Pydantic `JournalPreferences` (`theme: Literal["default", "roselle", "sefirah", "quill", "nighthawk"] = "default"`, `mode: Literal["light", "dark"] = "light"`, `font: Literal["sans", "serif"] = "sans"`, `size: Literal["sm", "md", "lg"] = "md"`) and `JournalPreferencesUpdate` (all fields optional).
+  - Include resolved `journal_prefs: JournalPreferences` in `UserRead` (so `GET /api/auth/me` hydrates preferences automatically with no extra round-trip).
+  - Add `PATCH /api/account/preferences` (`Depends(get_current_user)`, `Cache-Control: no-store`) returning updated `UserRead` (or `JournalPreferences`).
+
+### 10.2 Frontend Preference Store, Unified Appearance Picker & 5 Lazy-Loaded Shells
+- [x] **Hybrid Preference Hook (`frontend/src/hooks/useJournalPreferences.ts`, `frontend/src/api.ts`, `frontend/src/types.ts`):**
+  - Read `localStorage` (`endeavor:journal_prefs:${userId}`) synchronously on mount for zero theme flash and full offline support; hydrate/reconcile from `user.journal_prefs` (`["auth", "me"]`).
+  - Optimistically apply changes immediately (UI + `localStorage` + TanStack Query cache) and persist via `PATCH /api/account/preferences` in the background.
+  - Default new users to `{ theme: "default", mode: "light", font: "sans", size: "md" }`.
+- [x] **Unified `Aa / Style` Appearance Sheet (`frontend/src/components/journal/JournalAppearanceSheet.tsx`):**
+  - Single header button (`Aa / Style`) opening a bottom sheet on mobile / popover on desktop:
+    - 5 visual mini-preview swatch cards (`Default (Clean)`, `Roselle's Diary`, `Sefirah Castle`, `0-08: Real Notebook`, `Nighthawk Cabinet`) with instant live preview on tap.
+    - Light / Dark toggle (hidden/disabled for `sefirah`, which is always dark), Font (`Sans` / `Serif`), and Size (`Small` / `Medium` / `Large`).
+- [x] **Shared Journal Engine + 5 Lazy-Loaded Theme Shells (`frontend/src/components/journal/themes/`):**
+  - Keep **one** shared data/state engine (`JournalPanel.tsx`, `journalDb.ts`, `googleDriveJournal.ts`, `JournalSyncBanner.tsx`, `JournalMarkdownPreview.tsx`) — never duplicate Drive/IndexedDB/composer logic across themes.
+  - Drive shared colors & Markdown styling via semantic CSS custom properties (`[data-journal-theme][data-journal-mode]`) with explicit base ink `color` on every shell and `.md-prose` container (preventing body text inheritance bugs).
+  - Implement 5 `React.lazy` theme shells with plain-English dates (**no Roman numerals**), **Day Page / Scroll All / Cards (Tarot Deck)** views, **Focus Mode**, bookmark pinning, and Hebrew/English BiDi:
+    1. `DefaultShell`: Unthemed, low-glare Soft Light (`#f7f7f5` / `#20242a`) & Soft Dark (`#171a21` / `#dce2ec`), clean sans hierarchy, simple day pill strip.
+    2. `RoselleShell`: Dedicated background layer warped with SVG `<feTurbulence>` + `<feDisplacementMap>` for organic ragged goatskin edges (keeping text sharp), rawhide spine lacing, wax seal CTA, silk bookmark ribbon, Daylight / Candlelight modes.
+    3. `SefirahShell`: Live interactive `<canvas>` gray fog & clickable glowing crimson/gold prayer stars with ripple waves (respecting `prefers-reduced-motion`), obsidian-bronze altar.
+    4. `QuillNotebookShell`: Open 2-page hardcover spread on desktop (left Index page + right writing page), mathematically baseline-locked lined paper (`line-height === background-size`, `background-attachment: local`), Cream / Dark Paper modes.
+    5. `NighthawkShell`: Brushed metal filing drawer with pullable overlapping manila folder tabs, typed report sheet, angled rubber sync stamp, and red-string detective Corkboard archive (Day / Noir Slate modes).
+
+### 10.3 Rich `.md` Markdown Support & Mobile Formatting Toolbar
+- [x] **Rich Markdown Pipeline (`frontend/src/components/journal/JournalMarkdownPreview.tsx`):**
+  - Upgrade `react-markdown` pipeline with `remark-gfm`, `remark-math`, `rehype-katex` (importing `katex/dist/katex.min.css`), `remark-frontmatter` (rendered as a compact metadata card when YAML frontmatter is present), `rehype-highlight` (with light/dark token contrast matched to each theme's code block background), and `rehype-slug` (enabling `#anchor` links and clickable `[[TOC]]` / `[[*TOC*]]` Table of Contents).
+  - Support nested unordered/ordered/mixed lists (numeric/alpha, **no Roman numerals**), nested task checklists, aligned horizontally scrollable tables, multi-paragraph & nested blockquotes, footnotes (`[^1]` with `↩` return links), definition lists (`Term` / `: Definition`), images with alt/fallback, escaped characters, long unbroken token wrapping, full Unicode/Hebrew/English BiDi (`dir="auto"`, `.bidi-text`), and **safe** collapsible `<details><summary>` disclosures (**strictly NO `rehype-raw` or arbitrary raw HTML execution**).
+- [x] **Compact Mobile Markdown Formatting Toolbar (`frontend/src/components/journal/JournalMarkdownToolbar.tsx`):**
+  - 1-tap snippet buttons (`H2`, `B`, `I`, `S`, `Quote`, `List`, `Task`, `Code`) inserting/wrapping around the current composer selection cleanly on mobile and desktop.
+
+### 10.4 Phase 10 Verification & Future Polish
+- [x] Backend: add unit tests in `backend/tests/test_journal_prefs.py` covering default prefs on `/api/auth/me`, `PATCH /api/account/preferences` persistence, invalid enum rejection (`422`), and migration `0005`; run `pytest`.
+- [x] Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors; verify all 5 themes (Light & Dark where applicable), instant live switching, offline persistence, Focus Mode, Day / Scroll All / Cards views, and every construct in the Markdown Feature Lab fixture.
+- [x] Update `AGENTS.md` and `VISION.md` per Rule #7.
+
+### 10.5 On-Demand Theme Chunk Caching (Only Active Style on Device)
+- [x] **Exclude optional LOTM theme chunks from PWA precache (`frontend/vite.config.ts`):**
+  - Name the 4 optional LOTM theme shells with a `journal-theme-<name>` prefix via Rollup `manualChunks` (`RoselleShell` -> `journal-theme-roselle`, `SefirahShell` -> `journal-theme-sefirah`, `QuillNotebookShell` -> `journal-theme-quill`, `NighthawkShell` -> `journal-theme-nighthawk`), keeping `DefaultShell` precached for guaranteed offline availability.
+  - Add `globIgnores: ["**/journal-theme-*.{js,css}"]` to Workbox so unused styles are never pre-downloaded onto users' phones.
+  - Add a Workbox `runtimeCaching` `CacheFirst` rule (`cacheName: "endeavor-journal-themes"`) for `/\/assets\/journal-theme-.*\.(?:js|css)$/` so whichever optional style a user selects is fetched once on demand and cached for offline use.
+- [x] **Evict previous unused theme chunks & handle offline switch gracefully (`frontend/src/hooks/useJournalPreferences.ts`, `frontend/src/components/JournalPanel.tsx`):**
+  - When the user switches themes, best-effort prune stale `journal-theme-*` entries from the `endeavor-journal-themes` Cache Storage that do not match the newly selected theme so only the active style stays cached on the phone.
+  - Wrap the lazy `<ThemeShell />` in a lightweight error boundary that catches offline dynamic-import failures, shows a friendly Sonner toast (*"Connect to the internet once to load this style."*), and falls back cleanly to `DefaultShell` instead of crashing.
+
+---
+
+## Phase 11: Journal Sync Hardening, OAuth Deduplication & Bundle Optimization
+
+> **Goal:** Eliminate data-loss/conflict races in Drive sync & autosave, fix React 19 `setState` purity and shared Google OAuth revocation bugs, slash the 631 KB Markdown/KaTeX precache payload, and deduplicate the backend OAuth broker and frontend theme shells.
+
+### 11.1 Data Integrity, Sync Safety & React 19 Purity
+- [x] **Prevent clobbering in-flight local edits during Drive sync (`frontend/src/lib/googleDriveJournal.ts`):**
+  - After `await uploadEntryToDrive(userId, entryToUpload)` resolves, re-read `getLocalEntry(userId, local.date)` before writing back to IndexedDB.
+  - Only set `dirty: false` if `latest?.updatedAt === local.updatedAt`; if the user kept typing while the upload was in flight, preserve `latest.title`, `latest.content`, `latest.updatedAt`, and `dirty: true` while attaching `driveFileId` and `driveModifiedTime`.
+- [x] **Add remote conflict detection before overwriting Drive files (`frontend/src/lib/googleDriveJournal.ts`):**
+  - Before `PATCH`ing a dirty entry when `remoteMatch` exists, check whether `local.driveModifiedTime && remoteMatch.modifiedTime > local.driveModifiedTime` (or `!local.driveFileId && remoteMatch` with non-empty remote content).
+  - On conflict, download the remote entry and preserve both versions (e.g., append a clearly marked conflict section or save a conflict copy without silently overwriting the newer remote edits) and surface a clear toast notice so the user never loses multi-device work.
+- [x] **Fix premature debounce flush in `frontend/src/components/JournalPanel.tsx`:**
+  - Store `entriesByDate` in a ref (`entriesByDateRef`) so `persistEntry` depends only on `[userId]` (not `[entriesByDate, userId]`), preventing the unmount flush `useEffect` from firing on every save/state change.
+  - Track `justSaved` and `justSynced` timeouts in refs and clear them before rescheduling and on unmount.
+  - Refresh `todayDate` on `visibilitychange` / window focus so long-lived PWA sessions roll over cleanly past midnight.
+- [x] **Remove side effects from `setState` updater in `frontend/src/hooks/useJournalPreferences.ts`:**
+  - Track current `prefs` in a `prefsRef` and compute `next` *outside* `setPrefs(...)`.
+  - Perform `writeLocalPrefs`, `pruneUnusedThemeCache`, `queryClient.setQueryData`, `pendingWritesRef`, and `accountApi.updatePreferences(patch)` directly inside `updatePrefs` (never inside a `setPrefs(prev => ...)` updater) so React 19 StrictMode does not fire duplicate `PATCH` requests or render-phase warnings.
+- [x] **Purge local IndexedDB journal entries on account deletion (`frontend/src/lib/journalDb.ts`, `frontend/src/components/account/DangerZoneCard.tsx`):**
+  - Add `clearUserJournalData(userId: number)` in `journalDb.ts` (deleting all entries + cached folder ID for `userId`) and call it when `deleteAccount` succeeds so deleted accounts do not leave plaintext diary data in browser storage.
+- [x] **Security & privacy hardening in `frontend/src/lib/googleDriveJournal.ts` & `frontend/src/components/journal/JournalMarkdownPreview.tsx`:**
+  - Validate cached `folderId` matches `/^[a-zA-Z0-9_-]+$/` before interpolating into Google Drive `q` queries (falling back to folder search if invalid).
+  - Use `crypto.randomUUID()` (with fallback) for the multipart upload boundary in `uploadEntryToDrive`.
+  - Add `referrerPolicy="no-referrer"` to `<img />` in `SafeMarkdownImage` so external image URLs do not leak the app URL.
+
+### 11.2 Backend Shared OAuth Broker & Revocation Fix
+- [x] **Fix shared-client Google OAuth revocation bug (`backend/app/google_calendar.py`, `backend/app/google_drive.py`, `backend/app/services/google_oauth.py`):**
+  - Because Google Calendar and Google Drive share one app-level OAuth `client_id`, calling `https://oauth2.googleapis.com/revoke` when disconnecting Drive can silently revoke the user's Calendar grant too (and vice versa).
+  - Extract a shared `backend/app/services/google_oauth.py` module consolidating `_UserLock`, token lookup/save/disconnect, locked refresh, web OAuth flow, and status helpers used by both `google_calendar.py` and `google_drive.py`.
+  - Inside `disconnect`, delete the target provider's `OAuthToken` row first and **only** call `https://oauth2.googleapis.com/revoke` when **no other Google `OAuthToken` rows remain for that `user_id`** (e.g., disconnecting the last Google integration or deleting the account).
+- [x] **Minor backend polish & tests:**
+  - Include `journal_prefs` in `GET /api/account/export` (`backend/app/routers/account.py`).
+  - Generalize `_handle_google_http_error` log/detail message in `backend/app/main.py` from `"Google Calendar API ..."` to `"Google API ..."`.
+  - Add `path_separator = os` to `backend/alembic.ini` to eliminate Alembic deprecation warnings in `pytest`.
+  - Add a pytest test in `backend/tests/test_journal_auth.py` verifying that disconnecting Drive while Calendar is connected deletes only the Drive row and does **not** call `/revoke`, whereas disconnecting when it is the sole remaining Google token (or deleting the account) **does** call `/revoke`.
+
+### 11.3 Bundle Size Reduction, Lazy Markdown Preview & Theme Shell Deduplication
+- [x] **Slash the 631 KB Markdown/Highlight/KaTeX chunk & exclude from upfront PWA precache (`frontend/src/components/journal/JournalMarkdownPreview.tsx`, `frontend/vite.config.ts`):**
+  - Restrict `rehype-highlight` (`lowlight`) to `common` languages (or a curated ~15-language set) instead of bundling all ~190 highlight.js languages.
+  - Lazy-load `JournalMarkdownPreview` via `React.lazy` (with a lightweight loading placeholder) so users in Write mode or outside Journal do not download Markdown/KaTeX/Highlight JS upfront.
+  - Give the lazy Markdown preview chunk a dedicated prefix (e.g., `journal-markdown-preview`) and exclude both `**/journal-markdown-preview-*.{js,css}` and `**/KaTeX_*.{woff,woff2,ttf}` from Workbox `globPatterns` via `globIgnores`, caching them on demand with `CacheFirst` `runtimeCaching` instead.
+- [x] **Deduplicate shared UI across the 5 theme shells & consolidate frontmatter parsing:**
+  - Extract shared functional subcomponents (`JournalDayStrip`, `JournalEditorPane`, `JournalStreamList`) driven by lightweight theme class/slot configs so `DefaultShell`, `RoselleShell`, `SefirahShell`, `QuillNotebookShell`, and `NighthawkShell` shed ~2,500+ lines of copy-pasted JSX while preserving every theme's distinct visual identity and lazy-loaded chunks.
+  - Consolidate the duplicate YAML frontmatter parsing between `journalDb.ts` and `JournalMarkdownPreview.tsx` into one shared helper (and remove redundant `remark-frontmatter` if no longer needed).
+- [x] **Untrack TypeScript buildinfo cache:**
+  - Add `*.tsbuildinfo` to `.gitignore` and remove `frontend/tsconfig.app.tsbuildinfo` from git tracking (`git rm --cached frontend/tsconfig.app.tsbuildinfo`).
+
+### 11.4 Phase 11 Verification
+- [x] Backend: run `pytest -v` (all existing + new shared-client revoke tests pass, zero Alembic `path_separator` warnings).
+- [x] Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors; report the new chunk sizes in `frontend/dist/assets/` (comparing against the previous `630.8 KB` `JournalMarkdownToolbar` chunk) and verify Workbox precache manifest no longer includes KaTeX fonts or the lazy preview chunk.
+
+### Future Polish Backlog
+- [ ] **Iterative Journal Design Improvements:** Ongoing visual refinement of all 5 journal styles (material realism, mobile touch ergonomics, animation polish, contrast tuning, and potential future themes) as daily usage highlights improvements.
