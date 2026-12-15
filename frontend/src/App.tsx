@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Toaster, toast } from "sonner";
 import { useLocation, useSearch } from "wouter";
@@ -12,15 +12,31 @@ import {
 } from "lucide-react";
 import { AUTH_REQUIRED_EVENT, authApi } from "./api";
 import { GrayFogBackground } from "./components/GrayFogBackground";
-import { TodoPanel } from "./components/TodoPanel";
-import { CalendarPanel } from "./components/CalendarPanel";
-import { JournalPanel } from "./components/JournalPanel";
-import { LoginScreen } from "./components/LoginScreen";
-import { AccountPanel } from "./components/AccountPanel";
 import { CrimsonStar } from "./components/ui/CrimsonStar";
 import { useMediaQuery } from "./hooks/useMediaQuery";
-import { clearDriveAccessToken } from "./lib/googleDriveJournal";
+import {
+  clearAllJournalTokens,
+  clearJournalToken,
+} from "./lib/journalTokenCache";
 import type { AuthMeResponse, User } from "./types";
+
+const TodoPanel = lazy(() =>
+  import("./components/TodoPanel").then((m) => ({ default: m.TodoPanel }))
+);
+const CalendarPanel = lazy(() =>
+  import("./components/CalendarPanel").then((m) => ({
+    default: m.CalendarPanel,
+  }))
+);
+const JournalPanel = lazy(() =>
+  import("./components/JournalPanel").then((m) => ({ default: m.JournalPanel }))
+);
+const AccountPanel = lazy(() =>
+  import("./components/AccountPanel").then((m) => ({ default: m.AccountPanel }))
+);
+const LoginScreen = lazy(() =>
+  import("./components/LoginScreen").then((m) => ({ default: m.LoginScreen }))
+);
 
 type AppTab = "lists" | "calendar" | "journal" | "account";
 type DesktopLayout = "split" | "lists" | "calendar" | "journal" | "account";
@@ -166,7 +182,7 @@ export default function App() {
       setDesktopLayout("journal");
 
       if (journalConnected === "connected") {
-        clearDriveAccessToken();
+        clearJournalToken("google_drive");
         toast.success("Google Drive connected for Journal.");
         void queryClient.invalidateQueries({ queryKey: ["journal"] });
         setJournalAutoSyncToken((prev) => prev + 1);
@@ -197,7 +213,7 @@ export default function App() {
 
   const finishLocalSignOut = useCallback(
     (nextAuth?: AuthMeResponse) => {
-      clearDriveAccessToken();
+      clearAllJournalTokens();
       clearNonAuthQueries();
       queryClient.setQueryData<AuthMeResponse>(
         ["auth", "me"],
@@ -215,7 +231,7 @@ export default function App() {
 
   useEffect(() => {
     const onUnauthorized = () => {
-      clearDriveAccessToken();
+      clearAllJournalTokens();
       clearNonAuthQueries();
       queryClient.setQueryData<AuthMeResponse>(["auth", "me"], (prev) => ({
         authenticated: false,
@@ -297,14 +313,25 @@ export default function App() {
           </div>
         </div>
       ) : !auth?.authenticated || !auth.user ? (
-        <LoginScreen
-          inviteRequired={auth?.invite_required ?? false}
-          onAuthenticated={(nextAuth) => {
-            clearDriveAccessToken();
-            clearNonAuthQueries();
-            queryClient.setQueryData<AuthMeResponse>(["auth", "me"], nextAuth);
-          }}
-        />
+        <Suspense
+          fallback={
+            <div className="relative z-10 flex min-h-dvh items-center justify-center">
+              <div className="sefirah-card flex items-center gap-3 rounded-2xl px-5 py-3 text-sm text-ink-silver">
+                <CrimsonStar size={16} pulse />
+                <span className="font-mystic">Opening gates...</span>
+              </div>
+            </div>
+          }
+        >
+          <LoginScreen
+            inviteRequired={auth?.invite_required ?? false}
+            onAuthenticated={(nextAuth) => {
+              clearAllJournalTokens();
+              clearNonAuthQueries();
+              queryClient.setQueryData<AuthMeResponse>(["auth", "me"], nextAuth);
+            }}
+          />
+        </Suspense>
       ) : (
         <>
           <div className="relative z-10 mx-auto flex min-h-dvh max-w-7xl flex-col px-4 pb-24 pt-[calc(1rem+env(safe-area-inset-top))] sm:px-6 lg:pb-8 lg:pt-6">
@@ -409,59 +436,73 @@ export default function App() {
               </div>
             </header>
 
-            {/* Main Content — Single-mounted panels */}
+            {/* Main Content — Single-mounted lazy panels */}
             <main className="flex-1">
-              <div
-                className={
-                  isDesktop
-                    ? desktopLayout === "split"
-                      ? "grid grid-cols-12 gap-6"
-                      : "mx-auto grid max-w-3xl grid-cols-1 gap-6"
-                    : "block"
+              <Suspense
+                fallback={
+                  <div className="sefirah-card mx-auto flex min-h-[240px] max-w-3xl items-center justify-center gap-3 rounded-2xl p-8 text-sm text-ink-silver">
+                    <CrimsonStar size={16} pulse />
+                    <span className="font-mystic">Loading view...</span>
+                  </div>
                 }
               >
-                {showLists && (
-                  <div
-                    className={
-                      isDesktop && desktopLayout === "split" ? "col-span-7" : ""
-                    }
-                  >
-                    <TodoPanel parentId={listId} onSelectParent={setListId} />
-                  </div>
-                )}
+                <div
+                  className={
+                    isDesktop
+                      ? desktopLayout === "split"
+                        ? "grid grid-cols-12 gap-6"
+                        : "mx-auto grid max-w-3xl grid-cols-1 gap-6"
+                      : "block"
+                  }
+                >
+                  {showLists && (
+                    <div
+                      className={
+                        isDesktop && desktopLayout === "split" ? "col-span-7" : ""
+                      }
+                    >
+                      <TodoPanel
+                        userId={auth.user.id}
+                        timezone={auth.user.timezone || "UTC"}
+                        parentId={listId}
+                        onSelectParent={setListId}
+                      />
+                    </div>
+                  )}
 
-                {showCalendar && (
-                  <div
-                    className={
-                      isDesktop && desktopLayout === "split" ? "col-span-5" : ""
-                    }
-                  >
-                    <CalendarPanel
+                  {showCalendar && (
+                    <div
+                      className={
+                        isDesktop && desktopLayout === "split" ? "col-span-5" : ""
+                      }
+                    >
+                      <CalendarPanel
+                        timezone={auth.user.timezone || "UTC"}
+                        onOpenAccount={openAccountView}
+                      />
+                    </div>
+                  )}
+
+                  {showJournal && (
+                    <JournalPanel
+                      userId={auth.user.id}
                       timezone={auth.user.timezone || "UTC"}
+                      serverJournalPrefs={auth.user.journal_prefs}
+                      autoSyncToken={journalAutoSyncToken}
                       onOpenAccount={openAccountView}
                     />
-                  </div>
-                )}
+                  )}
 
-                {showJournal && (
-                  <JournalPanel
-                    userId={auth.user.id}
-                    timezone={auth.user.timezone || "UTC"}
-                    serverJournalPrefs={auth.user.journal_prefs}
-                    autoSyncToken={journalAutoSyncToken}
-                    onOpenAccount={openAccountView}
-                  />
-                )}
-
-                {showAccount && (
-                  <AccountPanel
-                    user={auth.user}
-                    onUserUpdated={handleUserUpdated}
-                    onSignedOut={() => logoutMutation.mutate()}
-                    onSessionRevoked={() => finishLocalSignOut()}
-                  />
-                )}
-              </div>
+                  {showAccount && (
+                    <AccountPanel
+                      user={auth.user}
+                      onUserUpdated={handleUserUpdated}
+                      onSignedOut={() => logoutMutation.mutate()}
+                      onSessionRevoked={() => finishLocalSignOut()}
+                    />
+                  )}
+                </div>
+              </Suspense>
             </main>
           </div>
 

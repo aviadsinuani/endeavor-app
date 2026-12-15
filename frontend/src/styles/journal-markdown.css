@@ -1,0 +1,370 @@
+/* ==========================================================================
+   Rich Markdown (.md-prose) driven strictly by semantic tokens
+   ========================================================================== */
+
+.md-prose {
+  color: var(--j-ink);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.md-prose > * + * {
+  margin-top: 0.72rem;
+}
+
+.md-prose h1 {
+  font-family: var(--j-md-heading-font);
+  color: var(--j-md-heading);
+  border-bottom: 1px solid var(--j-md-h-border);
+  font-weight: 800;
+  font-size: 1.38em;
+  letter-spacing: 0.02em;
+  margin-top: 0.35rem;
+  padding-bottom: 0.35rem;
+}
+
+.md-prose h2 {
+  font-family: var(--j-md-heading-font);
+  color: var(--j-md-heading);
+  border-bottom: 1px solid var(--j-md-h-border);
+  font-weight: 700;
+  font-size: 1.15em;
+  letter-spacing: 0.02em;
+  margin-top: 1.2rem;
+  padding-bottom: 0.25rem;
+}
+
+.md-prose h3 {
+  font-family: var(--j-md-heading-font);
+  color: var(--j-md-h3);
+  font-weight: 700;
+  font-size: 1.02em;
+  margin-top: 0.9rem;
+}
+
+.md-prose h4 {
+  color: var(--j-md-h3);
+  font-weight: 700;
+  font-size: 0.94em;
+  margin-top: 0.75rem;
+}
+
+.md-prose h5 {
+  font-weight: 700;
+  font-size: 0.84em;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  margin-top: 0.65rem;
+  opacity: 0.85;
+}
+
+.md-prose h6 {
+  font-weight: 600;
+  font-size: 0.78em;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  margin-top: 0.6rem;
+  opacity: 0.72;
+}
+
+.md-prose p {
+  white-space: pre-wrap;
+}
+
+.md-prose hr {
+  border: 0;
+  border-top: 1px solid var(--j-md-h-border);
+  margin: 1.1rem 0;
+}
+
+.md-prose blockquote {
+  padding: 0.6rem 0.95rem;
+  border-radius: 0.5rem;
+  border-inline-start: 3px solid var(--j-md-quote-border);
+  background: var(--j-md-quote-bg);
+  color: var(--j-md-quote-ink);
+  font-style: var(--j-md-quote-style);
+}
+
+.md-prose blockquote > * + * {
+  margin-top: 0.5rem;
+}
+
+.md-prose blockquote blockquote {
+  margin-top: 0.6rem;
+  opacity: 0.92;
+}
+
+.md-prose .md-code-wrap {
+  border-radius: 0.65rem;
+  overflow: hidden;
+  border: 1px solid var(--j-md-code-border);
+  background: var(--j-md-code-bg);
+  margin-top: 0.75rem;
+}
+
+.md-prose .md-code-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 0.32rem 0.8rem;
+  font-size: 0.68rem;
+  font-family: "Courier New", ui-monospace, monospace;
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  background: var(--j-md-code-head-bg);
+  color: var(--j-md-code-head-ink);
+  border-bottom: 1px solid var(--j-md-code-border);
+}
+
+.md-prose pre {
+  margin: 0;
+  padding: 0.75rem 0.9rem;
+  overflow-x: auto;
+  font-size: 0.82rem;
+  line-height: 1.55;
+  font-family: "Courier New", ui-monospace, monospace;
+  color: var(--j-md-code-ink);
+}
+
+.md-prose code.md-inline {
+  padding: 0.1rem 0.36rem;
+  border-radius: 0.35rem;
+  font-size: 0.86em;
+  font-family: "Courier New", ui-monospace, monospace;
+  background: var(--j-md-inline-bg);
+  color: var(--j-md-inline-ink);
+  border: 1px solid var(--j-md-inline-border);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* Lists — strictly numeric & alpha, NO Roman numerals */
+.md-prose ul,
+.md-prose ol {
+  padding-inline-start: 1.35rem;
+}
+
+.md-prose ul {
+  list-style-type: disc;
+}
+
+.md-prose ul ul {
+  list-style-type: circle;
+  margin-top: 0.25rem;
+}
+
+.md-prose ul ul ul {
+  list-style-type: square;
+}
+
+.md-prose ol {
+  list-style-type: decimal;
+}
+
+.md-prose ol ol {
+  list-style-type: lower-alpha;
+  margin-top: 0.25rem;
+}
+
+.md-prose ol ol ol {
+  list-style-type: decimal;
+}
+
+.md-prose ul.contains-task-list {
+  list-style: none;
+  padding-inline-start: 0.25rem;
+}
+
+.md-prose ul.contains-task-list ul.contains-task-list {
+  padding-inline-start: 1.45rem;
+  margin-top: 0.3rem;
+}
+
+.md-prose li.task-list-item {
+  list-style: none;
+}
+
+.md-prose .md-task-checkbox {
+  margin-inline-end: 0.5rem;
+  accent-color: var(--j-accent);
+  width: 0.95rem;
+  height: 0.95rem;
+  vertical-align: middle;
+}
+
+.md-prose li + li {
+  margin-top: 0.28rem;
+}
+
+.md-prose a {
+  color: var(--j-accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.md-prose del {
+  opacity: 0.62;
+  text-decoration: line-through;
+}
+
+/* Tables */
+.md-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border-radius: 0.65rem;
+  border: 1px solid var(--j-md-box-border);
+  background: var(--j-md-box-bg);
+}
+
+.md-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+  min-width: 320px;
+}
+
+.md-prose thead {
+  background: var(--j-md-thead-bg);
+  color: var(--j-md-thead-ink);
+}
+
+.md-prose th,
+.md-prose td {
+  padding: 0.5rem 0.75rem;
+  vertical-align: top;
+  border-bottom: 1px solid var(--j-md-cell-border);
+}
+
+.md-prose th {
+  font-weight: 700;
+  font-size: 0.76rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+/* Frontmatter, TOC, Details, Definition Lists, Footnotes, Images, KaTeX */
+.md-frontmatter,
+.md-toc,
+.md-prose details {
+  border-radius: 0.75rem;
+  border: 1px solid var(--j-md-box-border);
+  background: var(--j-md-box-bg);
+}
+
+.md-frontmatter {
+  padding: 0.75rem 0.95rem;
+  font-size: 0.8rem;
+  margin-bottom: 0.85rem;
+}
+
+.md-toc {
+  padding: 0.75rem 1rem;
+  font-size: 0.82rem;
+}
+
+.md-toc ul {
+  list-style: none;
+  padding-inline-start: 0;
+  margin-top: 0.45rem;
+  columns: 2;
+  column-gap: 1.25rem;
+}
+
+.md-toc li {
+  break-inside: avoid;
+  margin-top: 0.22rem;
+}
+
+.md-prose details {
+  padding: 0.6rem 0.9rem;
+}
+
+.md-prose summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.md-prose details[open] summary {
+  margin-bottom: 0.5rem;
+}
+
+.md-prose dl {
+  margin-top: 0.65rem;
+}
+
+.md-prose dt {
+  font-weight: 700;
+  margin-top: 0.55rem;
+}
+
+.md-prose dd {
+  padding-inline-start: 1.15rem;
+  opacity: 0.88;
+  margin-top: 0.15rem;
+}
+
+.md-prose section.footnotes {
+  margin-top: 1.25rem;
+  padding-top: 0.85rem;
+  border-top: 1px dashed var(--j-md-h-border);
+  font-size: 0.82rem;
+}
+
+.md-prose .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.75rem 0.9rem;
+  border-radius: 0.65rem;
+  border: 1px solid var(--j-md-box-border);
+  background: var(--j-md-box-bg);
+  margin: 0.75rem 0;
+}
+
+.md-img-wrap {
+  border-radius: 0.75rem;
+  overflow: hidden;
+  border: 1px solid var(--j-md-box-border);
+  background: var(--j-md-box-bg);
+}
+
+.md-img-wrap img {
+  display: block;
+  width: 100%;
+  max-height: 280px;
+  object-fit: cover;
+}
+
+/* Highlight.js token contrast mapped to theme tokens */
+.md-prose .hljs {
+  background: transparent;
+  color: var(--j-md-code-ink);
+}
+.md-prose .hljs-keyword,
+.md-prose .hljs-selector-tag,
+.md-prose .hljs-built_in,
+.md-prose .hljs-name {
+  color: var(--j-hljs-kw);
+  font-weight: 600;
+}
+.md-prose .hljs-string,
+.md-prose .hljs-attr,
+.md-prose .hljs-template-variable {
+  color: var(--j-hljs-str);
+}
+.md-prose .hljs-comment,
+.md-prose .hljs-quote {
+  color: var(--j-hljs-com);
+  font-style: italic;
+}
+.md-prose .hljs-number,
+.md-prose .hljs-literal,
+.md-prose .hljs-type {
+  color: var(--j-hljs-num);
+}
+.md-prose .hljs-title,
+.md-prose .hljs-section,
+.md-prose .hljs-function {
+  color: var(--j-hljs-fn);
+}

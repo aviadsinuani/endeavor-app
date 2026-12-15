@@ -1,12 +1,9 @@
+import "../../../styles/theme-default.css";
 import {
   Bookmark,
-  Calendar as CalendarIcon,
-  ChevronLeft,
-  ChevronRight,
   Download,
   Eye,
   Maximize2,
-  Minimize2,
   Moon,
   PenLine,
   RefreshCw,
@@ -14,7 +11,9 @@ import {
 } from "lucide-react";
 import { JournalMarkdownPreview } from "../JournalMarkdownPreview";
 import { JournalCardDeck } from "../shared/JournalCardDeck";
+import { JournalDayStrip } from "../shared/JournalDayStrip";
 import { JournalEditorPane } from "../shared/JournalEditorPane";
+import { JournalFocusBar } from "../shared/JournalFocusBar";
 import { JournalStreamList } from "../shared/JournalStreamList";
 import { getReadingClasses, type JournalShellProps } from "./types";
 
@@ -32,7 +31,9 @@ export default function DefaultShell(props: JournalShellProps) {
     currentSections,
     wordCount,
     dirtyCount,
-    syncStatus,
+    isStorageConnected,
+    storageProviderLabel,
+    initialSyncing,
     syncing,
     writeMode,
     editorView,
@@ -44,6 +45,7 @@ export default function DefaultShell(props: JournalShellProps) {
     onlyBookmarked,
     syncBannerSlot,
     datePickerSlot,
+    dayActivitySlot,
     onOpenAppearance,
     onToggleMode,
     onToggleFocus,
@@ -68,7 +70,7 @@ export default function DefaultShell(props: JournalShellProps) {
 
   const light = prefs.mode === "light";
   const readCls = getReadingClasses(prefs);
-  const isConnected = Boolean(syncStatus?.authenticated);
+  const isConnected = isStorageConnected;
   const hasContent = Boolean(currentEntry?.content.trim() || draftContent.trim());
 
   const txtMain = light ? "text-[#20242a]" : "text-[#dce2ec]";
@@ -93,28 +95,14 @@ export default function DefaultShell(props: JournalShellProps) {
       className="journal-shell journal-default-sheet overflow-hidden rounded-2xl"
     >
       {focusMode ? (
-        <div
-          className={`flex items-center justify-between gap-2 border-b px-5 py-3 text-xs ${divCls} ${txtMuted}`}
-        >
-          <span>Focus Mode · {selectedDateFull}</span>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={onOpenAppearance}
-              className={`min-h-11 rounded-lg border px-3 py-1.5 font-serif ${divCls} ${txtMain}`}
-            >
-              Aa / Style
-            </button>
-            <button
-              type="button"
-              onClick={onToggleFocus}
-              className={`inline-flex min-h-11 items-center gap-1.5 rounded-lg border px-3 py-1.5 font-medium ${divCls} ${txtMain}`}
-            >
-              <Minimize2 className="h-3.5 w-3.5" />
-              Exit Focus
-            </button>
-          </div>
-        </div>
+        <JournalFocusBar
+          label={`Focus Mode · ${selectedDateFull}`}
+          containerClassName={`flex items-center justify-between gap-2 border-b px-5 py-3 text-xs ${divCls} ${txtMuted}`}
+          appearanceButtonClassName={`min-h-11 rounded-lg border px-3 py-1.5 font-serif ${divCls} ${txtMain}`}
+          exitButtonClassName={`inline-flex min-h-11 items-center gap-1.5 rounded-lg border px-3 py-1.5 font-medium ${divCls} ${txtMain}`}
+          onOpenAppearance={onOpenAppearance}
+          onExitFocus={onToggleFocus}
+        />
       ) : (
         <div className={`space-y-3.5 border-b px-4 py-4 sm:px-7 ${divCls}`}>
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -162,18 +150,22 @@ export default function DefaultShell(props: JournalShellProps) {
                   onClick={onSync}
                   disabled={syncing}
                   className={`inline-flex min-h-11 items-center gap-1.5 rounded-full border px-3 py-1.5 font-medium transition ${
-                    dirtyCount === 0
+                    syncing || initialSyncing
                       ? light
-                        ? "border-emerald-200 bg-emerald-50 text-emerald-700"
-                        : "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
-                      : light
-                        ? "border-amber-200 bg-amber-50 text-amber-800"
-                        : "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                        ? "border-blue-200 bg-blue-50 text-blue-700"
+                        : "border-blue-500/35 bg-blue-500/10 text-blue-300"
+                      : dirtyCount === 0
+                        ? light
+                          ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                          : "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
+                        : light
+                          ? "border-amber-200 bg-amber-50 text-amber-800"
+                          : "border-amber-500/40 bg-amber-500/15 text-amber-300"
                   }`}
                 >
-                  <RefreshCw className={`h-3 w-3 ${syncing ? "animate-spin" : ""}`} />
+                  <RefreshCw className={`h-3 w-3 ${syncing || initialSyncing ? "animate-spin" : ""}`} />
                   <span>
-                    {syncing
+                    {syncing || initialSyncing
                       ? "Syncing..."
                       : dirtyCount > 0
                         ? `Sync (${dirtyCount})`
@@ -197,86 +189,56 @@ export default function DefaultShell(props: JournalShellProps) {
 
           {syncBannerSlot}
 
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => onStepDate(-1)}
-              aria-label="Previous day"
-              className={`flex h-11 w-10 shrink-0 items-center justify-center rounded-xl border ${divCls} ${txtMuted}`}
-            >
-              <ChevronLeft className="h-4 w-4" />
-            </button>
-
-            <div className="flex flex-1 items-center justify-between gap-1 overflow-x-auto pb-0.5">
-              {recentDays.map((day) => {
-                const sel = day.date === selectedDate && viewTab === "day";
-                return (
-                  <button
-                    key={day.date}
-                    type="button"
-                    onClick={() => {
-                      onSelectDate(day.date);
-                      onSelectViewTab("day");
-                    }}
-                    className={`flex min-h-11 shrink-0 flex-col items-center justify-center gap-1 rounded-xl px-2.5 py-1.5 text-xs transition ${
+          <JournalDayStrip
+            selectedDate={selectedDate}
+            todayDate={todayDate}
+            recentDays={recentDays}
+            stepButtonClassName={`flex h-11 w-10 shrink-0 items-center justify-center rounded-xl border ${divCls} ${txtMuted}`}
+            calendarButtonClassName={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border ${divCls} ${txtAccent}`}
+            calendarTitle="Jump to date"
+            todayButtonClassName={`hidden min-h-11 shrink-0 items-center rounded-xl border px-3 text-xs font-medium sm:inline-flex ${divCls} ${txtAccent}`}
+            onStepDate={onStepDate}
+            onToggleDatePicker={onToggleDatePicker}
+            onJumpToday={() => {
+              onSelectDate(todayDate);
+              onSelectViewTab("day");
+            }}
+            renderDay={(day) => {
+              const sel = day.date === selectedDate && viewTab === "day";
+              return (
+                <button
+                  key={day.date}
+                  type="button"
+                  onClick={() => {
+                    onSelectDate(day.date);
+                    onSelectViewTab("day");
+                  }}
+                  className={`flex min-h-11 shrink-0 flex-col items-center justify-center gap-1 rounded-xl px-2.5 py-1.5 text-xs transition ${
+                    sel
+                      ? light
+                        ? "bg-[#2563eb] font-semibold text-white shadow-xs"
+                        : "bg-[#3b82f6] font-semibold text-white"
+                      : light
+                        ? "text-[#475569] hover:bg-[#ecece8]"
+                        : "text-[#94a3b8] hover:bg-white/[0.06]"
+                  }`}
+                >
+                  <span className="tabular-nums">{day.shortLabel}</span>
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
                       sel
-                        ? light
-                          ? "bg-[#2563eb] font-semibold text-white shadow-xs"
-                          : "bg-[#3b82f6] font-semibold text-white"
-                        : light
-                          ? "text-[#475569] hover:bg-[#ecece8]"
-                          : "text-[#94a3b8] hover:bg-white/[0.06]"
+                        ? "bg-white/90"
+                        : day.hasEntry
+                          ? light
+                            ? "bg-[#2563eb]/75"
+                            : "bg-[#60a5fa]/85"
+                          : "bg-transparent"
                     }`}
-                  >
-                    <span className="tabular-nums">{day.shortLabel}</span>
-                    <span
-                      className={`h-1.5 w-1.5 rounded-full ${
-                        sel
-                          ? "bg-white/90"
-                          : day.hasEntry
-                            ? light
-                              ? "bg-[#2563eb]/75"
-                              : "bg-[#60a5fa]/85"
-                            : "bg-transparent"
-                      }`}
-                    />
-                  </button>
-                );
-              })}
-            </div>
-
-            <button
-              type="button"
-              onClick={() => onStepDate(1)}
-              aria-label="Next day"
-              className={`flex h-11 w-10 shrink-0 items-center justify-center rounded-xl border ${divCls} ${txtMuted}`}
-            >
-              <ChevronRight className="h-4 w-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={onToggleDatePicker}
-              aria-label="Open calendar date picker"
-              title="Jump to date"
-              className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border ${divCls} ${txtAccent}`}
-            >
-              <CalendarIcon className="h-4 w-4" />
-            </button>
-
-            {selectedDate !== todayDate && (
-              <button
-                type="button"
-                onClick={() => {
-                  onSelectDate(todayDate);
-                  onSelectViewTab("day");
-                }}
-                className={`hidden min-h-11 shrink-0 items-center rounded-xl border px-3 text-xs font-medium sm:inline-flex ${divCls} ${txtAccent}`}
-              >
-                Today
-              </button>
-            )}
-          </div>
+                  />
+                </button>
+              );
+            }}
+          />
 
           {datePickerSlot}
 
@@ -460,6 +422,8 @@ export default function DefaultShell(props: JournalShellProps) {
               </div>
             </div>
 
+            {dayActivitySlot}
+
             {writeMode === "append" && (
               <div className="space-y-6">
                 {currentSections.length > 0 ? (
@@ -480,7 +444,9 @@ export default function DefaultShell(props: JournalShellProps) {
                   ))
                 ) : (
                   <div className={`py-8 text-center text-sm ${txtMuted}`}>
-                    No entries for this day yet. Start writing below.
+                    {initialSyncing
+                      ? `Syncing your journal from ${storageProviderLabel}...`
+                      : "No entries for this day yet. Start writing below."}
                   </div>
                 )}
               </div>

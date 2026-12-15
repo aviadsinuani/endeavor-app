@@ -1,13 +1,13 @@
 import { ApiError, journalApi } from "../api";
+import { registerJournalTokenClearer } from "./journalTokenCache";
 import {
   clearCachedFolderId,
   getCachedFolderId,
-  getLocalEntry,
   listLocalEntries,
   parseEntryFromMarkdown,
-  saveLocalEntry,
   serializeEntryToMarkdown,
   setCachedFolderId,
+  updateLocalEntry,
   type JournalEntry,
 } from "./journalDb";
 
@@ -57,6 +57,8 @@ export function clearDriveAccessToken(): void {
   cachedDriveToken = null;
   inFlightTokenPromise = null;
 }
+
+registerJournalTokenClearer("google_drive", clearDriveAccessToken);
 
 function isValidDriveId(value: string | null | undefined): value is string {
   return typeof value === "string" && DRIVE_ID_PATTERN.test(value);
@@ -174,6 +176,30 @@ async function assertDriveOk(
   throw new Error(detail);
 }
 
+async function findAllJournalFolders(): Promise<string[]> {
+  const query =
+    "mimeType='application/vnd.google-apps.folder' and trashed=false and appProperties has { key='endeavor_role' and value='journal_root' }";
+  const searchParams = new URLSearchParams({
+    q: query,
+    fields: "files(id,name,createdTime)",
+    orderBy: "createdTime asc",
+    pageSize: "20",
+    spaces: "drive",
+  });
+
+  const searchRes = await driveFetch(
+    `${DRIVE_API_BASE}/files?${searchParams.toString()}`
+  );
+  await assertDriveOk(searchRes, "Could not search Google Drive journal folder");
+  const searchData = (await searchRes.json()) as {
+    files?: Array<{ id?: string; name?: string }>;
+  };
+
+  return (searchData.files ?? [])
+    .map((f) => f.id)
+    .filter((id): id is string => isValidDriveId(id));
+}
+
 export async function ensureJournalFolder(
   userId: number,
   forceRefresh = false
@@ -188,27 +214,10 @@ export async function ensureJournalFolder(
     }
   }
 
-  const query =
-    "mimeType='application/vnd.google-apps.folder' and trashed=false and appProperties has { key='endeavor_role' and value='journal_root' }";
-  const searchParams = new URLSearchParams({
-    q: query,
-    fields: "files(id,name)",
-    pageSize: "5",
-    spaces: "drive",
-  });
-
-  const searchRes = await driveFetch(
-    `${DRIVE_API_BASE}/files?${searchParams.toString()}`
-  );
-  await assertDriveOk(searchRes, "Could not search Google Drive journal folder");
-  const searchData = (await searchRes.json()) as {
-    files?: Array<{ id?: string; name?: string }>;
-  };
-
-  const existingId = searchData.files?.[0]?.id;
-  if (isValidDriveId(existingId)) {
-    await setCachedFolderId(userId, existingId);
-    return existingId;
+  const existingFolders = await findAllJournalFolders();
+  if (existingFolders.length > 0) {
+    await setCachedFolderId(userId, existingFolders[0]);
+    return existingFolders[0];
   }
 
   const createRes = await driveFetch(`${DRIVE_API_BASE}/files?fields=id`, {
@@ -235,43 +244,16 @@ export async function ensureJournalFolder(
 export async function listRemoteEntries(
   userId: number
 ): Promise<RemoteJournalMeta[]> {
-  let folderId = await ensureJournalFolder(userId, false);
-
-  const listForFolder = async (
-    targetFolderId: string
-  ): Promise<Response> => {
-    if (!isValidDriveId(targetFolderId)) {
-      throw new Error("Invalid Google Drive folder identifier.");
-    }
-    const query = `'${targetFolderId}' in parents and trashed=false and mimeType!='application/vnd.google-apps.folder'`;
-    const params = new URLSearchParams({
-      q: query,
-      fields: "nextPageToken,files(id,name,modifiedTime,appProperties)",
-      pageSize: "1000",
-      orderBy: "name desc",
-      spaces: "drive",
-    });
-    return driveFetch(`${DRIVE_API_BASE}/files?${params.toString()}`);
-  };
-
-  let response = await listForFolder(folderId);
-  if (response.status === 404) {
-    await clearCachedFolderId(userId);
-    folderId = await ensureJournalFolder(userId, true);
-    response = await listForFolder(folderId);
+  let folderIds = await findAllJournalFolders();
+  if (folderIds.length === 0) {
+    const createdId = await ensureJournalFolder(userId, true);
+    folderIds = [createdId];
+  } else {
+    // Always pin the oldest canonical folder for future uploads
+    await setCachedFolderId(userId, folderIds[0]);
   }
-  await assertDriveOk(response, "Could not list Google Drive journal entries");
 
   const entries: RemoteJournalMeta[] = [];
-  let payload = (await response.json()) as {
-    nextPageToken?: string;
-    files?: Array<{
-      id?: string;
-      name?: string;
-      modifiedTime?: string;
-      appProperties?: Record<string, string>;
-    }>;
-  };
 
   const collect = (
     files:
@@ -298,22 +280,39 @@ export async function listRemoteEntries(
     }
   };
 
-  collect(payload.files);
+  for (const targetFolderId of folderIds) {
+    if (!isValidDriveId(targetFolderId)) continue;
+    let pageToken: string | undefined;
 
-  while (payload.nextPageToken) {
-    const query = `'${folderId}' in parents and trashed=false and mimeType!='application/vnd.google-apps.folder'`;
-    const params = new URLSearchParams({
-      q: query,
-      fields: "nextPageToken,files(id,name,modifiedTime,appProperties)",
-      pageSize: "1000",
-      orderBy: "name desc",
-      spaces: "drive",
-      pageToken: payload.nextPageToken,
-    });
-    const nextRes = await driveFetch(`${DRIVE_API_BASE}/files?${params.toString()}`);
-    await assertDriveOk(nextRes, "Could not continue listing Google Drive entries");
-    payload = (await nextRes.json()) as typeof payload;
-    collect(payload.files);
+    do {
+      const query = `'${targetFolderId}' in parents and trashed=false and mimeType!='application/vnd.google-apps.folder'`;
+      const params = new URLSearchParams({
+        q: query,
+        fields: "nextPageToken,files(id,name,modifiedTime,appProperties)",
+        pageSize: "1000",
+        orderBy: "name desc",
+        spaces: "drive",
+      });
+      if (pageToken) {
+        params.set("pageToken", pageToken);
+      }
+      const res = await driveFetch(`${DRIVE_API_BASE}/files?${params.toString()}`);
+      if (res.status === 404) {
+        break;
+      }
+      await assertDriveOk(res, "Could not list Google Drive journal entries");
+      const payload = (await res.json()) as {
+        nextPageToken?: string;
+        files?: Array<{
+          id?: string;
+          name?: string;
+          modifiedTime?: string;
+          appProperties?: Record<string, string>;
+        }>;
+      };
+      collect(payload.files);
+      pageToken = payload.nextPageToken;
+    } while (pageToken);
   }
 
   return entries;
@@ -485,11 +484,18 @@ export async function syncJournalWithDrive(
         const mergedContent = localBody
           ? `${localBody}\n\n---\n\n### Conflict Copy (Google Drive · ${remoteMatch.modifiedTime})\n\n${remoteBody}`
           : remoteBody;
+        const mergedLoggedIds = Array.from(
+          new Set([
+            ...(local.loggedActivityIds ?? []),
+            ...remoteParsed.loggedActivityIds,
+          ])
+        );
         entryToUpload = {
           ...entryToUpload,
           title: local.title.trim() || remoteParsed.title || remoteMatch.title,
           content: mergedContent,
           bookmarked: Boolean(local.bookmarked || remoteParsed.bookmarked),
+          loggedActivityIds: mergedLoggedIds,
           driveFileId: remoteMatch.id,
         };
         conflicts += 1;
@@ -498,28 +504,30 @@ export async function syncJournalWithDrive(
 
     const result = await uploadEntryToDrive(userId, entryToUpload);
 
-    // Re-read IndexedDB after network upload so edits typed mid-sync are never clobbered
-    const latest = await getLocalEntry(userId, local.date);
-    const editedWhileUploading = Boolean(
-      latest && latest.updatedAt !== local.updatedAt
-    );
-
-    const nextLocal: JournalEntry = editedWhileUploading && latest
-      ? {
+    // Serialize post-upload write against concurrent local edits / activity logs
+    const saved = await updateLocalEntry(userId, local.date, (latest) => {
+      const editedWhileUploading = Boolean(
+        latest && latest.updatedAt !== local.updatedAt
+      );
+      if (editedWhileUploading && latest) {
+        return {
           ...latest,
           driveFileId: result.id,
           driveModifiedTime: result.modifiedTime,
           dirty: true,
-        }
-      : {
-          ...entryToUpload,
-          driveFileId: result.id,
-          driveModifiedTime: result.modifiedTime,
-          dirty: false,
         };
+      }
+      return {
+        ...entryToUpload,
+        driveFileId: result.id,
+        driveModifiedTime: result.modifiedTime,
+        dirty: false,
+      };
+    });
 
-    await saveLocalEntry(userId, nextLocal);
-    localByDate.set(nextLocal.date, nextLocal);
+    if (saved) {
+      localByDate.set(saved.date, saved);
+    }
     uploaded += 1;
   }
 
@@ -538,23 +546,27 @@ export async function syncJournalWithDrive(
     const rawMarkdown = await fetchRemoteEntryContent(remote.id);
     const parsed = parseEntryFromMarkdown(date, rawMarkdown, remote.title);
 
-    // Guard against the user editing this date while the remote download was in flight
-    const latest = await getLocalEntry(userId, date);
-    if (latest?.dirty) continue;
+    const saved = await updateLocalEntry(userId, date, (latest) => {
+      // Guard against the user editing this date while the remote download was in flight
+      if (latest?.dirty) return null;
+      return {
+        date,
+        title: parsed.title || remote.title,
+        content: parsed.content,
+        updatedAt: parsed.updatedAt || remote.modifiedTime,
+        bookmarked: parsed.bookmarked,
+        loggedActivityIds: parsed.loggedActivityIds,
+        driveFileId: remote.id,
+        driveModifiedTime: remote.modifiedTime,
+        githubSha: latest?.githubSha ?? local?.githubSha,
+        dirty: false,
+      };
+    });
 
-    const pulled: JournalEntry = {
-      date,
-      title: parsed.title || remote.title,
-      content: parsed.content,
-      updatedAt: parsed.updatedAt || remote.modifiedTime,
-      bookmarked: parsed.bookmarked,
-      driveFileId: remote.id,
-      driveModifiedTime: remote.modifiedTime,
-      dirty: false,
-    };
-    await saveLocalEntry(userId, pulled);
-    localByDate.set(date, pulled);
-    downloaded += 1;
+    if (saved) {
+      localByDate.set(date, saved);
+      downloaded += 1;
+    }
   }
 
   return {

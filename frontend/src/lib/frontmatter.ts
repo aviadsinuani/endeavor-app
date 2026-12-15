@@ -5,6 +5,7 @@ export interface FrontmatterMeta {
   date?: string;
   updatedAt?: string;
   bookmarked?: boolean;
+  loggedActivity: string[];
   tags: string[];
   extra: Array<{ key: string; value: string }>;
 }
@@ -25,6 +26,24 @@ export function unquoteYamlValue(raw: string): string {
   return trimmed;
 }
 
+function parseInlineYamlArray(raw: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed
+        .map((item) => (typeof item === "string" ? item.trim() : String(item ?? "").trim()))
+        .filter(Boolean);
+    }
+  } catch {
+    // Fall back to comma-splitting for legacy unquoted YAML inline lists
+  }
+  return raw
+    .slice(1, -1)
+    .split(",")
+    .map((t) => unquoteYamlValue(t))
+    .filter(Boolean);
+}
+
 /**
  * Single shared YAML frontmatter parser used by both IndexedDB/Drive storage
  * (`journalDb.ts`) and the rich Markdown preview (`JournalMarkdownPreview.tsx`).
@@ -39,8 +58,8 @@ export function parseYamlFrontmatter(raw: string): {
     return { meta: null, body: normalized };
   }
 
-  const meta: FrontmatterMeta = { tags: [], extra: [] };
-  let inTags = false;
+  const meta: FrontmatterMeta = { tags: [], loggedActivity: [], extra: [] };
+  let activeListKey: "tags" | "logged_activity" | null = null;
   let hasAny = false;
 
   for (const line of match[1].split("\n")) {
@@ -48,18 +67,26 @@ export function parseYamlFrontmatter(raw: string): {
     if (!trimmed) continue;
 
     if (/^tags:\s*$/.test(trimmed)) {
-      inTags = true;
+      activeListKey = "tags";
       continue;
     }
-    if (inTags && /^\s*-\s+/.test(line)) {
-      const tag = unquoteYamlValue(line.replace(/^\s*-\s+/, ""));
-      if (tag) {
-        meta.tags.push(tag);
+    if (/^logged_activity:\s*$/.test(trimmed)) {
+      activeListKey = "logged_activity";
+      continue;
+    }
+    if (activeListKey && /^\s*-\s+/.test(line)) {
+      const item = unquoteYamlValue(line.replace(/^\s*-\s+/, ""));
+      if (item) {
+        if (activeListKey === "tags") {
+          meta.tags.push(item);
+        } else {
+          meta.loggedActivity.push(item);
+        }
         hasAny = true;
       }
       continue;
     }
-    inTags = false;
+    activeListKey = null;
 
     const sepIndex = line.indexOf(":");
     if (sepIndex === -1) continue;
@@ -68,14 +95,18 @@ export function parseYamlFrontmatter(raw: string): {
     const val = unquoteYamlValue(line.slice(sepIndex + 1));
     if (!val) continue;
 
-    if (key === "tags" && val.startsWith("[") && val.endsWith("]")) {
-      const parsedTags = val
-        .slice(1, -1)
-        .split(",")
-        .map((t) => unquoteYamlValue(t))
-        .filter(Boolean);
-      meta.tags.push(...parsedTags);
-      if (parsedTags.length > 0) hasAny = true;
+    if (
+      (key === "tags" || key === "logged_activity") &&
+      val.startsWith("[") &&
+      val.endsWith("]")
+    ) {
+      const parsedItems = parseInlineYamlArray(val);
+      if (key === "tags") {
+        meta.tags.push(...parsedItems);
+      } else {
+        meta.loggedActivity.push(...parsedItems);
+      }
+      if (parsedItems.length > 0) hasAny = true;
       continue;
     }
 
@@ -86,7 +117,9 @@ export function parseYamlFrontmatter(raw: string): {
     else if (key === "date") meta.date = val;
     else if (key === "updated_at") meta.updatedAt = val;
     else if (key === "bookmarked") meta.bookmarked = val.toLowerCase() === "true";
-    else meta.extra.push({ key: rawKey, value: val });
+    else if (key === "logged_activity") {
+      meta.loggedActivity.push(val);
+    } else meta.extra.push({ key: rawKey, value: val });
   }
 
   const body = normalized.slice(match[0].length).replace(/^\n+/, "");

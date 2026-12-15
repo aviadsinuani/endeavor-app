@@ -1,11 +1,22 @@
 import { useState } from "react";
-import { Check, ChevronRight, Layers, Pencil, Trash2, X } from "lucide-react";
+import { useSortable } from "@dnd-kit/sortable";
+import { CSS } from "@dnd-kit/utilities";
+import {
+  Check,
+  ChevronRight,
+  GripVertical,
+  Layers,
+  Pencil,
+  Trash2,
+  X,
+} from "lucide-react";
 import type { TodoNode } from "../../types";
 import { CrimsonStar } from "../ui/CrimsonStar";
 
 interface TodoListCardProps {
   node: TodoNode;
   busy: boolean;
+  draggable?: boolean;
   onOpen: (id: number) => void;
   onRename: (id: number, title: string) => Promise<void>;
   onRequestDelete: (node: TodoNode) => void;
@@ -14,12 +25,30 @@ interface TodoListCardProps {
 export function TodoListCard({
   node,
   busy,
+  draggable = false,
   onOpen,
   onRename,
   onRequestDelete,
 }: TodoListCardProps) {
   const [editing, setEditing] = useState(false);
   const [draftTitle, setDraftTitle] = useState(node.title);
+
+  const {
+    attributes,
+    listeners,
+    setNodeRef,
+    transform,
+    transition,
+    isDragging,
+  } = useSortable({
+    id: node.id,
+    disabled: !draggable || editing,
+  });
+
+  const style: React.CSSProperties = {
+    transform: CSS.Transform.toString(transform),
+    transition,
+  };
 
   const isComplete = node.total_tasks > 0 && node.completion_percent === 100;
 
@@ -38,8 +67,27 @@ export function TodoListCard({
   }
 
   return (
-    <div className="sefirah-card sefirah-card-interactive group rounded-2xl p-3.5">
-      <div className="flex items-center gap-2.5">
+    <div
+      ref={setNodeRef}
+      style={style}
+      className={`sefirah-card sefirah-card-interactive group rounded-2xl p-3.5 ${
+        isDragging ? "z-30 opacity-85 ring-2 ring-crimson-flare/60 shadow-xl" : ""
+      }`}
+    >
+      <div className="flex items-center gap-2">
+        {draggable && !editing && (
+          <button
+            type="button"
+            aria-label="Drag to reorder list"
+            title="Drag to reorder"
+            className="flex h-11 w-9 -my-1 -ml-1.5 shrink-0 cursor-grab touch-none items-center justify-center rounded-xl text-ink-ash hover:text-ink-silver active:cursor-grabbing"
+            {...attributes}
+            {...listeners}
+          >
+            <GripVertical className="h-4 w-4" />
+          </button>
+        )}
+
         <CrimsonStar
           size={14}
           pulse={node.total_tasks > 0 && !isComplete}
@@ -51,6 +99,7 @@ export function TodoListCard({
             <input
               type="text"
               dir="auto"
+              maxLength={1000}
               value={draftTitle}
               onChange={(e) => setDraftTitle(e.target.value)}
               onKeyDown={(e) => {
@@ -83,18 +132,18 @@ export function TodoListCard({
             <button
               type="button"
               onClick={() => onOpen(node.id)}
-              className="flex min-h-11 flex-1 items-center justify-between gap-3 text-left min-w-0"
+              className="flex min-h-11 min-w-0 flex-1 items-center justify-between gap-3 text-left"
             >
               <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2">
+                <div className="flex items-start gap-2">
                   <Layers
-                    className={`h-4 w-4 shrink-0 ${
+                    className={`mt-0.5 h-4 w-4 shrink-0 ${
                       isComplete ? "text-astral-gold" : "text-crimson-flare"
                     }`}
                   />
                   <span
                     dir="auto"
-                    className="font-mystic block min-w-0 flex-1 truncate text-left text-sm font-semibold text-ink-parchment sm:text-base"
+                    className="font-mystic bidi-text line-clamp-2 min-w-0 flex-1 break-words text-sm font-semibold leading-snug text-ink-parchment sm:text-base"
                   >
                     {node.title}
                   </span>
@@ -117,7 +166,7 @@ export function TodoListCard({
               <ChevronRight className="h-4 w-4 shrink-0 text-ink-silver transition-transform group-hover:translate-x-0.5 group-hover:text-crimson-flare" />
             </button>
 
-            <div className="flex items-center gap-1">
+            <div className="flex shrink-0 items-center gap-1">
               <button
                 type="button"
                 onClick={() => {

@@ -14,25 +14,42 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { TZDate } from "@date-fns/tz";
 import { DayPicker } from "react-day-picker";
+import "react-day-picker/style.css";
+import "../styles/journal-base.css";
 import { addDays, format, parseISO, subDays } from "date-fns";
 import { toast } from "sonner";
 import { X } from "lucide-react";
-import { journalApi } from "../api";
+import { calendarApi, journalApi, todosApi } from "../api";
 import { useJournalPreferences } from "../hooks/useJournalPreferences";
 import {
   downloadEntryAsMarkdown,
   listLocalEntries,
-  saveLocalEntry,
+  updateLocalEntry,
   type JournalEntry,
 } from "../lib/journalDb";
 import {
   DriveReconnectRequiredError,
   syncJournalWithDrive,
 } from "../lib/googleDriveJournal";
-import type { JournalPreferences, JournalTheme } from "../types";
+import {
+  GitHubReconnectRequiredError,
+  clearGitHubAccessToken,
+  syncJournalWithGitHub,
+} from "../lib/githubJournal";
+import {
+  JOURNAL_LOCAL_UPDATED_EVENT,
+  isCalendarEventEnded,
+  syncFinishedActivityToDayEntry,
+} from "../lib/journalActivityLog";
+import type {
+  JournalPreferences,
+  JournalStorageProvider,
+  JournalTheme,
+} from "../types";
 import { ConfirmDialog } from "./ui/ConfirmDialog";
 import { CrimsonStar } from "./ui/CrimsonStar";
 import { JournalAppearanceSheet } from "./journal/JournalAppearanceSheet";
+import { JournalDayActivity } from "./journal/JournalDayActivity";
 import { JournalSyncBanner } from "./journal/JournalSyncBanner";
 import {
   countWords,
@@ -47,6 +64,8 @@ import {
 } from "./journal/themes/types";
 
 type ShellComponent = LazyExoticComponent<ComponentType<JournalShellProps>>;
+
+const REFOCUS_SYNC_COOLDOWN_MS = 2 * 60 * 1000;
 
 function createRetryableShell(
   loader: () => Promise<{ default: ComponentType<JournalShellProps> }>
@@ -141,8 +160,9 @@ function parseLocalDate(dateStr: string): Date {
 
 /**
  * Single shared Journal engine for all 5 lazy-loaded theme shells.
- * Owns IndexedDB vault, offline outbox, direct Google Drive sync, Append/Edit/Rewrite,
- * Focus Mode, bookmarking, and per-user appearance preferences.
+ * Owns IndexedDB vault, offline outbox, direct Google Drive & GitHub sync,
+ * multi-device auto-pull, live Day Activity + permanent Markdown activity logging,
+ * Append/Edit/Rewrite, Focus Mode, bookmarking, and per-user appearance preferences.
  */
 export function JournalPanel({
   userId,
@@ -156,6 +176,11 @@ export function JournalPanel({
     formatTodayInTimezone(timezone)
   );
   const { prefs, updatePrefs } = useJournalPreferences(userId, serverJournalPrefs);
+
+  const storageProvider: JournalStorageProvider =
+    prefs.storage_provider ?? "google_drive";
+  const storageProviderLabel =
+    storageProvider === "github" ? "GitHub" : "Google Drive";
 
   // Roll over todayDate cleanly when timezone changes or PWA wakes past midnight
   useEffect(() => {
@@ -178,6 +203,7 @@ export function JournalPanel({
   const [selectedDate, setSelectedDate] = useState<string>(todayDate);
   const [entries, setEntries] = useState<JournalEntry[]>([]);
   const [loadingLocal, setLoadingLocal] = useState(true);
+  const [hasSyncedThisSession, setHasSyncedThisSession] = useState(false);
 
   const [viewTab, setViewTab] = useState<JournalViewTab>("day");
   const [focusMode, setFocusMode] = useState(false);
@@ -207,16 +233,16 @@ export function JournalPanel({
   const pendingDraftRef = useRef<{
     date: string;
     title: string;
-    content: string;
+    content: string | null;
   } | null>(null);
   const lastAutoSyncRef = useRef<number>(0);
+  const lastSyncAtRef = useRef<number>(0);
+  const initialPullRequestedRef = useRef<string | null>(null);
 
   const entriesByDate = useMemo(
     () => new Map(entries.map((entry) => [entry.date, entry])),
     [entries]
   );
-  const entriesByDateRef = useRef(entriesByDate);
-  entriesByDateRef.current = entriesByDate;
 
   const currentEntry = entriesByDate.get(selectedDate) ?? null;
   const dirtyCount = useMemo(
@@ -295,6 +321,8 @@ export function JournalPanel({
   useEffect(() => {
     let active = true;
     setLoadingLocal(true);
+    setHasSyncedThisSession(false);
+    initialPullRequestedRef.current = null;
     void listLocalEntries(userId)
       .then((loaded) => {
         if (!active) return;
@@ -308,6 +336,26 @@ export function JournalPanel({
     };
   }, [userId]);
 
+  // Reset initial-pull tracking when switching storage providers
+  useEffect(() => {
+    setHasSyncedThisSession(false);
+    setNeedsReconnect(false);
+    initialPullRequestedRef.current = null;
+  }, [storageProvider]);
+
+  // Reload if another panel (e.g., TodoPanel) logged a completed task into IndexedDB
+  useEffect(() => {
+    const onLocalUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<{ userId?: number }>).detail;
+      if (detail?.userId === userId) {
+        void reloadLocalEntries();
+      }
+    };
+    window.addEventListener(JOURNAL_LOCAL_UPDATED_EVENT, onLocalUpdated);
+    return () =>
+      window.removeEventListener(JOURNAL_LOCAL_UPDATED_EVENT, onLocalUpdated);
+  }, [reloadLocalEntries, userId]);
+
   useEffect(() => {
     if (pendingDraftRef.current?.date === selectedDate) return;
     setDraftTitle(currentEntry?.title ?? "");
@@ -318,24 +366,34 @@ export function JournalPanel({
     async (
       date: string,
       title: string,
-      content: string,
+      content: string | null | ((existingContent: string) => string),
       bookmarkedOverride?: boolean
     ) => {
-      const existing = entriesByDateRef.current.get(date);
-      const next: JournalEntry = {
-        date,
-        title: title.trim(),
-        content,
-        updatedAt: new Date().toISOString(),
-        bookmarked:
-          bookmarkedOverride !== undefined
-            ? bookmarkedOverride
-            : existing?.bookmarked ?? false,
-        driveFileId: existing?.driveFileId,
-        driveModifiedTime: existing?.driveModifiedTime,
-        dirty: true,
-      };
-      await saveLocalEntry(userId, next);
+      const next = await updateLocalEntry(userId, date, (existing) => {
+        const prevContent = existing?.content ?? "";
+        const nextContent =
+          typeof content === "function"
+            ? content(prevContent)
+            : content === null
+              ? prevContent
+              : content;
+        return {
+          date,
+          title: title.trim(),
+          content: nextContent,
+          updatedAt: new Date().toISOString(),
+          bookmarked:
+            bookmarkedOverride !== undefined
+              ? bookmarkedOverride
+              : existing?.bookmarked ?? false,
+          loggedActivityIds: existing?.loggedActivityIds,
+          driveFileId: existing?.driveFileId,
+          driveModifiedTime: existing?.driveModifiedTime,
+          githubSha: existing?.githubSha,
+          dirty: true,
+        };
+      });
+      if (!next) return null;
       setEntries((prev) => {
         const filtered = prev.filter((item) => item.date !== date);
         return [next, ...filtered].sort((a, b) => b.date.localeCompare(a.date));
@@ -383,13 +441,84 @@ export function JournalPanel({
     };
   }, [persistEntry]);
 
-  const statusQuery = useQuery({
+  const driveStatusQuery = useQuery({
     queryKey: ["journal", "status"],
     queryFn: ({ signal }) => journalApi.getStatus(signal),
     staleTime: 30_000,
   });
 
-  const connectMutation = useMutation({
+  const githubStatusQuery = useQuery({
+    queryKey: ["journal", "github", "status"],
+    queryFn: ({ signal }) => journalApi.getGitHubStatus(signal),
+    staleTime: 30_000,
+  });
+
+  const calStatusQuery = useQuery({
+    queryKey: ["calendar", "status"],
+    queryFn: ({ signal }) => calendarApi.getStatus(signal),
+    staleTime: 60_000,
+  });
+
+  const todoActivityQuery = useQuery({
+    queryKey: ["todos", "activity", selectedDate],
+    queryFn: ({ signal }) => todosApi.getActivity(selectedDate, signal),
+    staleTime: 20_000,
+  });
+
+  const calendarDayQuery = useQuery({
+    queryKey: ["calendar", "day", selectedDate],
+    queryFn: ({ signal }) => calendarApi.listEventsForDate(selectedDate, signal),
+    enabled: Boolean(calStatusQuery.data?.authenticated),
+    staleTime: 60_000,
+  });
+
+  // Automatically log newly finished tasks & ended calendar events permanently into the day's .md entry
+  useEffect(() => {
+    if (loadingLocal) return;
+    const completedTasks = todoActivityQuery.data?.completed ?? [];
+    const calendarEvents = calStatusQuery.data?.authenticated
+      ? (calendarDayQuery.data ?? [])
+      : [];
+    if (completedTasks.length === 0 && calendarEvents.length === 0) return;
+
+    let cancelled = false;
+    void syncFinishedActivityToDayEntry(
+      userId,
+      timezone,
+      selectedDate,
+      todayDate,
+      completedTasks,
+      calendarEvents
+    )
+      .then((updated) => {
+        if (cancelled || !updated) return;
+        void reloadLocalEntries();
+      })
+      .catch((err) => {
+        console.error("Failed to sync finished day activity into journal:", err);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    calStatusQuery.data?.authenticated,
+    calendarDayQuery.data,
+    loadingLocal,
+    reloadLocalEntries,
+    selectedDate,
+    timezone,
+    todayDate,
+    todoActivityQuery.data,
+    userId,
+  ]);
+
+  const isStorageConnected =
+    storageProvider === "github"
+      ? Boolean(githubStatusQuery.data?.authenticated) && !needsReconnect
+      : Boolean(driveStatusQuery.data?.authenticated) && !needsReconnect;
+
+  const connectDriveMutation = useMutation({
     mutationFn: () => journalApi.authenticate(),
     onSuccess: async (nextStatus) => {
       setNeedsReconnect(false);
@@ -406,13 +535,43 @@ export function JournalPanel({
     },
   });
 
-  const syncMutation = useMutation({
-    mutationFn: async () => {
-      await flushPendingEdit();
-      return syncJournalWithDrive(userId);
-    },
-    onSuccess: async (result) => {
+  const connectGitHubMutation = useMutation({
+    mutationFn: (payload: {
+      token: string;
+      owner?: string;
+      repo?: string;
+      branch?: string;
+    }) => journalApi.connectGitHub(payload),
+    onSuccess: async (nextStatus) => {
+      clearGitHubAccessToken();
       setNeedsReconnect(false);
+      queryClient.setQueryData(["journal", "github", "status"], nextStatus);
+      await queryClient.invalidateQueries({ queryKey: ["journal", "github"] });
+      toast.success(
+        `GitHub connected (${nextStatus.owner}/${nextStatus.repo}).`
+      );
+      syncMutation.mutate({ silent: true });
+    },
+    onError: (err) => {
+      toast.error(
+        err instanceof Error ? err.message : "Could not connect GitHub."
+      );
+    },
+  });
+
+  const syncMutation = useMutation({
+    mutationFn: async (opts?: { silent?: boolean }) => {
+      await flushPendingEdit();
+      const result =
+        storageProvider === "github"
+          ? await syncJournalWithGitHub(userId)
+          : await syncJournalWithDrive(userId);
+      return { result, silent: Boolean(opts?.silent) };
+    },
+    onSuccess: async ({ result, silent }) => {
+      setNeedsReconnect(false);
+      setHasSyncedThisSession(true);
+      lastSyncAtRef.current = Date.now();
       await reloadLocalEntries();
       setJustSynced(true);
       if (justSyncedTimerRef.current !== null) {
@@ -422,56 +581,107 @@ export function JournalPanel({
         justSyncedTimerRef.current = null;
         setJustSynced(false);
       }, 600);
+
       if (result.conflicts > 0) {
         toast.info(
           `Conflict detected on ${result.conflicts} ${result.conflicts === 1 ? "day" : "days"} — both versions were preserved in your entry.`
         );
       } else if (result.uploaded === 0 && result.downloaded === 0) {
-        toast.success("Journal is up to date with Google Drive.");
+        if (!silent) {
+          toast.success(`Journal is up to date with ${storageProviderLabel}.`);
+        }
       } else {
         const parts: string[] = [];
         if (result.uploaded > 0) parts.push(`${result.uploaded} uploaded`);
         if (result.downloaded > 0)
           parts.push(`${result.downloaded} downloaded`);
-        toast.success(`Synced with Google Drive (${parts.join(", ")}).`);
+        toast.success(`Synced with ${storageProviderLabel} (${parts.join(", ")}).`);
       }
     },
-    onError: (err) => {
-      if (err instanceof DriveReconnectRequiredError) {
+    onError: (err, vars) => {
+      setHasSyncedThisSession(true);
+      if (
+        err instanceof DriveReconnectRequiredError ||
+        err instanceof GitHubReconnectRequiredError
+      ) {
         setNeedsReconnect(true);
         toast.error(
-          "Google Drive session expired. Your drafts are safe — reconnect to sync."
+          `${storageProviderLabel} session expired. Your drafts are safe — reconnect to sync.`
         );
         return;
       }
-      toast.error(
-        err instanceof Error ? err.message : "Failed to sync journal with Drive."
-      );
+      if (!vars?.silent) {
+        toast.error(
+          err instanceof Error
+            ? err.message
+            : `Failed to sync journal with ${storageProviderLabel}.`
+        );
+      }
     },
   });
 
+  // Trigger sync right after returning from Google Drive OAuth callback
   useEffect(() => {
     if (
       autoSyncToken > 0 &&
       autoSyncToken !== lastAutoSyncRef.current &&
-      statusQuery.data?.authenticated &&
+      driveStatusQuery.data?.authenticated &&
       !syncMutation.isPending
     ) {
       lastAutoSyncRef.current = autoSyncToken;
       setNeedsReconnect(false);
-      syncMutation.mutate();
+      syncMutation.mutate({ silent: false });
     }
-  }, [autoSyncToken, statusQuery.data?.authenticated, syncMutation]);
+  }, [autoSyncToken, driveStatusQuery.data?.authenticated, syncMutation]);
+
+  // Multi-device auto-pull on mount (and when switching storage providers)
+  useEffect(() => {
+    const pullKey = `${userId}:${storageProvider}`;
+    if (
+      loadingLocal ||
+      !isStorageConnected ||
+      hasSyncedThisSession ||
+      syncMutation.isPending ||
+      initialPullRequestedRef.current === pullKey
+    ) {
+      return;
+    }
+    initialPullRequestedRef.current = pullKey;
+    syncMutation.mutate({ silent: true });
+  }, [
+    hasSyncedThisSession,
+    isStorageConnected,
+    loadingLocal,
+    storageProvider,
+    syncMutation,
+    userId,
+  ]);
+
+  // Background auto-pull on tab refocus / app resume after 2-minute cooldown
+  useEffect(() => {
+    const maybeRefocusSync = () => {
+      if (document.visibilityState === "hidden") return;
+      if (!isStorageConnected || syncMutation.isPending) return;
+      if (Date.now() - lastSyncAtRef.current < REFOCUS_SYNC_COOLDOWN_MS) return;
+      syncMutation.mutate({ silent: true });
+    };
+    window.addEventListener("focus", maybeRefocusSync);
+    document.addEventListener("visibilitychange", maybeRefocusSync);
+    return () => {
+      window.removeEventListener("focus", maybeRefocusSync);
+      document.removeEventListener("visibilitychange", maybeRefocusSync);
+    };
+  }, [isStorageConnected, syncMutation]);
 
   function handleConnectDrive() {
-    const status = statusQuery.data;
+    const status = driveStatusQuery.data;
     if (status?.auth_mode === "web" && status.auth_start_url) {
       void flushPendingEdit().finally(() => {
         window.location.assign(status.auth_start_url!);
       });
       return;
     }
-    connectMutation.mutate();
+    connectDriveMutation.mutate();
   }
 
   function handleSelectDate(nextDate: string) {
@@ -491,7 +701,7 @@ export function JournalPanel({
     setViewTab("day");
   }
 
-  function scheduleDraftSave(nextTitle: string, nextContent: string) {
+  function scheduleDraftSave(nextTitle: string, nextContent: string | null) {
     pendingDraftRef.current = {
       date: selectedDate,
       title: nextTitle,
@@ -507,10 +717,7 @@ export function JournalPanel({
 
   function handleTitleChange(nextTitle: string) {
     setDraftTitle(nextTitle);
-    scheduleDraftSave(
-      nextTitle,
-      writeMode === "edit" ? draftContent : currentEntry?.content ?? ""
-    );
+    scheduleDraftSave(nextTitle, writeMode === "edit" ? draftContent : null);
   }
 
   function handleContentChange(nextContent: string) {
@@ -530,15 +737,16 @@ export function JournalPanel({
 
     const timestamp = formatTimeInTimezone(timezone);
     const block = `### ${timestamp}\n${cleaned}`;
-    const existingBody = (currentEntry?.content ?? "").trimEnd();
-    const nextContent = existingBody ? `${existingBody}\n\n${block}` : block;
 
     void persistEntry(
       selectedDate,
       draftTitle || currentEntry?.title || "",
-      nextContent
-    ).then(() => {
-      setDraftContent(nextContent);
+      (existingBody) => {
+        const trimmed = existingBody.trimEnd();
+        return trimmed ? `${trimmed}\n\n${block}` : block;
+      }
+    ).then((saved) => {
+      if (saved) setDraftContent(saved.content);
       setAppendText("");
       setEditorView("write");
       toast.success("Added to your diary on this device.");
@@ -551,7 +759,7 @@ export function JournalPanel({
       persistEntry(
         selectedDate,
         draftTitle || currentEntry?.title || "",
-        writeMode === "edit" ? draftContent : currentEntry?.content ?? "",
+        writeMode === "edit" ? draftContent : null,
         nextBookmarked
       )
     );
@@ -595,9 +803,39 @@ export function JournalPanel({
 
   const ActiveShell = (THEME_SHELLS[prefs.theme] ?? THEME_SHELLS.default).get();
   const FallbackDefaultShell = THEME_SHELLS.default.get();
-  const hasEntryContent = Boolean(
-    currentEntry?.content.trim() || draftContent.trim()
+
+  const initialSyncing =
+    isStorageConnected && !hasSyncedThisSession && entries.length === 0;
+
+  // Live pending items for selectedDate (strictly excluding finished / logged items)
+  const loggedIdsSet = useMemo(
+    () => new Set(currentEntry?.loggedActivityIds ?? []),
+    [currentEntry?.loggedActivityIds]
   );
+
+  const pendingTasks = useMemo(
+    () =>
+      (todoActivityQuery.data?.created ?? []).filter(
+        (task) => !task.is_completed && !loggedIdsSet.has(`task:${task.id}`)
+      ),
+    [loggedIdsSet, todoActivityQuery.data?.created]
+  );
+
+  const upcomingEvents = useMemo(() => {
+    if (!calStatusQuery.data?.authenticated) return [];
+    const nowMs = Date.now();
+    return (calendarDayQuery.data ?? []).filter(
+      (ev) =>
+        !isCalendarEventEnded(ev, selectedDate, todayDate, nowMs) &&
+        !loggedIdsSet.has(`cal:${ev.id}`)
+    );
+  }, [
+    calStatusQuery.data?.authenticated,
+    calendarDayQuery.data,
+    loggedIdsSet,
+    selectedDate,
+    todayDate,
+  ]);
 
   const handleThemeChunkError = useCallback((failedTheme: JournalTheme) => {
     THEME_SHELLS[failedTheme]?.reset();
@@ -606,18 +844,31 @@ export function JournalPanel({
 
   const syncBannerSlot = (
     <JournalSyncBanner
-      status={statusQuery.data}
-      statusLoading={statusQuery.isLoading}
-      dirtyCount={dirtyCount}
-      hasCurrentEntry={hasEntryContent}
-      syncing={syncMutation.isPending}
-      connecting={connectMutation.isPending}
+      storageProvider={storageProvider}
+      driveStatus={driveStatusQuery.data}
+      driveStatusLoading={driveStatusQuery.isLoading}
+      githubStatus={githubStatusQuery.data}
+      githubStatusLoading={githubStatusQuery.isLoading}
+      connecting={
+        connectDriveMutation.isPending || connectGitHubMutation.isPending
+      }
       needsReconnect={needsReconnect}
-      bannerOnly
-      onSync={() => syncMutation.mutate()}
-      onConnect={handleConnectDrive}
-      onDownload={handleDownload}
+      onConnectDrive={handleConnectDrive}
+      onConnectGitHub={async (payload) => {
+        await connectGitHubMutation.mutateAsync(payload);
+      }}
+      onSwitchProvider={(nextProvider) =>
+        updatePrefs({ storage_provider: nextProvider })
+      }
       onOpenAccount={onOpenAccount}
+    />
+  );
+
+  const dayActivitySlot = (
+    <JournalDayActivity
+      timezone={timezone}
+      pendingTasks={pendingTasks}
+      upcomingEvents={upcomingEvents}
     />
   );
 
@@ -672,7 +923,9 @@ export function JournalPanel({
     currentSections,
     wordCount,
     dirtyCount,
-    syncStatus: statusQuery.data,
+    isStorageConnected,
+    storageProviderLabel,
+    initialSyncing,
     syncing: syncMutation.isPending,
     justSynced,
     writeMode,
@@ -687,6 +940,7 @@ export function JournalPanel({
     datePickerOpen,
     syncBannerSlot,
     datePickerSlot,
+    dayActivitySlot,
     onOpenAppearance: () => setAppearanceOpen(true),
     onToggleMode: () =>
       updatePrefs({ mode: prefs.mode === "light" ? "dark" : "light" }),
@@ -702,7 +956,7 @@ export function JournalPanel({
       setDatePickerOpen((prev) => !prev);
     },
     onToggleBookmark: handleToggleBookmark,
-    onSync: () => syncMutation.mutate(),
+    onSync: () => syncMutation.mutate({ silent: false }),
     onDownload: handleDownload,
     onSetWriteMode: (nextMode) => {
       void flushPendingEdit();
@@ -764,7 +1018,7 @@ export function JournalPanel({
       <ConfirmDialog
         open={confirmRewrite}
         title="Rewrite This Entry"
-        description={`Clear the text for ${selectedDate} on this device so you can write a fresh entry? Your next sync will update Google Drive with the new version.`}
+        description={`Clear the text for ${selectedDate} on this device so you can write a fresh entry? Your next sync will update ${storageProviderLabel} with the new version.`}
         confirmLabel="Rewrite Entry"
         onCancel={() => setConfirmRewrite(false)}
         onConfirm={() => void handleConfirmRewrite()}

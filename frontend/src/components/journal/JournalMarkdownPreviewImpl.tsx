@@ -1,14 +1,59 @@
-import { useMemo, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useMemo,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import remarkMath from "remark-math";
-import rehypeKatex from "rehype-katex";
-import rehypeHighlight from "rehype-highlight";
 import rehypeSlug from "rehype-slug";
 import GithubSlugger from "github-slugger";
-import "katex/dist/katex.min.css";
+import "../../styles/journal-markdown.css";
 import { parseYamlFrontmatter } from "../../lib/frontmatter";
 import type { JournalMarkdownPreviewProps } from "./JournalMarkdownPreview";
+import type { LoadedMathPlugins } from "./markdownMathPlugins";
+import type { LoadedHighlightPlugin } from "./markdownHighlightPlugins";
+
+type RemarkPluginList = NonNullable<
+  ComponentProps<typeof ReactMarkdown>["remarkPlugins"]
+>;
+type RehypePluginList = NonNullable<
+  ComponentProps<typeof ReactMarkdown>["rehypePlugins"]
+>;
+
+let cachedMathPlugins: LoadedMathPlugins | null = null;
+let cachedHighlightPlugin: LoadedHighlightPlugin | null = null;
+
+function hasMathDelimiters(rawBody: string): boolean {
+  const lines = rawBody.split("\n");
+  let inFence = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^(`{3,}|~{3,})/.test(trimmed)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const withoutInlineCode = line.replace(/`+[^`]*`+/g, "");
+    if (
+      withoutInlineCode.includes("$$") ||
+      withoutInlineCode.includes("\\(") ||
+      withoutInlineCode.includes("\\[")
+    ) {
+      return true;
+    }
+    const unescapedDollars = withoutInlineCode.match(/(^|[^\\])\$/g);
+    if (unescapedDollars && unescapedDollars.length >= 2) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasFencedCodeBlocks(rawBody: string): boolean {
+  return /^[ \t]*(`{3,}|~{3,})/m.test(rawBody);
+}
 
 interface TocHeading {
   level: number;
@@ -340,15 +385,8 @@ function extractCodeLanguage(children: ReactNode): string {
   return "code";
 }
 
-const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkDefinitionLists];
-const REHYPE_PLUGINS = [
-  rehypeSlug,
-  rehypeKatex,
-  [rehypeHighlight, { detect: true, ignoreMissing: true }] as [
-    typeof rehypeHighlight,
-    { detect: boolean; ignoreMissing: boolean },
-  ],
-];
+const BASE_REMARK_PLUGINS: RemarkPluginList = [remarkGfm, remarkDefinitionLists];
+const BASE_REHYPE_PLUGINS: RehypePluginList = [rehypeSlug];
 
 const MARKDOWN_COMPONENTS: Components = {
   h1: ({ id, children }) => (
@@ -461,11 +499,19 @@ const MARKDOWN_COMPONENTS: Components = {
   },
 };
 
-function MarkdownChunk({ body }: { body: string }) {
+function MarkdownChunk({
+  body,
+  remarkPlugins,
+  rehypePlugins,
+}: {
+  body: string;
+  remarkPlugins: RemarkPluginList;
+  rehypePlugins: RehypePluginList;
+}) {
   return (
     <ReactMarkdown
-      remarkPlugins={REMARK_PLUGINS}
-      rehypePlugins={REHYPE_PLUGINS}
+      remarkPlugins={remarkPlugins}
+      rehypePlugins={rehypePlugins}
       components={MARKDOWN_COMPONENTS}
     >
       {body}
@@ -475,6 +521,8 @@ function MarkdownChunk({ body }: { body: string }) {
 
 /**
  * Lazy-loaded rich Markdown implementation (bundled into journal-markdown-preview-*).
+ * Conditionally loads KaTeX (`journal-markdown-math-*`) and curated syntax highlighting
+ * (`journal-markdown-highlight-*`) only when entries contain math or fenced code blocks.
  * Strictly NO rehype-raw and NO dangerouslySetInnerHTML.
  */
 export default function JournalMarkdownPreviewImpl({
@@ -487,11 +535,74 @@ export default function JournalMarkdownPreviewImpl({
     if (!normalized) return null;
 
     const { meta, body } = parseYamlFrontmatter(normalized);
-    const mathNormalized = normalizeLatexMath(body);
+    const needsMath = hasMathDelimiters(body);
+    const needsHighlight = hasFencedCodeBlocks(body);
+    const mathNormalized = needsMath ? normalizeLatexMath(body) : body;
     const headings = extractHeadings(mathNormalized);
     const segments = splitSpecialBlocks(mathNormalized);
-    return { meta, headings, segments };
+    return { meta, headings, segments, needsMath, needsHighlight };
   }, [content]);
+
+  const [mathPlugins, setMathPlugins] = useState<LoadedMathPlugins | null>(
+    () => cachedMathPlugins
+  );
+  const [highlightPlugin, setHighlightPlugin] =
+    useState<LoadedHighlightPlugin | null>(() => cachedHighlightPlugin);
+
+  const needsMath = prepared?.needsMath ?? false;
+  const needsHighlight = prepared?.needsHighlight ?? false;
+
+  useEffect(() => {
+    if (!needsMath || mathPlugins) return;
+    let active = true;
+    void import("./markdownMathPlugins")
+      .then((mod) => {
+        const loaded = mod.getMathPlugins();
+        cachedMathPlugins = loaded;
+        if (active) setMathPlugins(loaded);
+      })
+      .catch(() => {
+        // Offline before math chunk cached — keep plain Markdown visible
+      });
+    return () => {
+      active = false;
+    };
+  }, [needsMath, mathPlugins]);
+
+  useEffect(() => {
+    if (!needsHighlight || highlightPlugin) return;
+    let active = true;
+    void import("./markdownHighlightPlugins")
+      .then((mod) => {
+        const loaded = mod.getHighlightPlugin();
+        cachedHighlightPlugin = loaded;
+        if (active) setHighlightPlugin(loaded);
+      })
+      .catch(() => {
+        // Offline before highlight chunk cached — keep plain code blocks visible
+      });
+    return () => {
+      active = false;
+    };
+  }, [needsHighlight, highlightPlugin]);
+
+  const remarkPlugins = useMemo<RemarkPluginList>(() => {
+    if (needsMath && mathPlugins) {
+      return [...BASE_REMARK_PLUGINS, mathPlugins.remarkMath];
+    }
+    return BASE_REMARK_PLUGINS;
+  }, [needsMath, mathPlugins]);
+
+  const rehypePlugins = useMemo<RehypePluginList>(() => {
+    const plugins: RehypePluginList = [...BASE_REHYPE_PLUGINS];
+    if (needsMath && mathPlugins) {
+      plugins.push(mathPlugins.rehypeKatex);
+    }
+    if (needsHighlight && highlightPlugin) {
+      plugins.push(highlightPlugin);
+    }
+    return plugins;
+  }, [needsMath, mathPlugins, needsHighlight, highlightPlugin]);
 
   if (!prepared) {
     return (
@@ -584,13 +695,24 @@ export default function JournalMarkdownPreviewImpl({
                 {segment.summary}
               </summary>
               <div className="md-prose mt-2">
-                <MarkdownChunk body={segment.body} />
+                <MarkdownChunk
+                  body={segment.body}
+                  remarkPlugins={remarkPlugins}
+                  rehypePlugins={rehypePlugins}
+                />
               </div>
             </details>
           );
         }
 
-        return <MarkdownChunk key={`md-${index}`} body={segment.body} />;
+        return (
+          <MarkdownChunk
+            key={`md-${index}`}
+            body={segment.body}
+            remarkPlugins={remarkPlugins}
+            rehypePlugins={rehypePlugins}
+          />
+        );
       })}
     </div>
   );

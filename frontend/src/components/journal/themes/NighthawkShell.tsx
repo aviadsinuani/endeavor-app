@@ -1,15 +1,9 @@
-import {
-  Calendar as CalendarIcon,
-  ChevronLeft,
-  ChevronRight,
-  Download,
-  Maximize2,
-  Minimize2,
-  Moon,
-  Sun,
-} from "lucide-react";
+import "../../../styles/theme-nighthawk.css";
+import { Download, Maximize2, Moon, Sun } from "lucide-react";
 import { JournalMarkdownPreview } from "../JournalMarkdownPreview";
+import { JournalDayStrip } from "../shared/JournalDayStrip";
 import { JournalEditorPane } from "../shared/JournalEditorPane";
+import { JournalFocusBar } from "../shared/JournalFocusBar";
 import { JournalStreamList } from "../shared/JournalStreamList";
 import {
   buildEntrySnippet,
@@ -32,7 +26,9 @@ export default function NighthawkShell(props: JournalShellProps) {
     currentSections,
     wordCount,
     dirtyCount,
-    syncStatus,
+    isStorageConnected,
+    storageProviderLabel,
+    initialSyncing,
     syncing,
     justSynced,
     writeMode,
@@ -45,6 +41,7 @@ export default function NighthawkShell(props: JournalShellProps) {
     onlyBookmarked,
     syncBannerSlot,
     datePickerSlot,
+    dayActivitySlot,
     onOpenAppearance,
     onToggleMode,
     onToggleFocus,
@@ -69,7 +66,7 @@ export default function NighthawkShell(props: JournalShellProps) {
 
   const noir = prefs.mode === "dark";
   const readCls = getReadingClasses(prefs);
-  const isConnected = Boolean(syncStatus?.authenticated);
+  const isConnected = isStorageConnected;
   const hasContent = Boolean(currentEntry?.content.trim() || draftContent.trim());
 
   const txtMain = noir ? "text-[#ece7dc]" : "text-[#1e1914]";
@@ -86,26 +83,14 @@ export default function NighthawkShell(props: JournalShellProps) {
       className="journal-shell nighthawk-drawer space-y-2.5"
     >
       {focusMode ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-ink-silver">
-          <span>Focus Mode · Case {selectedDate}</span>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={onOpenAppearance}
-              className="min-h-11 rounded-lg border border-white/15 bg-fog-abyss/80 px-3 py-1.5 font-serif text-ink-parchment"
-            >
-              Aa / Style
-            </button>
-            <button
-              type="button"
-              onClick={onToggleFocus}
-              className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-white/15 bg-fog-abyss/80 px-3 py-1.5 text-ink-parchment"
-            >
-              <Minimize2 className="h-3.5 w-3.5" />
-              Exit Focus
-            </button>
-          </div>
-        </div>
+        <JournalFocusBar
+          label={`Focus Mode · Case ${selectedDate}`}
+          containerClassName="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-ink-silver"
+          appearanceButtonClassName="min-h-11 rounded-lg border border-white/15 bg-fog-abyss/80 px-3 py-1.5 font-serif text-ink-parchment"
+          exitButtonClassName="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-white/15 bg-fog-abyss/80 px-3 py-1.5 text-ink-parchment"
+          onOpenAppearance={onOpenAppearance}
+          onExitFocus={onToggleFocus}
+        />
       ) : (
         <div className="space-y-2.5 px-1">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -157,44 +142,23 @@ export default function NighthawkShell(props: JournalShellProps) {
           {syncBannerSlot}
 
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => onStepDate(-1)}
-                aria-label="Previous day"
-                className="flex h-11 w-10 items-center justify-center rounded-lg border border-white/15 bg-[#0b0e15] text-ink-silver"
-              >
-                <ChevronLeft className="h-4 w-4" />
-              </button>
-              <button
-                type="button"
-                onClick={onToggleDatePicker}
-                className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-white/15 bg-[#0b0e15] px-3 font-typewriter text-[#d5c5a5]"
-              >
-                <CalendarIcon className="h-3.5 w-3.5" />
-                <span className="tabular-nums">{selectedDate}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onStepDate(1)}
-                aria-label="Next day"
-                className="flex h-11 w-10 items-center justify-center rounded-lg border border-white/15 bg-[#0b0e15] text-ink-silver"
-              >
-                <ChevronRight className="h-4 w-4" />
-              </button>
-              {selectedDate !== todayDate && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSelectDate(todayDate);
-                    onSelectViewTab("day");
-                  }}
-                  className="min-h-11 rounded-lg border border-white/15 bg-[#0b0e15] px-2.5 font-typewriter text-astral-gold"
-                >
-                  TODAY
-                </button>
-              )}
-            </div>
+            <JournalDayStrip
+              selectedDate={selectedDate}
+              todayDate={todayDate}
+              dateButtonLabel={selectedDate}
+              todayLabel="TODAY"
+              containerClassName="flex items-center gap-1"
+              stepButtonClassName="flex h-11 w-10 items-center justify-center rounded-lg border border-white/15 bg-[#0b0e15] text-ink-silver"
+              calendarButtonClassName="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-white/15 bg-[#0b0e15] px-3 font-typewriter text-[#d5c5a5]"
+              calendarIconClassName="h-3.5 w-3.5"
+              todayButtonClassName="min-h-11 rounded-lg border border-white/15 bg-[#0b0e15] px-2.5 font-typewriter text-astral-gold"
+              onStepDate={onStepDate}
+              onToggleDatePicker={onToggleDatePicker}
+              onJumpToday={() => {
+                onSelectDate(todayDate);
+                onSelectViewTab("day");
+              }}
+            />
 
             <div className="inline-flex rounded-lg border border-white/15 bg-[#0b0e15] p-0.5">
               <button
@@ -435,17 +399,19 @@ export default function NighthawkShell(props: JournalShellProps) {
                     onClick={onSync}
                     disabled={syncing}
                     className={`${justSynced ? "journal-stamp-anim" : ""} me-8 min-h-10 rounded-xs px-3 py-1 font-typewriter text-xs font-extrabold uppercase tracking-widest ${
-                      dirtyCount === 0
-                        ? noir
-                          ? "nighthawk-stamp-green-dark"
-                          : "nighthawk-stamp-green"
-                        : "nighthawk-stamp-red"
+                      syncing || initialSyncing
+                        ? "nighthawk-stamp-red"
+                        : dirtyCount === 0
+                          ? noir
+                            ? "nighthawk-stamp-green-dark"
+                            : "nighthawk-stamp-green"
+                          : "nighthawk-stamp-red"
                     }`}
                   >
-                    {syncing
+                    {syncing || initialSyncing
                       ? "STAMPING..."
                       : dirtyCount === 0
-                        ? "SEALED · DRIVE"
+                        ? `SEALED · ${prefs.storage_provider === "github" ? "GITHUB" : "DRIVE"}`
                         : `SYNC (${dirtyCount})`}
                   </button>
                 )}
@@ -522,6 +488,8 @@ export default function NighthawkShell(props: JournalShellProps) {
                   </div>
                 </div>
 
+                {dayActivitySlot}
+
                 {writeMode === "append" && (
                   <div className="space-y-4">
                     {currentSections.length > 0 ? (
@@ -546,7 +514,9 @@ export default function NighthawkShell(props: JournalShellProps) {
                       ))
                     ) : (
                       <div className={`py-5 text-center font-typewriter text-xs ${txtMuted}`}>
-                        [ FOLDER EMPTY — RECORD FIRST OBSERVATION BELOW ]
+                        {initialSyncing
+                          ? `[ SYNCING ARCHIVE FROM ${storageProviderLabel.toUpperCase()}... ]`
+                          : "[ FOLDER EMPTY — RECORD FIRST OBSERVATION BELOW ]"}
                       </div>
                     )}
                   </div>

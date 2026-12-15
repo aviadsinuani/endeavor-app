@@ -3,6 +3,30 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { VitePWA } from "vite-plugin-pwa";
 
+const CHUNK_NAME_MAP: Record<string, string> = {
+  RoselleShell: "journal-theme-roselle",
+  SefirahShell: "journal-theme-sefirah",
+  QuillNotebookShell: "journal-theme-quill",
+  NighthawkShell: "journal-theme-nighthawk",
+  JournalMarkdownPreviewImpl: "journal-markdown-preview",
+  markdownMathPlugins: "journal-markdown-math",
+  markdownHighlightPlugins: "journal-markdown-highlight",
+};
+
+const ASSET_PREFIX_MAP: Array<[string, string]> = [
+  ["RoselleShell", "journal-theme-roselle"],
+  ["theme-roselle", "journal-theme-roselle"],
+  ["SefirahShell", "journal-theme-sefirah"],
+  ["theme-sefirah", "journal-theme-sefirah"],
+  ["QuillNotebookShell", "journal-theme-quill"],
+  ["theme-quill", "journal-theme-quill"],
+  ["NighthawkShell", "journal-theme-nighthawk"],
+  ["theme-nighthawk", "journal-theme-nighthawk"],
+  ["JournalMarkdownPreviewImpl", "journal-markdown-preview"],
+  ["markdownMathPlugins", "journal-markdown-math"],
+  ["markdownHighlightPlugins", "journal-markdown-highlight"],
+];
+
 export default defineConfig({
   plugins: [
     react(),
@@ -23,6 +47,8 @@ export default defineConfig({
         globIgnores: [
           "**/journal-theme-*.{js,css}",
           "**/journal-markdown-preview-*.{js,css}",
+          "**/journal-markdown-math-*.{js,css}",
+          "**/journal-markdown-highlight-*.{js,css}",
           "**/KaTeX_*.{woff,woff2,ttf}",
         ],
         navigateFallback: "/index.html",
@@ -34,22 +60,23 @@ export default defineConfig({
             options: {
               cacheName: "endeavor-journal-themes",
               expiration: {
-                maxEntries: 4,
+                maxEntries: 8,
               },
             },
           },
           {
-            urlPattern: /\/assets\/journal-markdown-preview-.*\.(?:js|css)$/,
+            urlPattern:
+              /\/assets\/journal-markdown-(?:preview|math|highlight)-.*\.(?:js|css)$/,
             handler: "CacheFirst",
             options: {
               cacheName: "endeavor-journal-markdown",
               expiration: {
-                maxEntries: 4,
+                maxEntries: 10,
               },
             },
           },
           {
-            urlPattern: /\/assets\/KaTeX_.*\.(?:woff|woff2|ttf)$/,
+            urlPattern: /\/assets\/KaTeX_.*\.(?:woff,woff2,ttf)$/,
             handler: "CacheFirst",
             options: {
               cacheName: "endeavor-katex-fonts",
@@ -66,20 +93,17 @@ export default defineConfig({
     rollupOptions: {
       output: {
         chunkFileNames(chunkInfo) {
-          const chunkMap: Record<string, string> = {
-            RoselleShell: "journal-theme-roselle",
-            SefirahShell: "journal-theme-sefirah",
-            QuillNotebookShell: "journal-theme-quill",
-            NighthawkShell: "journal-theme-nighthawk",
-            JournalMarkdownPreviewImpl: "journal-markdown-preview",
-          };
-          const mapped = chunkMap[chunkInfo.name];
-          return mapped ? `assets/${mapped}-[hash].js` : "assets/[name]-[hash].js";
+          const mapped = CHUNK_NAME_MAP[chunkInfo.name];
+          return mapped
+            ? `assets/${mapped}-[hash].js`
+            : "assets/[name]-[hash].js";
         },
         assetFileNames(assetInfo) {
           const name = assetInfo.names?.[0] ?? "";
-          if (name.startsWith("JournalMarkdownPreviewImpl")) {
-            return "assets/journal-markdown-preview-[hash][extname]";
+          for (const [prefix, mapped] of ASSET_PREFIX_MAP) {
+            if (name.startsWith(prefix)) {
+              return `assets/${mapped}-[hash][extname]`;
+            }
           }
           return "assets/[name]-[hash][extname]";
         },

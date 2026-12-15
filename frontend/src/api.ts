@@ -3,9 +3,12 @@ import type {
   CalendarEvent,
   CalendarEventInput,
   CalendarStatus,
+  GitHubStatus,
+  GitHubToken,
   JournalPreferencesUpdate,
   JournalStatus,
   JournalToken,
+  TodoActivityResponse,
   TodoNode,
   TodoViewResponse,
   User,
@@ -196,6 +199,24 @@ export const todosApi = {
   remove(id: number): Promise<void> {
     return request<void>(`/api/todos/${id}`, { method: "DELETE" });
   },
+
+  reorder(parentId: number | null, orderedIds: number[]): Promise<void> {
+    return request<void>("/api/todos/reorder", {
+      method: "POST",
+      body: JSON.stringify({ parent_id: parentId, ordered_ids: orderedIds }),
+    });
+  },
+
+  getActivity(
+    date: string,
+    signal?: AbortSignal
+  ): Promise<TodoActivityResponse> {
+    const params = new URLSearchParams({ date });
+    return request<TodoActivityResponse>(
+      `/api/todos/activity?${params.toString()}`,
+      { signal }
+    );
+  },
 };
 
 export const calendarApi = {
@@ -220,6 +241,17 @@ export const calendarApi = {
       time_min: timeMin,
       time_max: timeMax,
     });
+    return request<CalendarEvent[]>(
+      `/api/calendar/events?${params.toString()}`,
+      { signal }
+    );
+  },
+
+  listEventsForDate(
+    date: string,
+    signal?: AbortSignal
+  ): Promise<CalendarEvent[]> {
+    const params = new URLSearchParams({ date });
     return request<CalendarEvent[]>(
       `/api/calendar/events?${params.toString()}`,
       { signal }
@@ -271,5 +303,33 @@ export const journalApi = {
 
   mintToken(): Promise<JournalToken> {
     return request<JournalToken>("/api/journal/token", { method: "POST" });
+  },
+
+  getGitHubStatus(signal?: AbortSignal): Promise<GitHubStatus> {
+    return request<GitHubStatus>("/api/journal/github/status", { signal });
+  },
+
+  connectGitHub(payload: {
+    token: string;
+    owner?: string;
+    repo?: string;
+    branch?: string;
+  }): Promise<GitHubStatus> {
+    return request<GitHubStatus>("/api/journal/github/connect", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  disconnectGitHub(): Promise<GitHubStatus> {
+    return request<GitHubStatus>("/api/journal/github/auth", {
+      method: "DELETE",
+    });
+  },
+
+  mintGitHubToken(): Promise<GitHubToken> {
+    return request<GitHubToken>("/api/journal/github/token", {
+      method: "POST",
+    });
   },
 };

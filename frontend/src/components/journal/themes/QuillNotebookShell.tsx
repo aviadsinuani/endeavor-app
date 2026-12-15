@@ -1,19 +1,11 @@
+import "../../../styles/theme-quill.css";
 import type { CSSProperties } from "react";
-import {
-  Calendar as CalendarIcon,
-  ChevronLeft,
-  ChevronRight,
-  Download,
-  Feather,
-  Maximize2,
-  Minimize2,
-  Moon,
-  RefreshCw,
-  Sun,
-} from "lucide-react";
+import { Download, Feather, Maximize2, Moon, RefreshCw, Sun } from "lucide-react";
 import { JournalMarkdownPreview } from "../JournalMarkdownPreview";
 import { JournalCardDeck } from "../shared/JournalCardDeck";
+import { JournalDayStrip } from "../shared/JournalDayStrip";
 import { JournalEditorPane } from "../shared/JournalEditorPane";
+import { JournalFocusBar } from "../shared/JournalFocusBar";
 import {
   formatDayFull,
   getFontSizePx,
@@ -37,7 +29,9 @@ export default function QuillNotebookShell(props: JournalShellProps) {
     currentSections,
     wordCount,
     dirtyCount,
-    syncStatus,
+    isStorageConnected,
+    storageProviderLabel,
+    initialSyncing,
     syncing,
     writeMode,
     editorView,
@@ -49,6 +43,7 @@ export default function QuillNotebookShell(props: JournalShellProps) {
     onlyBookmarked,
     syncBannerSlot,
     datePickerSlot,
+    dayActivitySlot,
     onOpenAppearance,
     onToggleMode,
     onToggleFocus,
@@ -77,7 +72,7 @@ export default function QuillNotebookShell(props: JournalShellProps) {
   const fontCls =
     prefs.font === "serif" ? "font-reading-serif" : "font-reading-sans";
   const readCls = getReadingClasses(prefs);
-  const isConnected = Boolean(syncStatus?.authenticated);
+  const isConnected = isStorageConnected;
   const hasContent = Boolean(currentEntry?.content.trim() || draftContent.trim());
 
   const linedCls = light ? "quill-lined-light" : "quill-lined-dark";
@@ -103,26 +98,14 @@ export default function QuillNotebookShell(props: JournalShellProps) {
       className="journal-shell space-y-4"
     >
       {focusMode ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-ink-silver">
-          <span>Focus Mode · {selectedDateFull}</span>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={onOpenAppearance}
-              className="min-h-11 rounded-full border border-white/15 bg-fog-abyss/80 px-3.5 py-1.5 font-serif text-ink-parchment"
-            >
-              Aa / Style
-            </button>
-            <button
-              type="button"
-              onClick={onToggleFocus}
-              className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-white/15 bg-fog-abyss/80 px-3.5 py-1.5 text-ink-parchment"
-            >
-              <Minimize2 className="h-3.5 w-3.5" />
-              Exit Focus
-            </button>
-          </div>
-        </div>
+        <JournalFocusBar
+          label={`Focus Mode · ${selectedDateFull}`}
+          containerClassName="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-ink-silver"
+          appearanceButtonClassName="min-h-11 rounded-full border border-white/15 bg-fog-abyss/80 px-3.5 py-1.5 font-serif text-ink-parchment"
+          exitButtonClassName="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-white/15 bg-fog-abyss/80 px-3.5 py-1.5 text-ink-parchment"
+          onOpenAppearance={onOpenAppearance}
+          onExitFocus={onToggleFocus}
+        />
       ) : (
         <div className="space-y-3 rounded-2xl border border-white/12 bg-[#0c0c12]/90 px-4 py-3 text-ink-parchment">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -166,14 +149,16 @@ export default function QuillNotebookShell(props: JournalShellProps) {
                   onClick={onSync}
                   disabled={syncing}
                   className={`inline-flex min-h-11 items-center gap-1.5 rounded-full border px-3 py-1.5 ${
-                    dirtyCount === 0
-                      ? "border-spirit-sage/45 bg-spirit-sage/12 text-spirit-sage"
-                      : "border-crimson-flare/65 bg-crimson-star/30 text-ink-parchment"
+                    syncing || initialSyncing
+                      ? "border-astral-gold/50 bg-astral-gold/15 text-astral-gold"
+                      : dirtyCount === 0
+                        ? "border-spirit-sage/45 bg-spirit-sage/12 text-spirit-sage"
+                        : "border-crimson-flare/65 bg-crimson-star/30 text-ink-parchment"
                   }`}
                 >
-                  <RefreshCw className={`h-3 w-3 ${syncing ? "animate-spin" : ""}`} />
+                  <RefreshCw className={`h-3 w-3 ${syncing || initialSyncing ? "animate-spin" : ""}`} />
                   <span>
-                    {syncing
+                    {syncing || initialSyncing
                       ? "Syncing..."
                       : dirtyCount > 0
                         ? `Sync (${dirtyCount})`
@@ -196,44 +181,21 @@ export default function QuillNotebookShell(props: JournalShellProps) {
           {syncBannerSlot}
 
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-2.5">
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => onStepDate(-1)}
-                aria-label="Previous day"
-                className="flex h-11 w-10 items-center justify-center rounded-xl border border-white/15 text-ink-silver"
-              >
-                <ChevronLeft className="h-4 w-4" />
-              </button>
-              <button
-                type="button"
-                onClick={onToggleDatePicker}
-                className="inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-white/15 px-3 text-xs text-ink-parchment"
-              >
-                <CalendarIcon className="h-3.5 w-3.5 text-astral-gold" />
-                <span className="tabular-nums">{selectedDateFull}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onStepDate(1)}
-                aria-label="Next day"
-                className="flex h-11 w-10 items-center justify-center rounded-xl border border-white/15 text-ink-silver"
-              >
-                <ChevronRight className="h-4 w-4" />
-              </button>
-              {selectedDate !== todayDate && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSelectDate(todayDate);
-                    onSelectViewTab("day");
-                  }}
-                  className="min-h-11 rounded-xl border border-white/15 px-3 text-xs text-astral-gold"
-                >
-                  Today
-                </button>
-              )}
-            </div>
+            <JournalDayStrip
+              selectedDate={selectedDate}
+              todayDate={todayDate}
+              dateButtonLabel={selectedDateFull}
+              stepButtonClassName="flex h-11 w-10 items-center justify-center rounded-xl border border-white/15 text-ink-silver"
+              calendarButtonClassName="inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-white/15 px-3 text-xs text-ink-parchment"
+              calendarIconClassName="h-3.5 w-3.5 text-astral-gold"
+              todayButtonClassName="min-h-11 rounded-xl border border-white/15 px-3 text-xs text-astral-gold"
+              onStepDate={onStepDate}
+              onToggleDatePicker={onToggleDatePicker}
+              onJumpToday={() => {
+                onSelectDate(todayDate);
+                onSelectViewTab("day");
+              }}
+            />
 
             <div className="grid flex-1 grid-cols-3 gap-1.5 text-xs sm:max-w-xs">
               <button
@@ -547,6 +509,10 @@ export default function QuillNotebookShell(props: JournalShellProps) {
                   style={linedStyle}
                 >
                   <div className="max-w-[65ch]">
+                    {dayActivitySlot && (
+                      <div className="mb-4">{dayActivitySlot}</div>
+                    )}
+
                     {writeMode === "append" &&
                       (currentSections.length > 0 ? (
                         currentSections.map((sec, idx) => (
@@ -571,7 +537,9 @@ export default function QuillNotebookShell(props: JournalShellProps) {
                           className={`italic ${txtMuted}`}
                           style={{ lineHeight: `${lh}px`, marginBottom: `${lh}px` }}
                         >
-                          Blank lined page — start writing right on the rule below.
+                          {initialSyncing
+                            ? `Syncing notebook pages from ${storageProviderLabel}...`
+                            : "Blank lined page — start writing right on the rule below."}
                         </p>
                       ))}
 

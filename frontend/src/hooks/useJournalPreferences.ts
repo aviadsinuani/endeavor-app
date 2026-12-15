@@ -8,6 +8,7 @@ import type {
   JournalPreferences,
   JournalPreferencesUpdate,
   JournalSize,
+  JournalStorageProvider,
   JournalTheme,
 } from "../types";
 
@@ -16,6 +17,7 @@ export const DEFAULT_JOURNAL_PREFS: JournalPreferences = {
   mode: "light",
   font: "sans",
   size: "md",
+  storage_provider: "google_drive",
 };
 
 const VALID_THEMES = new Set<JournalTheme>([
@@ -28,6 +30,10 @@ const VALID_THEMES = new Set<JournalTheme>([
 const VALID_MODES = new Set<JournalMode>(["light", "dark"]);
 const VALID_FONTS = new Set<JournalFont>(["sans", "serif"]);
 const VALID_SIZES = new Set<JournalSize>(["sm", "md", "lg"]);
+const VALID_STORAGE_PROVIDERS = new Set<JournalStorageProvider>([
+  "google_drive",
+  "github",
+]);
 
 function storageKey(userId: number): string {
   return `endeavor:journal_prefs:${userId}`;
@@ -48,7 +54,12 @@ function sanitizePrefs(raw: unknown): JournalPreferences {
   const size = VALID_SIZES.has(obj.size as JournalSize)
     ? (obj.size as JournalSize)
     : DEFAULT_JOURNAL_PREFS.size;
-  return { theme, mode, font, size };
+  const storage_provider = VALID_STORAGE_PROVIDERS.has(
+    obj.storage_provider as JournalStorageProvider
+  )
+    ? (obj.storage_provider as JournalStorageProvider)
+    : DEFAULT_JOURNAL_PREFS.storage_provider;
+  return { theme, mode, font, size, storage_provider };
 }
 
 function readLocalPrefs(userId: number): JournalPreferences | null {
@@ -67,6 +78,16 @@ function writeLocalPrefs(userId: number, prefs: JournalPreferences): void {
   } catch {
     // Ignore storage quota or private-browsing errors
   }
+}
+
+export function patchLocalJournalPrefs(
+  userId: number,
+  patch: JournalPreferencesUpdate
+): JournalPreferences {
+  const base = readLocalPrefs(userId) ?? { ...DEFAULT_JOURNAL_PREFS };
+  const merged = sanitizePrefs({ ...base, ...patch });
+  writeLocalPrefs(userId, merged);
+  return merged;
 }
 
 const THEME_CACHE_NAME = "endeavor-journal-themes";
@@ -98,7 +119,8 @@ function prefsEqual(a: JournalPreferences, b: JournalPreferences): boolean {
     a.theme === b.theme &&
     a.mode === b.mode &&
     a.font === b.font &&
-    a.size === b.size
+    a.size === b.size &&
+    a.storage_provider === b.storage_provider
   );
 }
 

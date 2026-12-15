@@ -16,6 +16,7 @@ from ..auth import (
     verify_password,
 )
 from ..database import get_session
+from ..github_journal import disconnect_github
 from ..google_calendar import disconnect_calendar
 from ..google_drive import disconnect_drive
 from ..models import OAuthToken, TodoNode, User
@@ -165,9 +166,10 @@ def delete_account(
             detail="Incorrect password",
         )
 
-    # Best-effort revoke & remove upstream Google OAuth tokens first
+    # Best-effort revoke & remove upstream Google / GitHub integration tokens first
     disconnect_calendar(session, user_id)
     disconnect_drive(session, user_id)
+    disconnect_github(session, user_id)
 
     # Remove any remaining tokens & break self-referencing links before bulk-deleting todos
     session.exec(delete(OAuthToken).where(OAuthToken.user_id == user_id))  # type: ignore[arg-type]

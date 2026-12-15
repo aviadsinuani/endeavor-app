@@ -1,8 +1,25 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  DndContext,
+  KeyboardSensor,
+  PointerSensor,
+  TouchSensor,
+  closestCenter,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+} from "@dnd-kit/core";
+import {
+  SortableContext,
+  arrayMove,
+  sortableKeyboardCoordinates,
+  verticalListSortingStrategy,
+} from "@dnd-kit/sortable";
 import { toast } from "sonner";
 import { ArrowLeft } from "lucide-react";
 import { ApiError, todosApi } from "../api";
+import { logCompletedTaskToJournal } from "../lib/journalActivityLog";
 import type { TodoNode, TodoViewResponse } from "../types";
 import { ConfirmDialog } from "./ui/ConfirmDialog";
 import { CrimsonStar } from "./ui/CrimsonStar";
@@ -12,6 +29,8 @@ import { TodoListCard } from "./todos/TodoListCard";
 import { TodoTaskRow } from "./todos/TodoTaskRow";
 
 interface TodoPanelProps {
+  userId: number;
+  timezone: string;
   parentId: number | null;
   onSelectParent: (
     parentId: number | null,
@@ -19,12 +38,39 @@ interface TodoPanelProps {
   ) => void;
 }
 
-export function TodoPanel({ parentId, onSelectParent }: TodoPanelProps) {
+function sortTodoItems(items: TodoNode[]): TodoNode[] {
+  return [...items].sort((a, b) => {
+    const groupA = a.is_list ? 0 : a.is_completed ? 2 : 1;
+    const groupB = b.is_list ? 0 : b.is_completed ? 2 : 1;
+    if (groupA !== groupB) return groupA - groupB;
+    if (a.position !== b.position) return a.position - b.position;
+    return a.id - b.id;
+  });
+}
+
+export function TodoPanel({
+  userId,
+  timezone,
+  parentId,
+  onSelectParent,
+}: TodoPanelProps) {
   const queryClient = useQueryClient();
   const [mutationError, setMutationError] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<TodoNode | null>(null);
 
   const queryKey = ["todos", parentId] as const;
+
+  const sensors = useSensors(
+    useSensor(PointerSensor, {
+      activationConstraint: { distance: 6 },
+    }),
+    useSensor(TouchSensor, {
+      activationConstraint: { delay: 140, tolerance: 6 },
+    }),
+    useSensor(KeyboardSensor, {
+      coordinateGetter: sortableKeyboardCoordinates,
+    })
+  );
 
   const {
     data: view,
@@ -77,15 +123,18 @@ export function TodoPanel({ parentId, onSelectParent }: TodoPanelProps) {
       if (previous) {
         const nextCompleted = !task.is_completed;
         const delta = nextCompleted ? 1 : -1;
-        const updatedItems = previous.items.map((item) =>
-          item.id === task.id
-            ? {
-                ...item,
-                is_completed: nextCompleted,
-                completed_tasks: nextCompleted ? 1 : 0,
-                completion_percent: nextCompleted ? 100 : 0,
-              }
-            : item
+        const updatedItems = sortTodoItems(
+          previous.items.map((item) =>
+            item.id === task.id
+              ? {
+                  ...item,
+                  is_completed: nextCompleted,
+                  completed_at: nextCompleted ? new Date().toISOString() : null,
+                  completed_tasks: nextCompleted ? 1 : 0,
+                  completion_percent: nextCompleted ? 100 : 0,
+                }
+              : item
+          )
         );
 
         const updatedCurrent = previous.current
@@ -111,11 +160,24 @@ export function TodoPanel({ parentId, onSelectParent }: TodoPanelProps) {
         });
       }
 
-      return { previous };
+      return { previous, targetKey: queryKey };
+    },
+    onSuccess: (updatedNode, originalTask) => {
+      if (!originalTask.is_completed && updatedNode.is_completed) {
+        const listPath = (view?.breadcrumbs ?? []).map((b) => b.title).join(" / ");
+        void logCompletedTaskToJournal(userId, timezone, {
+          id: updatedNode.id,
+          title: updatedNode.title,
+          listPath,
+          completedAt: updatedNode.completed_at,
+        }).catch((err) => {
+          console.error("Failed to record completed task in journal:", err);
+        });
+      }
     },
     onError: (err, _task, context) => {
       if (context?.previous) {
-        queryClient.setQueryData(queryKey, context.previous);
+        queryClient.setQueryData(context.targetKey, context.previous);
       }
       setMutationError(
         err instanceof Error ? err.message : "Failed to update task"
@@ -159,9 +221,36 @@ export function TodoPanel({ parentId, onSelectParent }: TodoPanelProps) {
     },
   });
 
-  const items = view?.items ?? [];
+  const reorderMutation = useMutation({
+    mutationFn: ({
+      targetParentId,
+      orderedIds,
+    }: {
+      targetParentId: number | null;
+      orderedIds: number[];
+      previous?: TodoViewResponse;
+    }) => todosApi.reorder(targetParentId, orderedIds),
+    onError: (err, variables) => {
+      if (variables.previous) {
+        queryClient.setQueryData(
+          ["todos", variables.targetParentId],
+          variables.previous
+        );
+      }
+      setMutationError(
+        err instanceof Error ? err.message : "Failed to reorder items"
+      );
+    },
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: ["todos"] });
+    },
+  });
+
+  const items = sortTodoItems(view?.items ?? []);
   const lists = items.filter((item) => item.is_list);
-  const tasks = items.filter((item) => !item.is_list);
+  const activeTasks = items.filter((item) => !item.is_list && !item.is_completed);
+  const completedTasks = items.filter((item) => !item.is_list && item.is_completed);
+  const allTasks = [...activeTasks, ...completedTasks];
   const current = view?.current ?? null;
   const currentComplete =
     current !== null &&
@@ -185,6 +274,42 @@ export function TodoPanel({ parentId, onSelectParent }: TodoPanelProps) {
     }
   }
 
+  function handleGroupDragEnd(group: TodoNode[], event: DragEndEvent) {
+    const { active, over } = event;
+    if (!over || active.id === over.id) return;
+
+    const oldIndex = group.findIndex((item) => item.id === active.id);
+    const newIndex = group.findIndex((item) => item.id === over.id);
+    if (oldIndex === -1 || newIndex === -1) return;
+
+    const reorderedGroup = arrayMove(group, oldIndex, newIndex);
+    const orderedIds = reorderedGroup.map((item) => item.id);
+    const posById = new Map<number, number>();
+    orderedIds.forEach((id, idx) => posById.set(id, idx));
+
+    const previous = queryClient.getQueryData<TodoViewResponse>(queryKey);
+    if (previous) {
+      const nextItems = sortTodoItems(
+        previous.items.map((item) =>
+          posById.has(item.id)
+            ? { ...item, position: posById.get(item.id)! }
+            : item
+        )
+      );
+      queryClient.setQueryData<TodoViewResponse>(queryKey, {
+        ...previous,
+        items: nextItems,
+      });
+    }
+
+    setMutationError(null);
+    reorderMutation.mutate({
+      targetParentId: parentId,
+      orderedIds,
+      previous,
+    });
+  }
+
   return (
     <section className="flex flex-col gap-4">
       <TodoBreadcrumbs
@@ -196,7 +321,7 @@ export function TodoPanel({ parentId, onSelectParent }: TodoPanelProps) {
       {current && (
         <div className="sefirah-card rounded-2xl p-4">
           <div className="flex items-start justify-between gap-3">
-            <div className="flex min-w-0 items-center gap-3">
+            <div className="flex min-w-0 items-start gap-3">
               <button
                 type="button"
                 onClick={() => onSelectParent(current.parent_id ?? null)}
@@ -208,7 +333,7 @@ export function TodoPanel({ parentId, onSelectParent }: TodoPanelProps) {
               <div className="min-w-0">
                 <h2
                   dir="auto"
-                  className="font-mystic bidi-text truncate text-lg font-semibold text-ink-parchment"
+                  className="font-mystic bidi-text line-clamp-2 break-words text-lg font-semibold leading-snug text-ink-parchment"
                 >
                   {current.title}
                 </h2>
@@ -290,46 +415,109 @@ export function TodoPanel({ parentId, onSelectParent }: TodoPanelProps) {
                     Sub-lists ({lists.length})
                   </p>
                 )}
-                {lists.map((node) => (
-                  <TodoListCard
-                    key={node.id}
-                    node={node}
-                    busy={updateMutation.isPending || deleteMutation.isPending}
-                    onOpen={(id) => onSelectParent(id)}
-                    onRename={async (id, title) => {
-                      await updateMutation.mutateAsync({
-                        id,
-                        payload: { title },
-                      });
-                    }}
-                    onRequestDelete={handleRequestDelete}
-                  />
-                ))}
+                <DndContext
+                  sensors={sensors}
+                  collisionDetection={closestCenter}
+                  onDragEnd={(event) => handleGroupDragEnd(lists, event)}
+                >
+                  <SortableContext
+                    items={lists.map((item) => item.id)}
+                    strategy={verticalListSortingStrategy}
+                  >
+                    <div className="flex flex-col gap-2.5">
+                      {lists.map((node) => (
+                        <TodoListCard
+                          key={node.id}
+                          node={node}
+                          draggable={lists.length > 1}
+                          busy={
+                            updateMutation.isPending || deleteMutation.isPending
+                          }
+                          onOpen={(id) => onSelectParent(id)}
+                          onRename={async (id, title) => {
+                            await updateMutation.mutateAsync({
+                              id,
+                              payload: { title },
+                            });
+                          }}
+                          onRequestDelete={handleRequestDelete}
+                        />
+                      ))}
+                    </div>
+                  </SortableContext>
+                </DndContext>
               </div>
             )}
 
-            {tasks.length > 0 && (
+            {allTasks.length > 0 && (
               <div className="flex flex-col gap-2">
                 <p className="px-1 text-[11px] font-semibold uppercase tracking-widest text-ink-ash tabular-nums">
-                  Tasks ({tasks.length})
+                  Tasks ({allTasks.length})
                 </p>
-                {tasks.map((task) => (
-                  <TodoTaskRow
-                    key={task.id}
-                    task={task}
-                    busy={
-                      (toggleMutation.isPending &&
-                        toggleMutation.variables?.id === task.id) ||
-                      updateMutation.isPending ||
-                      deleteMutation.isPending
+
+                {activeTasks.length > 0 && (
+                  <DndContext
+                    sensors={sensors}
+                    collisionDetection={closestCenter}
+                    onDragEnd={(event) =>
+                      handleGroupDragEnd(activeTasks, event)
                     }
-                    onToggle={(t) => toggleMutation.mutate(t)}
-                    onUpdate={async (id, payload) => {
-                      await updateMutation.mutateAsync({ id, payload });
-                    }}
-                    onRequestDelete={handleRequestDelete}
-                  />
-                ))}
+                  >
+                    <SortableContext
+                      items={activeTasks.map((item) => item.id)}
+                      strategy={verticalListSortingStrategy}
+                    >
+                      <div className="flex flex-col gap-2">
+                        {activeTasks.map((task) => (
+                          <TodoTaskRow
+                            key={task.id}
+                            task={task}
+                            draggable={activeTasks.length > 1}
+                            busy={
+                              (toggleMutation.isPending &&
+                                toggleMutation.variables?.id === task.id) ||
+                              updateMutation.isPending ||
+                              deleteMutation.isPending
+                            }
+                            onToggle={(t) => toggleMutation.mutate(t)}
+                            onUpdate={async (id, payload) => {
+                              await updateMutation.mutateAsync({ id, payload });
+                            }}
+                            onRequestDelete={handleRequestDelete}
+                          />
+                        ))}
+                      </div>
+                    </SortableContext>
+                  </DndContext>
+                )}
+
+                {completedTasks.length > 0 && (
+                  <div className="flex flex-col gap-2">
+                    {activeTasks.length > 0 && (
+                      <p className="mt-1 px-1 text-[10px] font-semibold uppercase tracking-widest text-ink-ash/80 tabular-nums">
+                        Completed ({completedTasks.length})
+                      </p>
+                    )}
+                    {completedTasks.map((task) => (
+                      <TodoTaskRow
+                        key={task.id}
+                        task={task}
+                        draggable={false}
+                        busy={
+                          (toggleMutation.isPending &&
+                            toggleMutation.variables?.id === task.id) ||
+                          updateMutation.isPending ||
+                          deleteMutation.isPending
+                        }
+                        onToggle={(t) => toggleMutation.mutate(t)}
+                        onUpdate={async (id, payload) => {
+                          await updateMutation.mutateAsync({ id, payload });
+                        }}
+                        onRequestDelete={handleRequestDelete}
+                      />
+                    ))}
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -343,7 +531,10 @@ export function TodoPanel({ parentId, onSelectParent }: TodoPanelProps) {
           pendingDelete ? (
             <>
               Delete &ldquo;
-              <bdi dir="auto" className="bidi-isolate font-medium text-ink-parchment">
+              <bdi
+                dir="auto"
+                className="bidi-isolate font-medium text-ink-parchment"
+              >
                 {pendingDelete.title}
               </bdi>
               &rdquo; and all {pendingDelete.child_count} nested item(s) inside

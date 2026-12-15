@@ -6,10 +6,27 @@ export interface TodoNode {
   is_completed: boolean;
   due_date: string | null;
   position: number;
+  created_at: string;
+  completed_at: string | null;
   total_tasks: number;
   completed_tasks: number;
   child_count: number;
   completion_percent: number;
+}
+
+export interface TodoActivityItem {
+  id: number;
+  title: string;
+  list_path: string[];
+  is_completed: boolean;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export interface TodoActivityResponse {
+  date: string;
+  created: TodoActivityItem[];
+  completed: TodoActivityItem[];
 }
 
 export interface BreadcrumbItem {
@@ -48,6 +65,24 @@ export interface JournalToken {
   account_email: string | null;
 }
 
+export interface GitHubStatus {
+  configured: boolean;
+  authenticated: boolean;
+  owner: string | null;
+  repo: string | null;
+  branch: string | null;
+  account_login: string | null;
+  message: string;
+}
+
+export interface GitHubToken {
+  access_token: string;
+  owner: string;
+  repo: string;
+  branch: string;
+  account_login: string | null;
+}
+
 export interface CalendarEvent {
   id: string;
   summary: string;
@@ -77,12 +112,14 @@ export type JournalTheme =
 export type JournalMode = "light" | "dark";
 export type JournalFont = "sans" | "serif";
 export type JournalSize = "sm" | "md" | "lg";
+export type JournalStorageProvider = "google_drive" | "github";
 
 export interface JournalPreferences {
   theme: JournalTheme;
   mode: JournalMode;
   font: JournalFont;
   size: JournalSize;
+  storage_provider: JournalStorageProvider;
 }
 
 export type JournalPreferencesUpdate = Partial<JournalPreferences>;

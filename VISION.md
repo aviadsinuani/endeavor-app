@@ -33,7 +33,7 @@ Inspired by *Lord of the Mysteries* (Sefirah Castle / Above the Gray Fog), Endea
 - **Unlimited Nesting:** Create top-level lists and nest sub-lists and tasks inside them as deep as you need.
 - **Breadcrumb Drill-Down:** Navigate effortlessly through nested lists and jump back to any parent level.
 - **Live Recursive Progress:** Every list automatically calculates completed/total descendant tasks and displays a live completion percentage bar (shifting to **Astral Gold** when 100% complete).
-- **Smooth Daily Editing:** Quick-add tasks or sub-lists, optional due dates, optimistic checkbox toggles, inline editing/renaming, and cascading subtree deletion with confirmation dialogs.
+- **Smooth Daily Editing & Organization:** Collapsible `+ Add List / Task` composer (hidden until clicked to keep lists clean and focused), drag-and-drop reordering on both touch phones and desktop (with dedicated drag handles), automatic sinking of completed tasks to the bottom of each list, multi-line wrapping for long task descriptions, optional due dates, optimistic checkbox toggles, inline editing/renaming, and cascading subtree deletion with confirmation dialogs.
 
 ### Direct Google Calendar Integration
 - **No Sync Drift:** Talks directly to each user's **primary Google Calendar** rather than keeping a stale local copy.
@@ -47,7 +47,10 @@ Inspired by *Lord of the Mysteries* (Sefirah Castle / Above the Gray Fog), Endea
 - **Account Management:** Dedicated **Account** tab to edit display name and timezone, manage connected integrations, change password, **export all lists as JSON** anytime, or permanently delete an account.
 
 ### Private Journal ("Diary Above the Fog")
-- **Zero Server Storage:** Zero diary text is ever stored in Neon PostgreSQL or passed through Render. Entries live offline-first on your device (IndexedDB namespaced per user) and sync directly from your browser to `Endeavor Journal/YYYY-MM-DD.md` in your own Google Drive (`drive.file` scope) via a short-lived, memory-only token broker.
+- **Zero Server Storage (Google Drive or GitHub):** Zero diary text is ever stored in Neon PostgreSQL or passed through Render. Entries live offline-first on your device (IndexedDB namespaced per user) and sync directly from your browser to either your **Google Drive** (`Endeavor Journal/YYYY-MM-DD.md`, `drive.file` scope) or your own private **GitHub repository** (`journal/YYYY-MM-DD.md`) via a short-lived/encrypted credential broker — automatically pulling your journal when you log into the same account on multiple devices.
+- **Connected Daily Context (Tasks & Calendar):**
+  - **Live Pending Activity:** Unfinished tasks created on a day and upcoming/in-progress Google Calendar events appear live in a **Day Activity** strip on that Journal day (so cancelling or deleting them before they happen removes them cleanly).
+  - **Permanent History in Markdown:** Once a task is completed or a calendar event finishes (ends), it is automatically written directly into that day's `.md` journal entry (deduplicated so it's never logged twice) and preserved permanently in your diary even if the task or calendar event is deleted later.
 - **Per-User Journal Styles & Reading Comfort:** Every user can pick their own Journal look from a unified `Aa / Style` picker (synced per-user via a tiny `User.journal_prefs` setting + instant `localStorage` mirror):
   1. **Default (Clean)** *(default for new users)* — unthemed, low-glare Soft Light / Soft Dark design built for calm, effortless daily reading.
   2. **Roselle's Diary** — stretched goatskin parchment with SVG-displaced organic edges, rawhide spine lacing, wax seal, and Daylight / Candlelight modes.
@@ -74,7 +77,7 @@ Inspired by *Lord of the Mysteries* (Sefirah Castle / Above the Gray Fog), Endea
 | **Mobile Distribution** | **PWA** instead of native App Store / Play Store app | Zero store fees or review delays; pushing code updates the app on your phone automatically. |
 | **Task Storage** | **Self-referencing `TodoNode` in PostgreSQL/SQLite** instead of Google Tasks | Google Tasks only supports flat 2-level checklists and would break Endeavor's core unlimited nesting, instant speed, and ability to work without Google connected. |
 | **Calendar Storage** | **Google Calendar API directly** | Calendars live best in an existing shared ecosystem (invites, phone alerts, other apps) without duplicating and drifting out of sync. |
-| **Journal Storage** | **User's own IndexedDB + Google Drive (`drive.file`) via Backend Token Broker** | Follows the core principle of using users' own resources for their data: 0 bytes in Neon, zero diary text ever passes through Render, instant offline phone writing, and zero Safari OAuth popup bugs. |
+| **Journal Storage** | **User's own IndexedDB + Google Drive (`drive.file`) or Private GitHub Repo via Backend Credential Broker** | Follows the core principle of using users' own resources for their data: 0 bytes in Neon, zero diary text ever passes through Render, instant offline phone writing, multi-device auto-sync, and optional Git version history on GitHub. |
 | **Journal Styles & Preferences** | **5 selectable themes (Default Clean + 4 LOTM) via shared engine + `User.journal_prefs` + `localStorage`** | New users start on a calm, unthemed default; enthusiasts can switch live to any LOTM style. One shared journal engine + CSS tokens + lazy-loaded shells avoids duplicating logic and keeps bundle size lean while syncing preferences across devices. |
 | **Hosting & Database** | **Render (Free Docker) + Neon PostgreSQL (Free, Frankfurt)** | \$0/month with **no credit card required**, database separated from app container, Neon Postgres never expires, and Frankfurt region keeps latency low for UTC+2. |
 | **Safe Updates** | **Alembic Migrations** (`render_as_batch=True`) + Git `dev` -> `main` workflow | Develop and test safely on `dev` (local SQLite or a Neon dev branch); merging to `main` redeploys code and migrates schema safely without wiping existing data. |
@@ -91,6 +94,7 @@ Inspired by *Lord of the Mysteries* (Sefirah Castle / Above the Gray Fog), Endea
 - **Task-to-Calendar Visibility:** One-way push of dated tasks to Google Tasks, or a simple read-only `.ics` calendar feed (avoiding messy 2-way task sync conflicts).
 - **Portable Plain-Text Backups:** Markdown export/sync (e.g., for Obsidian), since indented Markdown checklists map 1-to-1 to Endeavor's unlimited nesting depth.
 - **Fast Mobile Capture & Reminders:** Personal API token for Apple Shortcuts / Android Quick Tiles ("quick add to Inbox") and PWA Web Push notifications or a private reminder bot.
+- **Speech-to-Text Dictation:** Optional browser Web Speech API microphone button (English & Hebrew, \$0) in the Journal/Task composer, or optional AI audio transcription if cross-browser mixed-language auto-punctuation is ever needed.
 - **Additional Integrations:** Microsoft Outlook / Microsoft 365 calendar support if other multi-user accounts need work calendars alongside Google.
 
 ---

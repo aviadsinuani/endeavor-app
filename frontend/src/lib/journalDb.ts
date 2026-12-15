@@ -7,14 +7,19 @@ export interface JournalEntry {
   content: string;
   updatedAt: string; // ISO timestamp
   bookmarked?: boolean;
+  loggedActivityIds?: string[];
   driveFileId?: string;
   driveModifiedTime?: string;
+  githubSha?: string;
   dirty: boolean;
 }
 
 const ENTRY_KEY_PREFIX = "endeavor:journal:v1:";
 const FOLDER_KEY_PREFIX = "endeavor:journal:v1:folder:";
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+// Per-(userId, date) promise queue to serialize read-modify-write IndexedDB updates.
+const entryWriteQueues = new Map<string, Promise<unknown>>();
 
 function entryPrefixForUser(userId: number): string {
   return `${ENTRY_KEY_PREFIX}${userId}:`;
@@ -42,6 +47,37 @@ export async function saveLocalEntry(
 ): Promise<JournalEntry> {
   await set(entryKey(userId, entry.date), entry);
   return entry;
+}
+
+/**
+ * Serialized read-modify-write helper for a single (userId, date) journal entry.
+ * Ensures rapid task completions, activity log catch-ups, and debounced editor
+ * saves never clobber each other in IndexedDB.
+ */
+export function updateLocalEntry(
+  userId: number,
+  date: string,
+  updater: (existing: JournalEntry | null) => JournalEntry | null
+): Promise<JournalEntry | null> {
+  const key = entryKey(userId, date);
+  const previous = entryWriteQueues.get(key) ?? Promise.resolve();
+  const nextOp = previous
+    .catch(() => undefined)
+    .then(async () => {
+      const existing = await getLocalEntry(userId, date);
+      const next = updater(existing);
+      if (!next) return null;
+      await saveLocalEntry(userId, next);
+      return next;
+    });
+
+  const tracked = nextOp.finally(() => {
+    if (entryWriteQueues.get(key) === tracked) {
+      entryWriteQueues.delete(key);
+    }
+  });
+  entryWriteQueues.set(key, tracked);
+  return nextOp;
 }
 
 export async function deleteLocalEntry(
@@ -114,6 +150,14 @@ export function serializeEntryToMarkdown(entry: JournalEntry): string {
   if (entry.bookmarked) {
     lines.push("bookmarked: true");
   }
+  const uniqueLogged = Array.from(
+    new Set((entry.loggedActivityIds ?? []).filter(Boolean))
+  );
+  if (uniqueLogged.length > 0) {
+    lines.push(
+      `logged_activity: [${uniqueLogged.map((id) => JSON.stringify(id)).join(", ")}]`
+    );
+  }
   lines.push(`updated_at: ${entry.updatedAt}`);
   lines.push("---", "");
 
@@ -133,6 +177,7 @@ export function parseEntryFromMarkdown(
   content: string;
   updatedAt: string;
   bookmarked: boolean;
+  loggedActivityIds: string[];
 } {
   const { meta, body } = parseYamlFrontmatter(raw);
   return {
@@ -141,6 +186,7 @@ export function parseEntryFromMarkdown(
     content: body.trimEnd(),
     updatedAt: meta?.updatedAt || new Date().toISOString(),
     bookmarked: Boolean(meta?.bookmarked),
+    loggedActivityIds: Array.from(new Set(meta?.loggedActivity ?? [])),
   };
 }
 
