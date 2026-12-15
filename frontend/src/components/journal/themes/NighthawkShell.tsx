@@ -7,8 +7,9 @@ import { JournalFocusBar } from "../shared/JournalFocusBar";
 import { JournalStreamList } from "../shared/JournalStreamList";
 import {
   buildEntrySnippet,
+  countDiaryNotes,
+  formatNoteCount,
   getReadingClasses,
-  splitEntrySections,
   type JournalShellProps,
 } from "./types";
 
@@ -46,6 +47,7 @@ export default function NighthawkShell(props: JournalShellProps) {
     onToggleMode,
     onToggleFocus,
     onSelectViewTab,
+    onWriteToday,
     onSelectDate,
     onStepDate,
     onToggleDatePicker,
@@ -68,6 +70,8 @@ export default function NighthawkShell(props: JournalShellProps) {
   const readCls = getReadingClasses(prefs);
   const isConnected = isStorageConnected;
   const hasContent = Boolean(currentEntry?.content.trim() || draftContent.trim());
+  const diarySections = currentSections.filter((sec) => !sec.isActivityLog);
+  const activityLogSection = currentSections.find((sec) => sec.isActivityLog);
 
   const txtMain = noir ? "text-[#ece7dc]" : "text-[#1e1914]";
   const txtMuted = noir ? "text-[#96a0b3]" : "text-[#635647]";
@@ -192,7 +196,7 @@ export default function NighthawkShell(props: JournalShellProps) {
                     : "text-ink-silver"
                 }`}
               >
-                Corkboard
+                Memory Deck
               </button>
             </div>
           </div>
@@ -205,7 +209,7 @@ export default function NighthawkShell(props: JournalShellProps) {
         <div className="nighthawk-corkboard relative overflow-hidden rounded-xl p-4 sm:p-6">
           <div className="relative z-10 mb-4 flex flex-wrap items-center justify-between gap-2">
             <span className="rounded border border-astral-gold/40 bg-[#1c130c]/85 px-3 py-1 font-typewriter text-xs font-bold uppercase tracking-widest text-[#f3e6cc]">
-              NIGHTHAWK EVIDENCE BOARD
+              NIGHTHAWK MEMORY DECK · CORKBOARD
             </span>
             <button
               type="button"
@@ -240,7 +244,7 @@ export default function NighthawkShell(props: JournalShellProps) {
           ) : (
             <div className="relative z-10 grid grid-cols-1 gap-4 sm:grid-cols-2 sm:gap-5">
               {filteredEntries.map((entry, idx) => {
-                const count = splitEntrySections(entry.content).length;
+                const count = countDiaryNotes(entry.content);
                 return (
                   <button
                     key={entry.date}
@@ -258,7 +262,9 @@ export default function NighthawkShell(props: JournalShellProps) {
                     <div className="flex justify-between border-b border-[#dfd5c2] pb-1.5 font-typewriter text-[11px] text-[#736553]">
                       <span>FILE {entry.date}</span>
                       <span>
-                        {entry.bookmarked ? "★ PRIORITY" : `${count} NOTES`}
+                        {entry.bookmarked
+                          ? "★ PRIORITY"
+                          : formatNoteCount(count, "NOTE", "NOTES")}
                       </span>
                     </div>
                     <div
@@ -317,6 +323,7 @@ export default function NighthawkShell(props: JournalShellProps) {
                 onSelectDate(date);
                 onSelectViewTab("day");
               }}
+              onWriteToday={onWriteToday}
             />
           </div>
         </div>
@@ -488,12 +495,10 @@ export default function NighthawkShell(props: JournalShellProps) {
                   </div>
                 </div>
 
-                {dayActivitySlot}
-
                 {writeMode === "append" && (
                   <div className="space-y-4">
-                    {currentSections.length > 0 ? (
-                      currentSections.map((sec, idx) => (
+                    {diarySections.length > 0 ? (
+                      diarySections.map((sec, idx) => (
                         <article
                           key={`${sec.time ?? "body"}-${idx}`}
                           className="journal-ink-settle flex items-start gap-3.5"
@@ -548,6 +553,19 @@ export default function NighthawkShell(props: JournalShellProps) {
                   onAppendSubmit={onAppendSubmit}
                   onFlushSave={onFlushSave}
                 />
+
+                {writeMode === "append" && activityLogSection && (
+                  <article
+                    className={`journal-ink-settle border-t border-dashed pt-4 ${divCls}`}
+                  >
+                    <JournalMarkdownPreview
+                      content={activityLogSection.body}
+                      className={readCls}
+                    />
+                  </article>
+                )}
+
+                {dayActivitySlot}
               </div>
             </div>
           </div>

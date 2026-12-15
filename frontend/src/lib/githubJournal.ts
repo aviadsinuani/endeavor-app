@@ -1,7 +1,10 @@
 import { ApiError, journalApi } from "../api";
 import { registerJournalTokenClearer } from "./journalTokenCache";
 import type { GitHubToken } from "../types";
-import type { JournalSyncResult } from "./googleDriveJournal";
+import type {
+  JournalSyncOptions,
+  JournalSyncResult,
+} from "./googleDriveJournal";
 import {
   listLocalEntries,
   parseEntryFromMarkdown,
@@ -317,8 +320,28 @@ function mergeConflictEntry(
 }
 
 export async function syncJournalWithGitHub(
-  userId: number
+  userId: number,
+  options: JournalSyncOptions = {}
 ): Promise<JournalSyncResult> {
+  const uploadDates = options.uploadDates ?? "all";
+  const pullRemote = options.pullRemote ?? true;
+  const allowedUploadDates = Array.isArray(uploadDates)
+    ? new Set(uploadDates)
+    : null;
+  const nothingToUpload =
+    uploadDates === "none" ||
+    (allowedUploadDates !== null && allowedUploadDates.size === 0);
+
+  if (!pullRemote && nothingToUpload) {
+    const localEntries = await listLocalEntries(userId);
+    return {
+      uploaded: 0,
+      downloaded: 0,
+      conflicts: 0,
+      totalEntries: localEntries.length,
+    };
+  }
+
   const token = await getGitHubToken(false);
   const [localEntries, remoteEntries] = await Promise.all([
     listLocalEntries(userId),
@@ -336,102 +359,110 @@ export async function syncJournalWithGitHub(
   let downloaded = 0;
   let conflicts = 0;
 
-  // 1. Push dirty local entries with SHA conflict detection & mid-sync edit protection
-  for (const local of localEntries) {
-    if (!local.dirty) continue;
-    const remoteMatch = remoteByDate.get(local.date);
-    let entryToUpload: JournalEntry = local;
-    let targetSha = remoteMatch?.sha ?? local.githubSha;
+  // 1. Push only selected dirty local entries (strictly skipped when uploadDates === "none")
+  if (uploadDates !== "none") {
+    for (const local of localEntries) {
+      if (!local.dirty) continue;
+      if (allowedUploadDates && !allowedUploadDates.has(local.date)) continue;
+      const remoteMatch = remoteByDate.get(local.date);
+      let entryToUpload: JournalEntry = local;
+      let targetSha = remoteMatch?.sha ?? local.githubSha;
 
-    if (remoteMatch && (!local.githubSha || remoteMatch.sha !== local.githubSha)) {
-      const remoteFile = await fetchRemoteGitHubFile(token, local.date);
-      const { merged, hadConflict } = mergeConflictEntry(
-        local,
-        remoteFile.raw,
-        remoteFile.sha
-      );
-      entryToUpload = merged;
-      targetSha = remoteFile.sha;
-      if (hadConflict) conflicts += 1;
-    }
-
-    let putResult = await putGitHubFile(token, entryToUpload, targetSha);
-    if (putResult.conflict) {
-      // Concurrent edit happened right before PUT — fetch latest SHA, preserve conflict copy, retry once
-      const remoteFile = await fetchRemoteGitHubFile(token, local.date);
-      const { merged, hadConflict } = mergeConflictEntry(
-        entryToUpload,
-        remoteFile.raw,
-        remoteFile.sha
-      );
-      entryToUpload = merged;
-      if (hadConflict) conflicts += 1;
-      putResult = await putGitHubFile(token, entryToUpload, remoteFile.sha);
-      if (putResult.conflict) {
-        throw new Error(
-          `Could not resolve GitHub sync conflict for ${local.date}.md. Please try syncing again.`
+      if (
+        remoteMatch &&
+        (!local.githubSha || remoteMatch.sha !== local.githubSha)
+      ) {
+        const remoteFile = await fetchRemoteGitHubFile(token, local.date);
+        const { merged, hadConflict } = mergeConflictEntry(
+          local,
+          remoteFile.raw,
+          remoteFile.sha
         );
+        entryToUpload = merged;
+        targetSha = remoteFile.sha;
+        if (hadConflict) conflicts += 1;
       }
-    }
 
-    // Serialize post-upload write against any concurrent local edits / activity logs
-    const saved = await updateLocalEntry(userId, local.date, (latest) => {
-      const editedWhileUploading = Boolean(
-        latest && latest.updatedAt !== local.updatedAt
-      );
-      if (editedWhileUploading && latest) {
+      let putResult = await putGitHubFile(token, entryToUpload, targetSha);
+      if (putResult.conflict) {
+        // Concurrent edit happened right before PUT — fetch latest SHA, preserve conflict copy, retry once
+        const remoteFile = await fetchRemoteGitHubFile(token, local.date);
+        const { merged, hadConflict } = mergeConflictEntry(
+          entryToUpload,
+          remoteFile.raw,
+          remoteFile.sha
+        );
+        entryToUpload = merged;
+        if (hadConflict) conflicts += 1;
+        putResult = await putGitHubFile(token, entryToUpload, remoteFile.sha);
+        if (putResult.conflict) {
+          throw new Error(
+            `Could not resolve GitHub sync conflict for ${local.date}.md. Please try syncing again.`
+          );
+        }
+      }
+
+      // Serialize post-upload write against any concurrent local edits / activity logs
+      const saved = await updateLocalEntry(userId, local.date, (latest) => {
+        const editedWhileUploading = Boolean(
+          latest && latest.updatedAt !== local.updatedAt
+        );
+        if (editedWhileUploading && latest) {
+          return {
+            ...latest,
+            githubSha: putResult.sha,
+            dirty: true,
+          };
+        }
         return {
-          ...latest,
+          ...entryToUpload,
           githubSha: putResult.sha,
-          dirty: true,
+          dirty: false,
         };
-      }
-      return {
-        ...entryToUpload,
-        githubSha: putResult.sha,
-        dirty: false,
-      };
-    });
+      });
 
-    if (saved) {
-      localByDate.set(saved.date, saved);
+      if (saved) {
+        localByDate.set(saved.date, saved);
+      }
+      uploaded += 1;
     }
-    uploaded += 1;
   }
 
   // 2. Pull missing or changed remote entries without overwriting dirty local drafts
-  for (const [date, remote] of remoteByDate.entries()) {
-    const local = localByDate.get(date);
-    if (local?.dirty) continue;
+  if (pullRemote) {
+    for (const [date, remote] of remoteByDate.entries()) {
+      const local = localByDate.get(date);
+      if (local?.dirty) continue;
 
-    const needsDownload =
-      !local || !local.githubSha || remote.sha !== local.githubSha;
-    if (!needsDownload) continue;
+      const needsDownload =
+        !local || !local.githubSha || remote.sha !== local.githubSha;
+      if (!needsDownload) continue;
 
-    const remoteFile = await fetchRemoteGitHubFile(token, date);
-    const parsed = parseEntryFromMarkdown(date, remoteFile.raw);
+      const remoteFile = await fetchRemoteGitHubFile(token, date);
+      const parsed = parseEntryFromMarkdown(date, remoteFile.raw);
 
-    const saved = await updateLocalEntry(userId, date, (latest) => {
-      // Guard against edits typed while download was in flight
-      if (latest?.dirty) return null;
-      return {
-        date,
-        title: parsed.title,
-        content: parsed.content,
-        updatedAt: parsed.updatedAt,
-        bookmarked: parsed.bookmarked,
-        loggedActivityIds: parsed.loggedActivityIds,
-        driveFileId: latest?.driveFileId ?? local?.driveFileId,
-        driveModifiedTime:
-          latest?.driveModifiedTime ?? local?.driveModifiedTime,
-        githubSha: remoteFile.sha,
-        dirty: false,
-      };
-    });
+      const saved = await updateLocalEntry(userId, date, (latest) => {
+        // Guard against edits typed while download was in flight
+        if (latest?.dirty) return null;
+        return {
+          date,
+          title: parsed.title,
+          content: parsed.content,
+          updatedAt: parsed.updatedAt,
+          bookmarked: parsed.bookmarked,
+          loggedActivityIds: parsed.loggedActivityIds,
+          driveFileId: latest?.driveFileId ?? local?.driveFileId,
+          driveModifiedTime:
+            latest?.driveModifiedTime ?? local?.driveModifiedTime,
+          githubSha: remoteFile.sha,
+          dirty: false,
+        };
+      });
 
-    if (saved) {
-      localByDate.set(date, saved);
-      downloaded += 1;
+      if (saved) {
+        localByDate.set(date, saved);
+        downloaded += 1;
+      }
     }
   }
 

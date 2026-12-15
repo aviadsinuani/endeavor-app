@@ -336,6 +336,7 @@ export default function SefirahShell(props: JournalShellProps) {
     onOpenAppearance,
     onToggleFocus,
     onSelectViewTab,
+    onWriteToday,
     onSelectDate,
     onStepDate,
     onToggleDatePicker,
@@ -358,6 +359,8 @@ export default function SefirahShell(props: JournalShellProps) {
   const readCls = getReadingClasses(prefs);
   const isConnected = isStorageConnected;
   const hasContent = Boolean(currentEntry?.content.trim() || draftContent.trim());
+  const diarySections = currentSections.filter((sec) => !sec.isActivityLog);
+  const activityLogSection = currentSections.find((sec) => sec.isActivityLog);
 
   const handleCastPrayer = () => {
     if (!appendText.trim()) return;
@@ -509,7 +512,7 @@ export default function SefirahShell(props: JournalShellProps) {
                       : "text-ink-silver hover:text-ink-parchment"
                   }`}
                 >
-                  ✦ Tarot Seats
+                  Memory Deck
                 </button>
               </div>
             </div>
@@ -561,14 +564,15 @@ export default function SefirahShell(props: JournalShellProps) {
               onSelectDate(date);
               onSelectViewTab("day");
             }}
+            onWriteToday={onWriteToday}
           />
         ) : viewTab === "deck" ? (
           <JournalCardDeck
             entries={filteredEntries}
             onlyBookmarked={onlyBookmarked}
-            heading="✦ Seats Along the Bronze Table"
+            heading="✦ Memory Deck"
             headingClassName="font-mystic text-xs uppercase tracking-widest text-astral-gold"
-            emptyText="No seats occupied yet."
+            emptyText="No memory cards recorded yet."
             cardClassName="journal-tarot-dark flex min-h-[180px] flex-col justify-between rounded-2xl p-5 text-start"
             headerRowClassName="flex justify-between border-b border-astral-gold/25 pb-2 text-xs"
             dateClassName="font-semibold text-astral-gold"
@@ -578,7 +582,6 @@ export default function SefirahShell(props: JournalShellProps) {
             footerClassName="flex items-center justify-between border-t border-astral-gold/25 pt-2 text-xs text-astral-gold"
             footerLeft={<CrimsonStar size={10} />}
             footerRight="Summon Day ›"
-            noteUnit="echoes"
             emptySnippet="Silent star"
             pinnedLabel="★ Bookmarked"
             pinnedButtonActiveClassName="rounded-xl border border-crimson-flare bg-crimson-star/30 text-ink-parchment"
@@ -675,13 +678,11 @@ export default function SefirahShell(props: JournalShellProps) {
               </div>
             </div>
 
-            {dayActivitySlot}
-
             {writeMode === "append" && (
               <div className="relative space-y-4 ps-5">
                 <div className="pointer-events-none absolute start-[7px] top-3 bottom-3 w-px bg-gradient-to-b from-crimson-flare/70 via-astral-gold/35 to-transparent" />
-                {currentSections.length > 0 ? (
-                  currentSections.map((sec, idx) => (
+                {diarySections.length > 0 ? (
+                  diarySections.map((sec, idx) => (
                     <article
                       key={`${sec.time ?? "body"}-${idx}`}
                       className="journal-ink-settle sefirah-echo relative rounded-2xl p-4 sm:p-5"
@@ -737,6 +738,17 @@ export default function SefirahShell(props: JournalShellProps) {
               onAppendSubmit={handleCastPrayer}
               onFlushSave={onFlushSave}
             />
+
+            {writeMode === "append" && activityLogSection && (
+              <article className="journal-ink-settle sefirah-echo rounded-2xl p-4 sm:p-5">
+                <JournalMarkdownPreview
+                  content={activityLogSection.body}
+                  className={readCls}
+                />
+              </article>
+            )}
+
+            {dayActivitySlot}
           </div>
         )}
       </section>

@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { format, parseISO } from "date-fns";
+import { extractActivityLog } from "../../../lib/journalActivityLog";
 import type { JournalEntry } from "../../../lib/journalDb";
 import type { JournalPreferences } from "../../../types";
 
@@ -20,6 +21,7 @@ export interface JournalDayStripItem {
 export interface JournalSection {
   time: string | null;
   body: string;
+  isActivityLog?: boolean;
 }
 
 export interface JournalShellProps {
@@ -58,6 +60,7 @@ export interface JournalShellProps {
   onToggleMode: () => void;
   onToggleFocus: () => void;
   onSelectViewTab: (tab: JournalViewTab) => void;
+  onWriteToday: () => void;
   onSelectDate: (date: string) => void;
   onStepDate: (delta: -1 | 1) => void;
   onToggleDatePicker: () => void;
@@ -104,6 +107,20 @@ export function getFontSizePx(prefs: JournalPreferences): number {
   return prefs.size === "sm" ? 14 : prefs.size === "lg" ? 17 : 15;
 }
 
+export function formatNoteCount(
+  count: number,
+  singular = "note",
+  plural = "notes"
+): string {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
+
+export function sortEntriesChronologically(
+  entries: JournalEntry[]
+): JournalEntry[] {
+  return [...entries].sort((a, b) => a.date.localeCompare(b.date));
+}
+
 export function countWords(content: string): number {
   const cleaned = content
     .replace(/^---\n[\s\S]*?\n---\n?/, "")
@@ -114,8 +131,8 @@ export function countWords(content: string): number {
 
 /**
  * Splits a day's Markdown into timestamped sections when `### HH:MM` headers
- * exist at top-level (outside fenced code blocks). Arbitrary `.md` documents
- * without timestamp headers stay intact as a single section (`time: null`).
+ * exist at top-level (outside fenced code blocks), and always places any
+ * `## Activity Log` section cleanly at the very bottom.
  */
 export function splitEntrySections(content: string): JournalSection[] {
   const normalized = content.replace(/\r\n/g, "\n").trim();
@@ -126,47 +143,66 @@ export function splitEntrySections(content: string): JournalSection[] {
     return [{ time: null, body: normalized }];
   }
 
-  const lines = normalized.split("\n");
+  const { diaryBody, activityLines } = extractActivityLog(normalized);
   const sections: JournalSection[] = [];
-  let currentTime: string | null = null;
-  let buffer: string[] = [];
-  let inFence = false;
-  let foundTimestamp = false;
 
-  const pushCurrent = () => {
-    const body = buffer.join("\n").trim();
-    if (body || currentTime !== null) {
-      sections.push({ time: currentTime, body });
-    }
-    buffer = [];
-  };
+  if (diaryBody) {
+    const lines = diaryBody.split("\n");
+    let currentTime: string | null = null;
+    let buffer: string[] = [];
+    let inFence = false;
+    let foundTimestamp = false;
 
-  for (const line of lines) {
-    if (/^(`{3,}|~{3,})/.test(line.trim())) {
-      inFence = !inFence;
-      buffer.push(line);
-      continue;
-    }
-    if (!inFence) {
-      const m = line.match(/^###\s+(\d{1,2}:\d{2})\s*$/);
-      if (m) {
-        if (foundTimestamp || buffer.join("\n").trim()) {
-          pushCurrent();
-        }
-        foundTimestamp = true;
-        currentTime = m[1];
+    const pushCurrent = () => {
+      const body = buffer.join("\n").trim();
+      if (body || currentTime !== null) {
+        sections.push({ time: currentTime, body });
+      }
+      buffer = [];
+    };
+
+    for (const line of lines) {
+      if (/^(`{3,}|~{3,})/.test(line.trim())) {
+        inFence = !inFence;
+        buffer.push(line);
         continue;
       }
+      if (!inFence) {
+        const m = line.match(/^###\s+(\d{1,2}:\d{2})\s*$/);
+        if (m) {
+          if (foundTimestamp || buffer.join("\n").trim()) {
+            pushCurrent();
+          }
+          foundTimestamp = true;
+          currentTime = m[1];
+          continue;
+        }
+      }
+      buffer.push(line);
     }
-    buffer.push(line);
+
+    pushCurrent();
   }
 
-  pushCurrent();
-  return sections.filter((s) => s.body.length > 0);
+  const filtered = sections.filter((s) => s.body.length > 0);
+  if (activityLines.length > 0) {
+    filtered.push({
+      time: null,
+      body: `## Activity Log\n\n${activityLines.join("\n")}`,
+      isActivityLog: true,
+    });
+  }
+  return filtered;
+}
+
+export function countDiaryNotes(content: string): number {
+  return splitEntrySections(content).filter((s) => !s.isActivityLog).length;
 }
 
 export function buildEntrySnippet(content: string): string {
-  const cleaned = content
+  const { diaryBody, activityLines } = extractActivityLog(content);
+  const source = diaryBody || activityLines.join(" ");
+  const cleaned = source
     .replace(/^---\n[\s\S]*?\n---\n?/, "")
     .replace(/^###\s+\d{1,2}:\d{2}\s*$/gm, "")
     .replace(/[#>*_`~[\]()]/g, "")

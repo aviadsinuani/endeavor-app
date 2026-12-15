@@ -50,6 +50,7 @@ export default function DefaultShell(props: JournalShellProps) {
     onToggleMode,
     onToggleFocus,
     onSelectViewTab,
+    onWriteToday,
     onSelectDate,
     onStepDate,
     onToggleDatePicker,
@@ -72,6 +73,8 @@ export default function DefaultShell(props: JournalShellProps) {
   const readCls = getReadingClasses(prefs);
   const isConnected = isStorageConnected;
   const hasContent = Boolean(currentEntry?.content.trim() || draftContent.trim());
+  const diarySections = currentSections.filter((sec) => !sec.isActivityLog);
+  const activityLogSection = currentSections.find((sec) => sec.isActivityLog);
 
   const txtMain = light ? "text-[#20242a]" : "text-[#dce2ec]";
   const txtMuted = light ? "text-[#5b6472]" : "text-[#94a3b8]";
@@ -247,7 +250,7 @@ export default function DefaultShell(props: JournalShellProps) {
               [
                 ["day", "Day Page"],
                 ["stream", "Scroll All"],
-                ["deck", "Cards"],
+                ["deck", "Memory Deck"],
               ] as const
             ).map(([id, label]) => (
               <button
@@ -290,12 +293,13 @@ export default function DefaultShell(props: JournalShellProps) {
               onSelectDate(date);
               onSelectViewTab("day");
             }}
+            onWriteToday={onWriteToday}
           />
         ) : viewTab === "deck" ? (
           <JournalCardDeck
             entries={filteredEntries}
             onlyBookmarked={onlyBookmarked}
-            heading="Entry Archive"
+            heading="Memory Deck"
             headingClassName={`text-sm font-semibold ${txtMain}`}
             emptyText="No entries to display yet."
             cardClassName="journal-default-card flex min-h-[164px] flex-col justify-between rounded-2xl p-5 text-start"
@@ -422,12 +426,10 @@ export default function DefaultShell(props: JournalShellProps) {
               </div>
             </div>
 
-            {dayActivitySlot}
-
             {writeMode === "append" && (
               <div className="space-y-6">
-                {currentSections.length > 0 ? (
-                  currentSections.map((sec, idx) => (
+                {diarySections.length > 0 ? (
+                  diarySections.map((sec, idx) => (
                     <article
                       key={`${sec.time ?? "body"}-${idx}`}
                       className={`journal-ink-settle space-y-2 ${
@@ -477,6 +479,17 @@ export default function DefaultShell(props: JournalShellProps) {
               onAppendSubmit={onAppendSubmit}
               onFlushSave={onFlushSave}
             />
+
+            {writeMode === "append" && activityLogSection && (
+              <article className={`journal-ink-settle border-t pt-5 ${divCls}`}>
+                <JournalMarkdownPreview
+                  content={activityLogSection.body}
+                  className={readCls}
+                />
+              </article>
+            )}
+
+            {dayActivitySlot}
           </div>
         )}
       </div>
