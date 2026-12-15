@@ -55,11 +55,23 @@ class TodoNode(SQLModel, table=True):
             index=True,
         ),
     )
-    title: str = Field(min_length=1, max_length=255)
+    title: str = Field(
+        min_length=1,
+        max_length=1000,
+        sa_column=Column(String(1000), nullable=False),
+    )
     is_list: bool = Field(default=False)
     is_completed: bool = Field(default=False)
     due_date: Optional[date] = Field(default=None)
     position: int = Field(default=0)
+    created_at: datetime = Field(
+        default_factory=_utc_now,
+        sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+    completed_at: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=True),
+    )
 
 
 class OAuthToken(SQLModel, table=True):

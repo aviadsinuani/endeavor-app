@@ -14,7 +14,7 @@ description: Comprehensive architecture, design philosophy, data model, security
 
 ### Core Design Ideas
 1. **Unlimited Recursive Thinking for To-Dos:** Real projects rarely fit into flat two-level checklists. Endeavor models all lists and tasks in a **single self-referencing tree (`TodoNode`)** with unlimited nesting depth, breadcrumb drill-down navigation, and live completion percentages rolled up recursively from all descendant tasks.
-2. **User-Owned Cloud Resources (Google Calendar & Drive Journal):** Rather than duplicating external data into a local database copy, Endeavor talks directly to each user's **primary Google Calendar** via OAuth2, and stores personal **Journal** Markdown files (`Endeavor Journal/YYYY-MM-DD.md`) strictly in the user's on-device **IndexedDB** + their own **Google Drive** (`drive.file` scope) via a backend token broker—zero diary text ever touches Neon PostgreSQL or FastAPI. One server-level Google OAuth client serves every Endeavor user.
+2. **User-Owned Cloud Resources (Google Calendar & Drive/GitHub Journal):** Rather than duplicating external data into a local database copy, Endeavor talks directly to each user's **primary Google Calendar** via OAuth2, and stores personal **Journal** Markdown files strictly in the user's on-device **IndexedDB** + either their own **Google Drive** (`Endeavor Journal/YYYY-MM-DD.md`, `drive.file` scope) or their own private **GitHub repository** (`journal/YYYY-MM-DD.md`) via a backend credential broker—zero diary text ever touches Neon PostgreSQL or FastAPI. One server-level Google OAuth client serves every Endeavor user.
 3. **Minimal Code, Package-First Rule:** Always prefer well-maintained open-source packages over hand-written widgets, date math, CSS resets, cryptography, or OAuth plumbing. Keep every file concise, readable, and focused.
 4. **Upgradeable Without Data Loss:** Every schema change goes through **Alembic** migrations (`render_as_batch=True`), and `DATABASE_URL` works identically on local SQLite (`sqlite:///./endeavor.db`) and cloud PostgreSQL (`postgresql+psycopg://...`).
 5. **Single-Server Simplicity in Production:** In development, Vite HMR proxies `/api/*` to FastAPI; in production (and Docker), FastAPI serves both the REST API and the built `frontend/dist` PWA from one process/port.
@@ -31,7 +31,7 @@ description: Comprehensive architecture, design philosophy, data model, security
 
 ### Minimal Dependency Stack
 - **Backend (`/backend` — Python 3.12+):** `fastapi`, `uvicorn[standard]`, `sqlmodel`, `alembic`, `psycopg[binary]`, `pydantic-settings`, `pydantic[email]`, `slowapi`, `itsdangerous`, `pwdlib[argon2]`, `cryptography`, `requests`, `tzdata`, `google-api-python-client`, `google-auth-oauthlib`.
-- **Frontend (`/frontend` — Node.js / TypeScript):** `react` 19, `react-dom`, `vite` 6, `typescript`, `tailwindcss` v4 + `@tailwindcss/vite`, `vite-plugin-pwa`, `@tanstack/react-query` v5, `wouter`, `sonner`, `lucide-react`, `react-day-picker` v9, `date-fns` v4 + `@date-fns/tz`, `idb-keyval`, `react-markdown`, `remark-gfm`, `remark-math`, `rehype-katex`, `katex`, `rehype-highlight`, `rehype-slug`, `github-slugger`.
+- **Frontend (`/frontend` — Node.js / TypeScript):** `react` 19, `react-dom`, `vite` 6, `typescript`, `tailwindcss` v4 + `@tailwindcss/vite`, `vite-plugin-pwa`, `@tanstack/react-query` v5, `wouter`, `sonner`, `lucide-react`, `@dnd-kit/core` + `@dnd-kit/sortable` + `@dnd-kit/utilities`, `react-day-picker` v9, `date-fns` v4 + `@date-fns/tz`, `idb-keyval`, `react-markdown`, `remark-gfm`, `remark-math`, `rehype-katex`, `katex`, `rehype-highlight`, `rehype-slug`, `github-slugger`.
 - **Root Dev Runner (`/package.json`):** `concurrently` + `scripts/run-backend.mjs`.
 
 ### Repository Structure
@@ -57,7 +57,8 @@ endeavor-app/
 │   │       ├── 0002_add_oauth_token.py
 │   │       ├── 0003_multi_user_accounts.py
 │   │       ├── 0004_session_version_and_tz_timestamps.py
-│   │       └── 0005_user_journal_prefs.py
+│   │       ├── 0005_user_journal_prefs.py
+│   │       └── 0006_todo_activity_and_long_titles.py
 │   └── app/
 │       ├── main.py                  # FastAPI app, lifespan migrations, rate limiter, CORS, routers, SPA serving
 │       ├── config.py                # pydantic-settings config, Postgres URL normalization, secrets, Fernet key
@@ -65,20 +66,21 @@ endeavor-app/
 │       ├── migrations.py            # Safe startup/CLI Alembic runner + legacy DB auto-stamp
 │       ├── claim_legacy.py          # Legacy single-user node claiming helper
 │       ├── rate_limit.py            # slowapi rate limiter
-│       ├── models.py                # SQLModel tables (User + journal_prefs, TodoNode, OAuthToken)
+│       ├── models.py                # SQLModel tables (User + journal_prefs, TodoNode + timestamps, OAuthToken)
 │       ├── schemas.py               # Pydantic request/response schemas & validators
 │       ├── auth.py                  # Argon2id hashing, signed cookies (remember_me + sliding renewal), Fernet crypto
 │       ├── google_calendar.py       # App-level client config + per-user encrypted OAuth & API client
 │       ├── google_drive.py          # Per-user encrypted Google Drive (drive.file) OAuth & token broker
+│       ├── github_journal.py        # Per-user encrypted GitHub PAT journal credential broker
 │       ├── services/
-│       │   ├── todo_service.py      # Recursive todo tree & export builders
+│       │   ├── todo_service.py      # Recursive todo tree, auto-sorting, local day bounds & export builders
 │       │   └── google_oauth.py      # Shared Google OAuth broker (locks, refresh, shared-client-safe revoke)
 │       └── routers/
 │           ├── auth.py              # /api/auth/{me,register,login,logout}
 │           ├── account.py           # /api/account/{profile,preferences,password,logout-all,export,""}
-│           ├── todos.py             # /api/todos recursive nested list CRUD
+│           ├── todos.py             # /api/todos recursive CRUD, /reorder, and /activity?date=
 │           ├── calendar.py          # /api/calendar/{status,auth,auth/start,auth/callback,events}
-│           └── journal.py           # /api/journal/{status,auth,auth/start,auth/callback,token} (zero diary text)
+│           └── journal.py           # /api/journal/{status,auth,token,github/*} (zero diary text)
 └── frontend/
     ├── index.html                   # PWA meta tags, Google Fonts (Cinzel, Plus Jakarta Sans, Heebo), manifest link
     ├── vite.config.ts               # Tailwind v4 + VitePWA (autoUpdate Workbox) + /api proxy to 127.0.0.1:8000
@@ -89,12 +91,12 @@ endeavor-app/
     └── src/
         ├── main.tsx                 # React mount, QueryClientProvider, virtual:pwa-register
         ├── index.css                # Tailwind v4, Gray Fog keyframes, Crimson Star, BiDi & DayPicker styles
-        ├── styles/                  # journal-themes.css (semantic [data-journal-theme] tokens & 5 theme skins)
+        ├── styles/                  # Split journal-base.css, journal-markdown.css & 5 per-theme CSS files
         ├── types.ts                 # TypeScript interfaces matching FastAPI schemas
         ├── api.ts                   # Fetch wrapper (credentials: include, 401 session event handling)
-        ├── App.tsx                  # Auth gate, wouter nav params, 4-tab mobile nav, desktop split/focused views
+        ├── App.tsx                  # Auth gate, lazy-loaded panels, wouter nav params, 4-tab mobile nav
         ├── hooks/                   # useMediaQuery, useJournalPreferences (hybrid localStorage + PATCH sync)
-        ├── lib/                     # frontmatter.ts, journalDb.ts (IndexedDB vault), googleDriveJournal.ts (RAM token + Drive v3)
+        ├── lib/                     # frontmatter.ts, journalTokenCache.ts, journalDb.ts, googleDriveJournal.ts, githubJournal.ts, journalActivityLog.ts
         └── components/
             ├── GrayFogBackground.tsx
             ├── LoginScreen.tsx      # Sign In / Create Account tabs, Stay signed in toggle, optional invite code
@@ -111,9 +113,9 @@ endeavor-app/
 
 ### A. Database & Alembic Migrations (`backend/app/models.py`, `backend/app/migrations.py`)
 Three SQLModel tables power Endeavor:
-1. **`users`**: `id`, `email` (unique, indexed), `display_name`, `password_hash` (Argon2id), `timezone` (default `"UTC"`), `token_version`, `journal_prefs` (nullable JSON string storing only `{ theme, mode, font, size }` — zero diary text), `created_at`.
-2. **`todonode`**: `id`, `user_id` (FK -> `users.id` `ON DELETE CASCADE`, indexed), `parent_id` (self-referencing FK -> `todonode.id` `ON DELETE CASCADE`, indexed), `title`, `is_list`, `is_completed`, `due_date`, `position`.
-3. **`oauthtoken`**: `id`, `user_id` (FK -> `users.id` `ON DELETE CASCADE`, indexed), `provider` (e.g., `"google_calendar"`), `account_email`, `token_json` (Fernet-encrypted ciphertext), `updated_at`, with unique constraint `(user_id, provider)`.
+1. **`users`**: `id`, `email` (unique, indexed), `display_name`, `password_hash` (Argon2id), `timezone` (default `"UTC"`), `token_version`, `journal_prefs` (nullable JSON string storing only `{ theme, mode, font, size, storage_provider }` — zero diary text), `created_at`.
+2. **`todonode`**: `id`, `user_id` (FK -> `users.id` `ON DELETE CASCADE`, indexed), `parent_id` (self-referencing FK -> `todonode.id` `ON DELETE CASCADE`, indexed), `title` (up to 1000 chars), `is_list`, `is_completed`, `due_date`, `position`, `created_at` (tz-aware UTC), `completed_at` (tz-aware UTC, nullable).
+3. **`oauthtoken`**: `id`, `user_id` (FK -> `users.id` `ON DELETE CASCADE`, indexed), `provider` (e.g., `"google_calendar"`, `"google_drive"`, `"github"`), `account_email`, `token_json` (Fernet-encrypted ciphertext), `updated_at`, with unique constraint `(user_id, provider)`.
 
 **Migration safety design:**
 - `app/config.py` normalizes cloud `postgres://` and `postgresql://` URLs to `postgresql+psycopg://` automatically.
@@ -132,7 +134,9 @@ Three SQLModel tables power Endeavor:
 ### C. Recursive Nested To-Do Lists (`routers/todos.py`, `TodoPanel.tsx`)
 - Every `/api/todos` endpoint injects `current_user = Depends(get_current_user)` and scopes all queries, validations, and mutations strictly to `TodoNode.user_id == current_user.id` (cross-user IDs return `404`).
 - Top-level nodes (`parent_id = None`) are always lists (`is_list = True`). Inside any list, users can add either tasks (`is_list = False`, with optional `due_date`) or nested sub-lists (`is_list = True`) to unlimited depth.
-- `GET /api/todos?parent_id=<id>` loads the user's nodes in one query, builds an O(N) in-memory adjacency map, computes memoized recursive descendant stats (`total_tasks`, `completed_tasks`, `completion_percent`), and returns `{ current, breadcrumbs, items }`.
+- `GET /api/todos?parent_id=<id>` loads the user's nodes in one query, builds an O(N) in-memory adjacency map, computes memoized recursive descendant stats (`total_tasks`, `completed_tasks`, `completion_percent`), sorts siblings (`lists` -> active tasks by `position` -> completed tasks at bottom), and returns `{ current, breadcrumbs, items }`.
+- `POST /api/todos/reorder` validates ownership & shared `parent_id` and atomically persists drag-and-drop `position` indices. `GET /api/todos/activity?date=YYYY-MM-DD` returns non-list tasks created or completed on that local day (in `current_user.timezone`).
+- `TodoPanel.tsx` supports multi-line auto-growing task descriptions (`whitespace-pre-wrap`), a collapsible `+ New List / + Add Task` composer, `@dnd-kit` drag-and-drop with `GripVertical` touch handles, optimistic auto-bottom sorting on completion, and permanent logging of finished tasks into today's local journal `.md` entry (`journalActivityLog.ts`).
 - `PATCH /api/todos/{id}` prevents self-parenting, moving a list into its own descendant, or placing a non-list at root.
 - `DELETE /api/todos/{id}` collects the full descendant subtree, clears `parent_id` on those IDs, and bulk-deletes them in one transaction (zero SQLite/Postgres FK or SQLAlchemy `SAWarning` issues).
 
@@ -145,11 +149,12 @@ Three SQLModel tables power Endeavor:
 - **Disconnect:** `DELETE /api/calendar/auth` deletes the user's `OAuthToken` row and performs best-effort token revocation with Google.
 - **Events CRUD:** `GET/POST/PATCH/DELETE /api/calendar/events` reads/mutates the user's `primary` Google Calendar directly (`singleEvents=True`, `orderBy="startTime"`, supporting both timed ISO datetimes and all-day dates).
 
-### E. Private Journal — "Diary Above the Fog" (`google_drive.py`, `routers/journal.py`, `journalDb.ts`, `googleDriveJournal.ts`, `JournalPanel.tsx`)
-- **Zero Server/DB Diary Storage:** Reuses `oauthtoken` with `provider = "google_drive"` (strictly scoped to `https://www.googleapis.com/auth/drive.file`). No journal table exists in Neon/SQLite and no diary text ever passes through FastAPI.
-- **Token Broker (`POST /api/journal/token`):** Rate-limited (`30/minute`), `Cache-Control: no-store`, refreshes expired credentials with a weakref per-user lock, and returns only `{ access_token, expires_in, account_email }`. Unconnected/expired errors return `401` **without** `X-App-Auth-Required: 1` so Drive expiry never signs the user out of Endeavor.
-- **RAM-Only Frontend Token + IndexedDB Vault:** `googleDriveJournal.ts` holds `access_token` strictly in JS memory (cleared on logout/401/disconnect) and calls Google Drive REST v3 directly from the browser (`Endeavor Journal/YYYY-MM-DD.md` with YAML frontmatter including `bookmarked` and `appProperties` for 1-call listing). `journalDb.ts` persists entries in `idb-keyval` namespaced by `user.id` + `YYYY-MM-DD` for instant offline `Append` / `Edit` / `Rewrite`, `.md` export, and explicit **Sync to Drive**.
-- **Per-User Styles, Shared Engine & Rich Markdown:** `JournalPanel.tsx` owns all state and lazily loads 5 visual shells (`DefaultShell`, `RoselleShell`, `SefirahShell`, `QuillNotebookShell`, `NighthawkShell`) backed by shared UI subcomponents (`components/journal/shared/`) and semantic `[data-journal-theme][data-journal-mode]` tokens (`styles/journal-themes.css`), synced via `useJournalPreferences.ts` (`localStorage` + `PATCH /api/account/preferences`, defaulting to `default`/`light`/`sans`/`md`). The 4 optional LOTM shells (`journal-theme-*.js`), the lazy `JournalMarkdownPreviewImpl` (`journal-markdown-preview-*.{js,css}` using `lowlight`'s `common` language set), and KaTeX fonts are excluded from upfront Workbox precaching and cached on demand (`CacheFirst`), with stale-theme cache pruning on switch and an offline Error Boundary fallback to precached `DefaultShell`. `JournalMarkdownPreview` renders GFM tables/task-lists/footnotes, KaTeX math, YAML frontmatter cards (via shared `lib/frontmatter.ts`), `[[TOC]]`, syntax-highlighted code blocks, definition lists, and safe `<details>` disclosures with **no `rehype-raw`** and **no Roman numerals**.
+### E. Private Journal — "Diary Above the Fog" (`google_drive.py`, `github_journal.py`, `routers/journal.py`, `journalDb.ts`, `googleDriveJournal.ts`, `githubJournal.ts`, `journalActivityLog.ts`, `JournalPanel.tsx`)
+- **Zero Server/DB Diary Storage (Google Drive or GitHub):** Reuses `oauthtoken` with `provider = "google_drive"` (`drive.file` scope) or `provider = "github"` (Fernet-encrypted Fine-Grained PAT + `owner/repo/branch`). No journal table exists in Neon/SQLite and no diary text ever passes through FastAPI.
+- **Credential Brokers (`POST /api/journal/token`, `POST /api/journal/github/token`):** Rate-limited (`30/minute`), `Cache-Control: no-store`. Unconnected/expired errors return `401` **without** `X-App-Auth-Required: 1` so storage expiry never signs the user out of Endeavor.
+- **RAM-Only Frontend Tokens, Multi-Device Auto-Pull & IndexedDB Vault:** `googleDriveJournal.ts` and `githubJournal.ts` hold tokens strictly in JS memory (cleared on logout/401/disconnect/delete) and sync `.md` files (`Endeavor Journal/YYYY-MM-DD.md` or `journal/YYYY-MM-DD.md`) directly from the browser with conflict-copy preservation. `JournalPanel` automatically pulls remote entries on mount (with deterministic oldest-folder selection + multi-folder scan on Drive) and on tab refocus (2-minute cooldown).
+- **Connected Tasks & Calendar Context:** For each Journal day, `JournalDayActivity.tsx` renders a collapsible live strip of **still-pending** tasks created that day and upcoming calendar events (`GET /api/todos/activity?date=` & `GET /api/calendar/events?date=`), while finished tasks and ended calendar events are automatically appended once under `## Activity Log` inside that day's `.md` entry (deduplicated via `logged_activity` YAML frontmatter) so they remain permanent even if deleted later.
+- **Per-User Styles, Shared Engine & Rich Markdown:** `JournalPanel.tsx` owns all state and lazily loads 5 visual shells (`DefaultShell`, `RoselleShell`, `SefirahShell`, `QuillNotebookShell`, `NighthawkShell`) backed by shared UI subcomponents (`components/journal/shared/`) and split CSS files (`styles/journal-base.css`, `styles/journal-markdown.css`, `styles/theme-*.css`), synced via `useJournalPreferences.ts` (`localStorage` + `PATCH /api/account/preferences`, defaulting to `default`/`light`/`sans`/`md`/`google_drive`). The 4 optional LOTM shells (`journal-theme-*.{js,css}`), the lazy `JournalMarkdownPreviewImpl` (`journal-markdown-preview-*.{js,css}`), conditional KaTeX (`journal-markdown-math-*.{js,css}`), conditional curated syntax highlighting (`journal-markdown-highlight-*.{js,css}`), and KaTeX fonts are excluded from upfront Workbox precaching and cached on demand (`CacheFirst`), with stale-theme cache pruning on switch and offline Error Boundary fallbacks. `JournalMarkdownPreview` renders GFM tables/task-lists/footnotes, KaTeX math, YAML frontmatter cards (via shared `lib/frontmatter.ts`), `[[TOC]]`, syntax-highlighted code blocks, definition lists, and safe `<details>` disclosures with **no `rehype-raw`** and **no Roman numerals**.
 
 ### F. Frontend PWA & Single-Server Serving (`main.py`, `App.tsx`)
 - In `backend/app/main.py`, all `/api/*` routers are registered first. When `frontend/dist/index.html` exists, FastAPI mounts `/assets` and serves root static PWA files (`/manifest.json`, `/sw.js`, `/icon.svg` with `Cache-Control: no-cache` on `sw.js`, `manifest.json`, and `index.html`), falling back to `index.html` for client routes while ensuring unknown `/api/*` paths always return JSON `404`.

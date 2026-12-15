@@ -1,6 +1,4 @@
 @import "tailwindcss";
-@import "react-day-picker/style.css";
-@import "./styles/journal-themes.css";
 
 @theme {
   --font-display: "Cinzel", "Heebo", Georgia, "Times New Roman", serif;

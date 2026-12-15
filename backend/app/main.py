@@ -11,6 +11,10 @@ from slowapi.errors import RateLimitExceeded
 
 from .auth import clear_crypto_caches
 from .config import get_session_secret, settings
+from .github_journal import (
+    GitHubJournalNotAuthenticatedError,
+    GitHubJournalValidationError,
+)
 from .google_calendar import (
     GoogleCalendarNotAuthenticatedError,
     GoogleCalendarNotConfiguredError,
@@ -84,6 +88,29 @@ async def _handle_drive_not_authenticated(
     # Intentionally omits X-App-Auth-Required so Drive 401 never logs the user out of Endeavor
     return JSONResponse(
         status_code=status.HTTP_401_UNAUTHORIZED,
+        content={"detail": str(exc)},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.exception_handler(GitHubJournalNotAuthenticatedError)
+async def _handle_github_not_authenticated(
+    _request: Request, exc: GitHubJournalNotAuthenticatedError
+) -> JSONResponse:
+    # Intentionally omits X-App-Auth-Required so GitHub 401 never logs the user out of Endeavor
+    return JSONResponse(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        content={"detail": str(exc)},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.exception_handler(GitHubJournalValidationError)
+async def _handle_github_validation_error(
+    _request: Request, exc: GitHubJournalValidationError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=status.HTTP_400_BAD_REQUEST,
         content={"detail": str(exc)},
         headers={"Cache-Control": "no-store"},
     )

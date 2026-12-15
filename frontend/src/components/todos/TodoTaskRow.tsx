@@ -1,11 +1,20 @@
-import { useState } from "react";
-import { format, isValid, parseISO } from "date-fns";
-import { Calendar as CalendarIcon, Check, Pencil, Trash2, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { useSortable } from "@dnd-kit/sortable";
+import { CSS } from "@dnd-kit/utilities";
+import {
+  Calendar as CalendarIcon,
+  Check,
+  GripVertical,
+  Pencil,
+  Trash2,
+  X,
+} from "lucide-react";
 import type { TodoNode } from "../../types";
 
 interface TodoTaskRowProps {
   task: TodoNode;
   busy: boolean;
+  draggable?: boolean;
   onToggle: (task: TodoNode) => void;
   onUpdate: (
     id: number,
@@ -14,15 +23,42 @@ interface TodoTaskRowProps {
   onRequestDelete: (task: TodoNode) => void;
 }
 
+const DUE_DATE_FORMATTER = new Intl.DateTimeFormat("en-US", {
+  month: "short",
+  day: "numeric",
+});
+
 function formatDueDate(iso: string | null): string | null {
   if (!iso) return null;
-  const parsed = parseISO(iso);
-  return isValid(parsed) ? format(parsed, "MMM d") : iso;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso.trim());
+  if (match) {
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const date = new Date(year, month - 1, day);
+    if (
+      date.getFullYear() === year &&
+      date.getMonth() === month - 1 &&
+      date.getDate() === day
+    ) {
+      return DUE_DATE_FORMATTER.format(date);
+    }
+    return iso;
+  }
+  const parsed = new Date(iso);
+  return Number.isNaN(parsed.getTime()) ? iso : DUE_DATE_FORMATTER.format(parsed);
+}
+
+function autoSizeTextarea(el: HTMLTextAreaElement | null) {
+  if (!el) return;
+  el.style.height = "auto";
+  el.style.height = `${Math.min(el.scrollHeight, 260)}px`;
 }
 
 export function TodoTaskRow({
   task,
   busy,
+  draggable = false,
   onToggle,
   onUpdate,
   onRequestDelete,
@@ -30,6 +66,30 @@ export function TodoTaskRow({
   const [editing, setEditing] = useState(false);
   const [draftTitle, setDraftTitle] = useState(task.title);
   const [draftDueDate, setDraftDueDate] = useState(task.due_date ?? "");
+  const editTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const {
+    attributes,
+    listeners,
+    setNodeRef,
+    transform,
+    transition,
+    isDragging,
+  } = useSortable({
+    id: task.id,
+    disabled: !draggable || editing,
+  });
+
+  const style: React.CSSProperties = {
+    transform: CSS.Transform.toString(transform),
+    transition,
+  };
+
+  useEffect(() => {
+    if (editing) {
+      autoSizeTextarea(editTextareaRef.current);
+    }
+  }, [editing]);
 
   const dueLabel = formatDueDate(task.due_date);
 
@@ -55,7 +115,26 @@ export function TodoTaskRow({
   }
 
   return (
-    <div className="sefirah-card sefirah-card-interactive flex items-center gap-2 rounded-2xl px-3 py-2.5">
+    <div
+      ref={setNodeRef}
+      style={style}
+      className={`sefirah-card sefirah-card-interactive flex items-start gap-1.5 rounded-2xl px-2.5 py-2.5 ${
+        isDragging ? "z-30 opacity-85 ring-2 ring-crimson-flare/60 shadow-xl" : ""
+      }`}
+    >
+      {draggable && !editing && (
+        <button
+          type="button"
+          aria-label="Drag to reorder task"
+          title="Drag to reorder"
+          className="flex h-11 w-9 -my-1 -ml-1 shrink-0 cursor-grab touch-none items-center justify-center rounded-xl text-ink-ash hover:text-ink-silver active:cursor-grabbing"
+          {...attributes}
+          {...listeners}
+        >
+          <GripVertical className="h-4 w-4" />
+        </button>
+      )}
+
       {/* 44x44px mobile touch target wrapping crisp 20px visual checkbox */}
       <button
         type="button"
@@ -64,7 +143,9 @@ export function TodoTaskRow({
         aria-label={`Mark "${task.title}" ${task.is_completed ? "incomplete" : "complete"}`}
         disabled={busy}
         onClick={() => onToggle(task)}
-        className="flex h-11 w-11 -my-1 -ml-1 shrink-0 items-center justify-center rounded-xl"
+        className={`flex h-11 w-11 -my-1 shrink-0 items-center justify-center rounded-xl ${
+          draggable && !editing ? "-ml-1" : "-ml-0.5"
+        }`}
       >
         <span
           className={`relative flex h-5 w-5 items-center justify-center rounded-md ${
@@ -76,20 +157,35 @@ export function TodoTaskRow({
       </button>
 
       {editing ? (
-        <div className="flex flex-1 flex-col gap-2 sm:flex-row sm:items-center">
-          <input
-            type="text"
+        <div className="flex flex-1 flex-col gap-2">
+          <textarea
+            ref={editTextareaRef}
+            rows={2}
             dir="auto"
+            maxLength={1000}
             value={draftTitle}
-            onChange={(e) => setDraftTitle(e.target.value)}
+            onChange={(e) => {
+              setDraftTitle(e.target.value);
+              autoSizeTextarea(e.target);
+            }}
             onKeyDown={(e) => {
-              if (e.key === "Enter") void saveEdit();
-              if (e.key === "Escape") setEditing(false);
+              if (
+                e.key === "Enter" &&
+                !e.shiftKey &&
+                !e.nativeEvent.isComposing
+              ) {
+                e.preventDefault();
+                void saveEdit();
+              }
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setEditing(false);
+              }
             }}
             autoFocus
-            className="crimson-input bidi-text flex-1 rounded-lg px-2.5 py-2 text-base sm:text-sm"
+            className="crimson-input bidi-text w-full resize-none rounded-lg px-2.5 py-2 text-base leading-snug sm:text-sm"
           />
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <input
               type="date"
               value={draftDueDate}
@@ -129,10 +225,10 @@ export function TodoTaskRow({
         </div>
       ) : (
         <>
-          <div className="min-w-0 flex-1">
+          <div className="min-w-0 flex-1 py-1.5">
             <p
               dir="auto"
-              className={`truncate text-left text-sm transition ${
+              className={`bidi-text whitespace-pre-wrap break-words text-sm leading-snug transition ${
                 task.is_completed
                   ? "text-ink-ash line-through"
                   : "text-ink-parchment"
@@ -141,14 +237,14 @@ export function TodoTaskRow({
               {task.title}
             </p>
             {dueLabel && (
-              <span className="mt-0.5 inline-flex items-center gap-1 text-[11px] text-astral-gold tabular-nums">
+              <span className="mt-1 inline-flex items-center gap-1 text-[11px] text-astral-gold tabular-nums">
                 <CalendarIcon className="h-3 w-3" />
                 {dueLabel}
               </span>
             )}
           </div>
 
-          <div className="flex items-center gap-1">
+          <div className="flex shrink-0 items-center gap-1">
             <button
               type="button"
               onClick={startEdit}

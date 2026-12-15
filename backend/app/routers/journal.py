@@ -18,6 +18,12 @@ from ..auth import (
 )
 from ..config import settings
 from ..database import get_session
+from ..github_journal import (
+    connect_github_pat,
+    disconnect_github,
+    get_github_status,
+    mint_github_token,
+)
 from ..google_drive import (
     DRIVE_PROVIDER_KEY,
     create_drive_web_oauth_flow,
@@ -29,7 +35,13 @@ from ..google_drive import (
 )
 from ..models import User
 from ..rate_limit import limiter
-from ..schemas import JournalStatusResponse, JournalTokenResponse
+from ..schemas import (
+    GitHubConnectRequest,
+    GitHubStatusResponse,
+    GitHubTokenResponse,
+    JournalStatusResponse,
+    JournalTokenResponse,
+)
 
 logger = logging.getLogger("endeavor.routers.journal")
 
@@ -215,3 +227,66 @@ def mint_journal_token(
     _set_no_store(response)
     user_id = require_user_id(current_user)
     return JournalTokenResponse(**mint_drive_access_token(session, user_id))
+
+
+# --- Optional GitHub Repository Storage for Journal ---
+
+
+@router.get("/github/status", response_model=GitHubStatusResponse)
+def github_journal_status(
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> GitHubStatusResponse:
+    _set_no_store(response)
+    user_id = require_user_id(current_user)
+    return GitHubStatusResponse(**get_github_status(session, user_id))
+
+
+@router.post("/github/connect", response_model=GitHubStatusResponse)
+@limiter.limit("10/minute")
+def connect_github_journal(
+    payload: GitHubConnectRequest,
+    request: Request,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> GitHubStatusResponse:
+    """Validate and save an encrypted Fine-Grained GitHub PAT for private journal sync."""
+    _set_no_store(response)
+    user_id = require_user_id(current_user)
+    status_data = connect_github_pat(
+        session,
+        user_id,
+        token=payload.token,
+        owner=payload.owner,
+        repo=payload.repo,
+        branch=payload.branch,
+    )
+    return GitHubStatusResponse(**status_data)
+
+
+@router.delete("/github/auth", response_model=GitHubStatusResponse)
+def disconnect_github_journal(
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> GitHubStatusResponse:
+    _set_no_store(response)
+    user_id = require_user_id(current_user)
+    disconnect_github(session, user_id)
+    return GitHubStatusResponse(**get_github_status(session, user_id))
+
+
+@router.post("/github/token", response_model=GitHubTokenResponse)
+@limiter.limit("30/minute")
+def mint_github_journal_token(
+    request: Request,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> GitHubTokenResponse:
+    """Return RAM-only GitHub token + repo metadata for direct browser <-> GitHub sync."""
+    _set_no_store(response)
+    user_id = require_user_id(current_user)
+    return GitHubTokenResponse(**mint_github_token(session, user_id))

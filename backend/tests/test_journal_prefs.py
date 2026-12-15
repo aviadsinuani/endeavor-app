@@ -72,6 +72,7 @@ def test_default_journal_prefs_on_register_and_auth_me(client_factory):
         "mode": "light",
         "font": "sans",
         "size": "md",
+        "storage_provider": "google_drive",
     }
     assert reg["user"]["journal_prefs"] == expected_default
 
@@ -104,12 +105,13 @@ def test_patch_account_preferences_persists_and_partial_merges(client_factory):
         "mode": "dark",
         "font": "sans",
         "size": "md",
+        "storage_provider": "google_drive",
     }
 
     # Subsequent partial update preserves previous theme/mode
     r2 = client_a.patch(
         "/api/account/preferences",
-        json={"font": "serif", "size": "lg"},
+        json={"font": "serif", "size": "lg", "storage_provider": "github"},
     )
     assert r2.status_code == 200
     assert r2.json()["journal_prefs"] == {
@@ -117,6 +119,7 @@ def test_patch_account_preferences_persists_and_partial_merges(client_factory):
         "mode": "dark",
         "font": "serif",
         "size": "lg",
+        "storage_provider": "github",
     }
 
     # Hydrated cleanly on /api/auth/me and included in /api/account/export
@@ -127,6 +130,7 @@ def test_patch_account_preferences_persists_and_partial_merges(client_factory):
         "mode": "dark",
         "font": "serif",
         "size": "lg",
+        "storage_provider": "github",
     }
 
     exp_a = client_a.get("/api/account/export")
@@ -136,6 +140,7 @@ def test_patch_account_preferences_persists_and_partial_merges(client_factory):
         "mode": "dark",
         "font": "serif",
         "size": "lg",
+        "storage_provider": "github",
     }
 
     # Multi-tenant isolation: User B remains at defaults
@@ -146,6 +151,7 @@ def test_patch_account_preferences_persists_and_partial_merges(client_factory):
         "mode": "light",
         "font": "sans",
         "size": "md",
+        "storage_provider": "google_drive",
     }
 
 

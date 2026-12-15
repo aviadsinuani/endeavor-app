@@ -36,6 +36,7 @@ from ..schemas import (
     CalendarEventUpdate,
     CalendarStatusResponse,
 )
+from ..services.todo_service import resolve_local_day_utc_bounds
 
 logger = logging.getLogger("endeavor.routers.calendar")
 
@@ -180,14 +181,20 @@ def calendar_auth_callback(
 def list_events(
     time_min: Optional[str] = Query(default=None),
     time_max: Optional[str] = Query(default=None),
+    date: Optional[str] = Query(default=None, description="Optional local date YYYY-MM-DD"),
     max_results: int = Query(default=250, ge=1, le=2500),
     current_user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
 ) -> list[CalendarEventRead]:
     user_id = require_user_id(current_user)
     now = datetime.now(timezone.utc)
-    resolved_min = time_min or (now - timedelta(days=31)).isoformat()
-    resolved_max = time_max or (now + timedelta(days=62)).isoformat()
+    if date and not time_min and not time_max:
+        start_utc, end_utc = resolve_local_day_utc_bounds(date, current_user.timezone)
+        resolved_min = start_utc.isoformat()
+        resolved_max = end_utc.isoformat()
+    else:
+        resolved_min = time_min or (now - timedelta(days=31)).isoformat()
+        resolved_max = time_max or (now + timedelta(days=62)).isoformat()
 
     service = get_calendar_service(session, user_id)
     collected: list[dict[str, Any]] = []
@@ -215,7 +222,15 @@ def list_events(
         if not page_token:
             break
 
-    return [CalendarEventRead(**format_google_event(item)) for item in collected]
+    events = [CalendarEventRead(**format_google_event(item)) for item in collected]
+    if date and not time_min and not time_max:
+        # Exclude adjacent-day all-day events that leak in due to timezone offset
+        events = [
+            ev
+            for ev in events
+            if not ev.all_day or (ev.start <= date < ev.end)
+        ]
+    return events
 
 
 @router.post(

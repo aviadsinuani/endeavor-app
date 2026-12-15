@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { format, parseISO } from "date-fns";
 import type { JournalEntry } from "../../../lib/journalDb";
-import type { JournalPreferences, JournalStatus } from "../../../types";
+import type { JournalPreferences } from "../../../types";
 
 export type JournalViewTab = "day" | "stream" | "deck";
 export type JournalWriteMode = "append" | "edit";
@@ -36,7 +36,9 @@ export interface JournalShellProps {
   currentSections: JournalSection[];
   wordCount: number;
   dirtyCount: number;
-  syncStatus: JournalStatus | undefined;
+  isStorageConnected: boolean;
+  storageProviderLabel: string;
+  initialSyncing: boolean;
   syncing: boolean;
   justSynced: boolean;
   writeMode: JournalWriteMode;
@@ -51,6 +53,7 @@ export interface JournalShellProps {
   datePickerOpen: boolean;
   syncBannerSlot: ReactNode;
   datePickerSlot: ReactNode;
+  dayActivitySlot?: ReactNode;
   onOpenAppearance: () => void;
   onToggleMode: () => void;
   onToggleFocus: () => void;

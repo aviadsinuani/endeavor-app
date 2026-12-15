@@ -54,7 +54,7 @@ class TodoNodeCreate(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
     parent_id: Optional[int] = None
-    title: str = Field(min_length=1, max_length=255)
+    title: str = Field(min_length=1, max_length=1000)
     is_list: bool = False
     is_completed: bool = False
     due_date: Optional[date] = None
@@ -65,7 +65,7 @@ class TodoNodeUpdate(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
     parent_id: Optional[int] = None
-    title: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    title: Optional[str] = Field(default=None, min_length=1, max_length=1000)
     is_completed: Optional[bool] = None
     due_date: Optional[date] = None
     position: Optional[int] = None
@@ -81,10 +81,32 @@ class TodoNodeRead(BaseModel):
     is_completed: bool
     due_date: Optional[date]
     position: int
+    created_at: datetime
+    completed_at: Optional[datetime] = None
     total_tasks: int = 0
     completed_tasks: int = 0
     child_count: int = 0
     completion_percent: int = 0
+
+
+class TodoReorderRequest(BaseModel):
+    parent_id: Optional[int] = None
+    ordered_ids: list[int] = Field(min_length=1)
+
+
+class TodoActivityItem(BaseModel):
+    id: int
+    title: str
+    list_path: list[str] = Field(default_factory=list)
+    is_completed: bool
+    created_at: datetime
+    completed_at: Optional[datetime] = None
+
+
+class TodoActivityResponse(BaseModel):
+    date: str
+    created: list[TodoActivityItem] = Field(default_factory=list)
+    completed: list[TodoActivityItem] = Field(default_factory=list)
 
 
 class BreadcrumbItem(BaseModel):
@@ -193,12 +215,44 @@ class JournalTokenResponse(BaseModel):
     account_email: Optional[str] = None
 
 
+class GitHubStatusResponse(BaseModel):
+    configured: bool = True
+    authenticated: bool
+    owner: Optional[str] = None
+    repo: Optional[str] = None
+    branch: str = "main"
+    account_login: Optional[str] = None
+    message: str
+
+
+class GitHubConnectRequest(BaseModel):
+    token: str = Field(min_length=10, max_length=512)
+    owner: Optional[
+        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+    ] = None
+    repo: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)
+    ] = "endeavor-journal"
+    branch: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)
+    ] = "main"
+
+
+class GitHubTokenResponse(BaseModel):
+    access_token: str
+    owner: str
+    repo: str
+    branch: str
+    account_login: Optional[str] = None
+
+
 # --- Journal Preferences & Auth/Account Schemas ---
 
 JournalTheme = Literal["default", "roselle", "sefirah", "quill", "nighthawk"]
 JournalMode = Literal["light", "dark"]
 JournalFont = Literal["sans", "serif"]
 JournalSize = Literal["sm", "md", "lg"]
+JournalStorageProvider = Literal["google_drive", "github"]
 
 
 class JournalPreferences(BaseModel):
@@ -206,6 +260,7 @@ class JournalPreferences(BaseModel):
     mode: JournalMode = "light"
     font: JournalFont = "sans"
     size: JournalSize = "md"
+    storage_provider: JournalStorageProvider = "google_drive"
 
 
 class JournalPreferencesUpdate(BaseModel):
@@ -213,6 +268,7 @@ class JournalPreferencesUpdate(BaseModel):
     mode: Optional[JournalMode] = None
     font: Optional[JournalFont] = None
     size: Optional[JournalSize] = None
+    storage_provider: Optional[JournalStorageProvider] = None
 
 
 def resolve_journal_prefs(raw: Any) -> JournalPreferences:

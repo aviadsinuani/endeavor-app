@@ -1,18 +1,11 @@
-import {
-  Calendar as CalendarIcon,
-  ChevronLeft,
-  ChevronRight,
-  Download,
-  Maximize2,
-  Minimize2,
-  Moon,
-  RefreshCw,
-  Sun,
-} from "lucide-react";
+import "../../../styles/theme-roselle.css";
+import { Download, Maximize2, Moon, RefreshCw, Sun } from "lucide-react";
 import { CrimsonStar } from "../../ui/CrimsonStar";
 import { JournalMarkdownPreview } from "../JournalMarkdownPreview";
 import { JournalCardDeck } from "../shared/JournalCardDeck";
+import { JournalDayStrip } from "../shared/JournalDayStrip";
 import { JournalEditorPane } from "../shared/JournalEditorPane";
+import { JournalFocusBar } from "../shared/JournalFocusBar";
 import { JournalStreamList } from "../shared/JournalStreamList";
 import { getReadingClasses, type JournalShellProps } from "./types";
 
@@ -30,7 +23,9 @@ export default function RoselleShell(props: JournalShellProps) {
     currentSections,
     wordCount,
     dirtyCount,
-    syncStatus,
+    isStorageConnected,
+    storageProviderLabel,
+    initialSyncing,
     syncing,
     writeMode,
     editorView,
@@ -42,6 +37,7 @@ export default function RoselleShell(props: JournalShellProps) {
     onlyBookmarked,
     syncBannerSlot,
     datePickerSlot,
+    dayActivitySlot,
     onOpenAppearance,
     onToggleMode,
     onToggleFocus,
@@ -66,7 +62,7 @@ export default function RoselleShell(props: JournalShellProps) {
 
   const light = prefs.mode === "light";
   const readCls = getReadingClasses(prefs);
-  const isConnected = Boolean(syncStatus?.authenticated);
+  const isConnected = isStorageConnected;
   const hasContent = Boolean(currentEntry?.content.trim() || draftContent.trim());
 
   const txtMain = light ? "text-[#281b11]" : "text-[#efe3cc]";
@@ -112,26 +108,14 @@ export default function RoselleShell(props: JournalShellProps) {
       </svg>
 
       {focusMode ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-[#c8a96e]">
-          <span>Focus Mode · {selectedDateFull}</span>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={onOpenAppearance}
-              className="min-h-11 rounded-full border border-[#c8a96e]/35 px-3.5 py-1.5 font-serif text-[#f0e3c8]"
-            >
-              Aa / Style
-            </button>
-            <button
-              type="button"
-              onClick={onToggleFocus}
-              className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-[#c8a96e]/35 px-3.5 py-1.5 text-[#f0e3c8]"
-            >
-              <Minimize2 className="h-3.5 w-3.5" />
-              Exit Focus
-            </button>
-          </div>
-        </div>
+        <JournalFocusBar
+          label={`Focus Mode · ${selectedDateFull}`}
+          containerClassName="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-[#c8a96e]"
+          appearanceButtonClassName="min-h-11 rounded-full border border-[#c8a96e]/35 px-3.5 py-1.5 font-serif text-[#f0e3c8]"
+          exitButtonClassName="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-[#c8a96e]/35 px-3.5 py-1.5 text-[#f0e3c8]"
+          onOpenAppearance={onOpenAppearance}
+          onExitFocus={onToggleFocus}
+        />
       ) : (
         <div className="space-y-3 rounded-2xl border border-[#b9975c]/40 bg-[#18110c]/90 px-4 py-3.5 text-[#f0e3c8]">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -176,9 +160,9 @@ export default function RoselleShell(props: JournalShellProps) {
                   disabled={syncing}
                   className="roselle-wax-seal font-mystic inline-flex min-h-11 items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold"
                 >
-                  <RefreshCw className={`h-3 w-3 ${syncing ? "animate-spin" : ""}`} />
+                  <RefreshCw className={`h-3 w-3 ${syncing || initialSyncing ? "animate-spin" : ""}`} />
                   <span>
-                    {syncing
+                    {syncing || initialSyncing
                       ? "Sealing..."
                       : dirtyCount > 0
                         ? `Seal (${dirtyCount})`
@@ -200,98 +184,71 @@ export default function RoselleShell(props: JournalShellProps) {
 
           {syncBannerSlot}
 
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => onStepDate(-1)}
-              aria-label="Previous day"
-              className="flex h-11 w-10 shrink-0 items-center justify-center rounded-xl border border-[#c8a96e]/25 text-[#c8a96e]"
-            >
-              <ChevronLeft className="h-4 w-4" />
-            </button>
-
-            <div className="relative flex flex-1 items-center justify-between gap-1 overflow-x-auto pb-0.5">
+          <JournalDayStrip
+            selectedDate={selectedDate}
+            todayDate={todayDate}
+            recentDays={recentDays}
+            trackClassName="relative flex flex-1 items-center justify-between gap-1 overflow-x-auto pb-0.5"
+            trackOverlay={
               <div className="pointer-events-none absolute inset-x-4 top-[17px] h-px bg-gradient-to-r from-transparent via-[#c8a96e]/40 to-transparent" />
-              {recentDays.map((day) => {
-                const sel = day.date === selectedDate && viewTab === "day";
-                return (
-                  <button
-                    key={day.date}
-                    type="button"
-                    onClick={() => {
-                      onSelectDate(day.date);
-                      onSelectViewTab("day");
-                    }}
-                    className={`relative z-10 flex min-h-11 shrink-0 flex-col items-center gap-1 rounded-xl px-2 py-1 ${
-                      sel ? "bg-white/10" : "hover:bg-white/5"
+            }
+            stepButtonClassName="flex h-11 w-10 shrink-0 items-center justify-center rounded-xl border border-[#c8a96e]/25 text-[#c8a96e]"
+            calendarButtonClassName="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-[#c8a96e]/30 text-[#c8a96e]"
+            todayButtonClassName="hidden min-h-11 shrink-0 items-center rounded-xl border border-[#c8a96e]/30 px-3 text-xs text-[#c8a96e] sm:inline-flex"
+            onStepDate={onStepDate}
+            onToggleDatePicker={onToggleDatePicker}
+            onJumpToday={() => {
+              onSelectDate(todayDate);
+              onSelectViewTab("day");
+            }}
+            renderDay={(day) => {
+              const sel = day.date === selectedDate && viewTab === "day";
+              return (
+                <button
+                  key={day.date}
+                  type="button"
+                  onClick={() => {
+                    onSelectDate(day.date);
+                    onSelectViewTab("day");
+                  }}
+                  className={`relative z-10 flex min-h-11 shrink-0 flex-col items-center gap-1 rounded-xl px-2 py-1 ${
+                    sel ? "bg-white/10" : "hover:bg-white/5"
+                  }`}
+                >
+                  <span
+                    className={`flex h-6 w-6 items-center justify-center rounded-full ${
+                      sel
+                        ? "bg-[#e63946]/25 ring-1 ring-[#e63946]/65"
+                        : day.bookmarked
+                          ? "bg-[#c8a96e]/25 ring-1 ring-[#c8a96e]/60"
+                          : day.hasEntry
+                            ? "bg-white/5"
+                            : "bg-[#0e0a07]"
                     }`}
                   >
-                    <span
-                      className={`flex h-6 w-6 items-center justify-center rounded-full ${
-                        sel
-                          ? "bg-[#e63946]/25 ring-1 ring-[#e63946]/65"
-                          : day.bookmarked
-                            ? "bg-[#c8a96e]/25 ring-1 ring-[#c8a96e]/60"
-                            : day.hasEntry
-                              ? "bg-white/5"
-                              : "bg-[#0e0a07]"
-                      }`}
-                    >
-                      {sel ? (
-                        <CrimsonStar size={12} pulse />
-                      ) : day.hasEntry ? (
-                        <span className="h-2 w-2 rounded-full bg-[#c8a96e]" />
-                      ) : (
-                        <span className="h-1.5 w-1.5 rounded-full bg-[#5a4a3a]" />
-                      )}
-                    </span>
-                    <span
-                      className={`text-[11px] tabular-nums ${
-                        sel
-                          ? "font-semibold text-[#f4efe6]"
-                          : day.hasEntry
-                            ? "text-[#d5c5ab]"
-                            : "text-[#8e7b64]"
-                      }`}
-                    >
-                      {day.shortLabel}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-
-            <button
-              type="button"
-              onClick={() => onStepDate(1)}
-              aria-label="Next day"
-              className="flex h-11 w-10 shrink-0 items-center justify-center rounded-xl border border-[#c8a96e]/25 text-[#c8a96e]"
-            >
-              <ChevronRight className="h-4 w-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={onToggleDatePicker}
-              aria-label="Open calendar date picker"
-              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-[#c8a96e]/30 text-[#c8a96e]"
-            >
-              <CalendarIcon className="h-4 w-4" />
-            </button>
-
-            {selectedDate !== todayDate && (
-              <button
-                type="button"
-                onClick={() => {
-                  onSelectDate(todayDate);
-                  onSelectViewTab("day");
-                }}
-                className="hidden min-h-11 shrink-0 items-center rounded-xl border border-[#c8a96e]/30 px-3 text-xs text-[#c8a96e] sm:inline-flex"
-              >
-                Today
-              </button>
-            )}
-          </div>
+                    {sel ? (
+                      <CrimsonStar size={12} pulse />
+                    ) : day.hasEntry ? (
+                      <span className="h-2 w-2 rounded-full bg-[#c8a96e]" />
+                    ) : (
+                      <span className="h-1.5 w-1.5 rounded-full bg-[#5a4a3a]" />
+                    )}
+                  </span>
+                  <span
+                    className={`text-[11px] tabular-nums ${
+                      sel
+                        ? "font-semibold text-[#f4efe6]"
+                        : day.hasEntry
+                          ? "text-[#d5c5ab]"
+                          : "text-[#8e7b64]"
+                    }`}
+                  >
+                    {day.shortLabel}
+                  </span>
+                </button>
+              );
+            }}
+          />
 
           {datePickerSlot}
 
@@ -505,6 +462,8 @@ export default function RoselleShell(props: JournalShellProps) {
                   </div>
                 </div>
 
+                {dayActivitySlot}
+
                 {writeMode === "append" && (
                   <div className="space-y-5">
                     {currentSections.length > 0 ? (
@@ -525,7 +484,9 @@ export default function RoselleShell(props: JournalShellProps) {
                       ))
                     ) : (
                       <div className={`py-6 text-center text-sm ${txtMuted}`}>
-                        Blank goatskin folio. Inscribe your first line below.
+                        {initialSyncing
+                          ? `Summoning folios from ${storageProviderLabel}...`
+                          : "Blank goatskin folio. Inscribe your first line below."}
                       </div>
                     )}
                   </div>

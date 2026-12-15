@@ -3,7 +3,7 @@ import { useMutation } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Download, ShieldAlert, Trash2 } from "lucide-react";
 import { accountApi } from "../../api";
-import { clearDriveAccessToken } from "../../lib/googleDriveJournal";
+import { clearAllJournalTokens } from "../../lib/journalTokenCache";
 import { clearUserJournalData } from "../../lib/journalDb";
 
 interface DangerZoneCardProps {
@@ -28,7 +28,7 @@ export function DangerZoneCard({
   const deleteMutation = useMutation({
     mutationFn: () => accountApi.deleteAccount(deletePassword),
     onSuccess: async () => {
-      clearDriveAccessToken();
+      clearAllJournalTokens();
       try {
         await clearUserJournalData(userId);
         window.localStorage.removeItem(`endeavor:journal_prefs:${userId}`);

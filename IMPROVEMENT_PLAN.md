@@ -590,5 +590,158 @@ Goal: Strip remaining dead code, reduce bundle bloat, and replace hand-rolled ut
 - [x] Backend: run `pytest -v` (all existing + new shared-client revoke tests pass, zero Alembic `path_separator` warnings).
 - [x] Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors; report the new chunk sizes in `frontend/dist/assets/` (comparing against the previous `630.8 KB` `JournalMarkdownToolbar` chunk) and verify Workbox precache manifest no longer includes KaTeX fonts or the lazy preview chunk.
 
+---
+
+## Phase 12: Task Ergonomics, Multi-Device Journal Sync Fix, GitHub Journal Storage & Live Tasks/Calendar Journal Context
+
+> **Goal:** Make daily task management effortless (drag-and-drop reordering, completed tasks at bottom, full multi-line task descriptions, collapsible Add composer), fix multi-device Google Drive journal syncing, add a private GitHub repository storage option for the Journal, and connect live Tasks & Calendar activity into each Journal day (automatically excluding deleted items).
+
+### 12.1 Backend: Task Timestamps, Reorder Endpoint & Longer Task Descriptions
+- [x] **Schema & Migration (`backend/app/models.py`, `backend/app/schemas.py`, `backend/alembic/versions/0006_todo_activity_and_long_titles.py`):**
+  - Add timezone-aware UTC `created_at` (non-null, defaulting to UTC now) and nullable `completed_at` (`DateTime(timezone=True)`) columns to `TodoNode`.
+  - Raise `TodoNode.title` limit from `255` to `1000` characters (`String(1000)` / `max_length=1000`) so multi-line task descriptions are never truncated.
+  - Create batch-safe Alembic migration `0006_todo_activity_and_long_titles.py` (works on SQLite and PostgreSQL; backfills existing rows' `created_at` safely).
+- [x] **Auto-Sort Finished Tasks, Timestamp Tracking & Batch Reorder (`backend/app/routers/todos.py`, `backend/app/services/todo_service.py`):**
+  - In `update_todo`, set `node.completed_at = _utc_now()` when a task transitions to `is_completed=True` and clear `node.completed_at = None` when unchecked.
+  - Update sibling sorting in `build_tree_index` to `(0 if n.is_list else (2 if n.is_completed else 1), n.position, n.id or 0)` so unfinished tasks stay in custom dragged order at the top and finished tasks automatically sit at the bottom.
+  - Add `POST /api/todos/reorder` accepting `{ parent_id: Optional[int], ordered_ids: list[int] }`: validate every ID belongs to `current_user` and shares `parent_id`, then update `position = 0, 1, 2, ...` atomically.
+  - Add `GET /api/todos/activity?date=YYYY-MM-DD`: using `current_user.timezone` (`zoneinfo.ZoneInfo` with UTC fallback), convert local day `[00:00, 24:00)` to UTC bounds and return `{ date, created: [...], completed: [...] }` of non-list `TodoNode` items (each with `id`, `title`, `list_path`, `is_completed`, `created_at`, `completed_at`). Deleted tasks are hard-deleted from `TodoNode` so they never appear.
+
+### 12.2 Frontend: Task UX Upgrades (Drag-and-Drop, Auto-Bottom, Multi-Line, Collapsible Composer)
+- [x] **Multi-Line Task Descriptions (`frontend/src/components/todos/TodoTaskRow.tsx`, `TodoListCard.tsx`, `TodoPanel.tsx`):**
+  - Remove `truncate` on task text in `TodoTaskRow.tsx`; render with `whitespace-pre-wrap break-words leading-snug` and `items-start` row alignment so the full task description is always visible across multiple rows.
+  - Use an auto-growing multi-line `<textarea>` when editing/creating tasks (`Enter` submits, `Shift+Enter` inserts newline on desktop; wraps naturally on mobile).
+  - Replace single-line `truncate` on `TodoListCard.tsx` and `TodoPanel.tsx` header titles with `line-clamp-2 break-words`.
+- [x] **Automatically Move Finished Tasks to Bottom (`frontend/src/components/TodoPanel.tsx`):**
+  - Partition/sort tasks by `(is_completed ASC, position ASC, id ASC)` including inside `toggleMutation`'s optimistic update so checking a task moves it to the bottom immediately and unchecking brings it back to active tasks.
+- [x] **Touch + Desktop Drag-and-Drop Reordering (`frontend/src/components/TodoPanel.tsx`, `TodoTaskRow.tsx`, `TodoListCard.tsx`):**
+  - Install `@dnd-kit/core`, `@dnd-kit/sortable`, and `@dnd-kit/utilities`.
+  - Add an explicit `GripVertical` drag handle (`touch-action: none`, 44px mobile touch target) on active tasks and lists so vertical page scrolling on phones never accidentally triggers a drag.
+  - Restrict dragging within active (unfinished) tasks and within lists separately; optimistically reorder in TanStack Query cache and persist via `POST /api/todos/reorder` (rolling back on error).
+- [x] **Collapsible Add List / Task Composer (`frontend/src/components/todos/TodoComposer.tsx`, `TodoPanel.tsx`):**
+  - Hide the composer form by default behind a sleek `+ New List` (root) or `+ Add Task / Sub-list` button at the top of the list view.
+  - Clicking expands the composer inline with auto-focus and a `Cancel` / `Esc` collapse control (auto-collapsing cleanly or letting users close it in 1 tap).
+
+### 12.3 Multi-Device Journal Sync Bug Fix (Google Drive & GitHub)
+- [x] **Automatic Initial Pull on New Devices (`frontend/src/components/JournalPanel.tsx`, `frontend/src/lib/googleDriveJournal.ts`):**
+  - Automatically trigger a background sync when `JournalPanel` mounts and the user's active storage provider is authenticated (and on window/tab refocus after a ~2-minute cooldown), so logging into the same Endeavor account on a computer or second phone immediately pulls all remote `.md` entries into the new device's IndexedDB.
+  - Track `hasSyncedThisSession` / `initialSyncing` so a fresh device with 0 local entries shows `"Syncing from Google Drive..."` (or GitHub) instead of falsely displaying a green `"Synced"` pill on an empty page.
+  - In `googleDriveJournal.ts`, sort `ensureJournalFolder` queries by `createdTime asc` so all devices deterministically select the original folder, and scan across all matching `endeavor_role='journal_root'` folders in `listRemoteEntries` so no entry is ever stranded if duplicate folders existed.
+
+### 12.4 Optional GitHub Repository Storage for Journal
+- [x] **Backend GitHub Journal Credential Broker (`backend/app/github_journal.py`, `backend/app/routers/journal.py`, `backend/app/schemas.py`, `backend/app/config.py`):**
+  - Extend `JournalPreferences` (`User.journal_prefs`) with `storage_provider: Literal["google_drive", "github"] = "google_drive"`.
+  - Reuse the existing `oauthtoken` table under `provider = "github"` storing Fernet-encrypted `{ token, owner, repo, branch, account_login }` (zero new DB tables, zero diary text on server).
+  - Support connecting via **Fine-Grained GitHub Personal Access Token (scoped to a single private repo)** + `owner/repo` (default `endeavor-journal`) + `branch` (default `main`) right out of the box, AND optionally support GitHub OAuth App (`GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET`) when configured.
+  - Expose `/api/journal/github/status`, `POST /api/journal/github/connect` (validates token + repo access via GitHub API before saving encrypted), `DELETE /api/journal/github/auth` (disconnect; also called on `DELETE /api/account`), and `POST /api/journal/github/token` (`Cache-Control: no-store`, rate-limited, returns RAM-only `{ access_token, owner, repo, branch, account_login }`).
+- [x] **Direct Browser ↔ GitHub REST Sync Client (`frontend/src/lib/githubJournal.ts`, `frontend/src/lib/journalDb.ts`, `frontend/src/components/account/IntegrationsCard.tsx`, `JournalPanel.tsx`):**
+  - Read/write `journal/YYYY-MM-DD.md` directly from browser to `https://api.github.com/repos/{owner}/{repo}/contents/journal/YYYY-MM-DD.md` using UTF-8 base64 encoding, keeping the GitHub token strictly in RAM (cleared on logout/401).
+  - Store `githubSha` on `JournalEntry` in IndexedDB for clean conflict detection (on 409 SHA mismatch, fetch remote file and preserve both versions as a conflict copy — zero silent overwrites).
+  - Add a **Storage Provider** switcher (`Google Drive` | `GitHub`) + **GitHub (Journal)** connect card in `Account -> Integrations` and inline setup banner in `JournalPanel`.
+
+### 12.5 Connect Tasks & Calendar Entries to the Journal (Live Pending + Permanent Finished History)
+- [x] **Live Pending Day Activity (`frontend/src/components/journal/JournalDayActivity.tsx`, `JournalPanel.tsx`, theme shells):**
+  - Query `GET /api/todos/activity?date=${selectedDate}` and (when Google Calendar is connected) `GET /api/calendar/events?date=${selectedDate}` for the active journal date.
+  - Render a clean, collapsible **"Day Activity"** section inside the Journal Day Page (styled via semantic CSS tokens across all 5 themes) showing **only still-pending items**:
+    - Unfinished tasks created on `selectedDate` (with local creation time + list path) — deleted unfinished tasks automatically disappear.
+    - Upcoming / still-in-progress calendar events on `selectedDate` — deleted upcoming events automatically disappear.
+- [x] **Write Finished Tasks & Finished Calendar Events Directly into the `.md` Entry (`frontend/src/lib/journalActivityLog.ts`, `frontend/src/lib/journalDb.ts`, `TodoPanel.tsx`, `JournalPanel.tsx`):**
+  - Track deduplication keys (`loggedActivityIds?: string[]`, e.g., `task:<id>`, `cal:<eventId>`) in `JournalEntry` (persisted in IndexedDB + YAML frontmatter `logged_activity` so multi-device sync never logs the same item twice).
+  - **When a task is marked completed** in `TodoPanel.tsx`: automatically append a clean Markdown line into today's local journal entry (e.g., under a `## Activity Log` section: `- [x] HH:MM — <task title> *(List Name)*`), mark the entry `dirty: true` so it syncs to Drive/GitHub, and **never delete it** from the `.md` entry if the task is deleted later.
+  - **When a calendar event finishes** (timed event `end <= now`, or all-day event on a past date `date < todayDate`): when viewing/loading that journal date while Google Calendar is connected, automatically append any unlogged finished calendar events directly into that day's `.md` entry (e.g., `- 🗓️ HH:MM–HH:MM — <summary>` or `- 🗓️ All day — <summary>`), mark `dirty: true`, and keep it permanently even if deleted from Google Calendar later.
+  - Avoid showing already-logged finished items in the live pending Day Activity strip so nothing is visually duplicated.
+
+### 12.6 Phase 12 Verification & Doc Sync
+- [x] Backend: add tests in `backend/tests/test_todo_enhancements.py` and `backend/tests/test_github_journal.py` covering `POST /api/todos/reorder`, auto-sorting finished tasks to bottom, `created_at`/`completed_at` & `GET /api/todos/activity` timezone boundaries (and confirming deleted tasks are excluded), 1000-char titles, migration `0006`, and GitHub journal connect/token/disconnect/multi-tenant isolation. Run full `pytest -v`.
+- [x] Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors; verify drag-and-drop reordering on mouse & touch, completed tasks sinking to bottom, multi-line long tasks, collapsible composer, automatic multi-device Drive pull, GitHub storage sync, and live Tasks + Calendar activity in all 5 Journal themes.
+- [x] Update `AGENTS.md` (and `VISION.md` if anything shifts) per Rule #7.
+
+---
+
+## Phase 13: Phase 12 Review Fixes (Activity Log Crash, IndexedDB Races, GitHub Sync & Cleanup)
+
+> **Goal:** Fix the critical `TodoActivityItem.list_path` runtime crash, eliminate IndexedDB read-modify-write races and stale-closure reorder rollbacks, tighten GitHub sync error/401/422 handling and scaling, clean up duplicated PAT forms and unused OAuth scaffolding, and remove migration `0006` sqlite3 deprecation warnings.
+
+### 13.1 Critical: Fix `TodoActivityItem.list_path` Contract Mismatch & Unhandled Rejections
+- [x] **Align `TodoActivityItem.list_path` to `string[]` (`frontend/src/types.ts`, `frontend/src/lib/journalActivityLog.ts`, `frontend/src/components/journal/JournalDayActivity.tsx`):**
+  - Update `TodoActivityItem.list_path` in `frontend/src/types.ts` from `string` to `string[]` to match backend `schemas.TodoActivityItem.list_path: list[str]`.
+  - In `frontend/src/lib/journalActivityLog.ts` (`syncFinishedActivityToDayEntry`), convert `task.list_path` with `task.list_path.join(" / ")` before passing `listPath` to `formatTaskActivityLine` (avoiding `TypeError: text.replace is not a function`).
+  - In `frontend/src/components/journal/JournalDayActivity.tsx`, render the `·` separator and `<bdi>` list path only when `task.list_path.length > 0`, displaying `task.list_path.join(" / ")`.
+  - Add `.catch(...)` error handling (e.g. `console.error` / non-blocking toast) on `syncFinishedActivityToDayEntry(...)` in `frontend/src/components/JournalPanel.tsx` and `logCompletedTaskToJournal(...)` in `frontend/src/components/TodoPanel.tsx` so IndexedDB or activity-logging failures never surface as unhandled promise rejections.
+
+### 13.2 High: Concurrency, Cache Safety & GitHub Sync Error Handling
+- [x] **Serialize local IndexedDB entry updates per `(userId, date)` (`frontend/src/lib/journalDb.ts`, `frontend/src/lib/journalActivityLog.ts`, `frontend/src/components/JournalPanel.tsx`):**
+  - Add a per-key in-memory promise queue helper in `journalDb.ts` (e.g., `updateLocalEntry(userId, date, updater)`) so concurrent `logCompletedTaskToJournal`, `syncFinishedActivityToDayEntry`, and `persistEntry` calls cannot overwrite each other when tasks are checked off rapidly or while a debounced editor draft flushes.
+  - Inside `JournalPanel.tsx`'s `persistEntry`, use `updateLocalEntry` so background `loggedActivityIds`, `driveFileId`, `driveModifiedTime`, and `githubSha` written to IndexedDB since the last render are always preserved instead of reading stale React state from `entriesByDateRef`.
+- [x] **Fix GitHub `PUT` HTTP `422` conflict misclassification & redundant `401` retry (`frontend/src/lib/githubJournal.ts`):**
+  - In `putGitHubFile`, only return `{ conflict: true }` on HTTP `409`, or on HTTP `422` **only** when GitHub's error message explicitly indicates a `sha` mismatch / existing file conflict (e.g. mentions `"sha"` or `"already exists"`). Surface the actual GitHub `422` error message for branch/path/validation failures instead of falling through to a misleading `404` on `fetchRemoteGitHubFile`.
+  - In `githubFetch`, stop retrying HTTP `401` by re-calling `mintGitHubToken()` when the newly returned PAT is identical to the failing token (clear RAM cache and throw `GitHubReconnectRequiredError` immediately so a revoked PAT does not trigger a wasted second GitHub API call).
+- [x] **Fix stale-closure cache rollback on failed todo reorder (`frontend/src/components/TodoPanel.tsx`):**
+  - In `reorderMutation.onError`, restore `variables.previous` to `["todos", variables.targetParentId]` instead of the closed-over `queryKey`, preventing cache corruption if the user navigates to another list before a slow reorder fails.
+
+### 13.3 Medium & Low: UX Polish, Scaling, Frontmatter & Backend Hygiene
+- [x] **Deduplicate GitHub PAT form & hydrate existing repo/branch on reconnect (`frontend/src/components/journal/GitHubConnectForm.tsx`, `JournalSyncBanner.tsx`, `IntegrationsCard.tsx`):**
+  - Extract a shared `<GitHubConnectForm />` component used by both `JournalSyncBanner.tsx` and `IntegrationsCard.tsx`.
+  - Hydrate `owner`, `repo`, and `branch` from `githubStatus` whenever the form opens (fixing `JournalSyncBanner.tsx` showing default `"endeavor-journal"`/`"main"` on reconnect).
+  - Add `autoComplete="off"` and `spellCheck={false}` on the Fine-Grained PAT password input so browsers/password managers do not offer to autofill or save the PAT as the Endeavor account password.
+- [x] **Use Git Trees API for listing remote GitHub journal files (`frontend/src/lib/githubJournal.ts`):**
+  - Replace `/contents/journal` directory listing (capped at 1,000 files) with `GET /repos/{owner}/{repo}/git/trees/{branch}?recursive=1` filtered to `^journal/\d{4}-\d{2}-\d{2}\.md$` (handling `404`/`409` empty-repo responses cleanly) so long-running journals never silently truncate past 1,000 daily entries.
+- [x] **Robust inline array parsing in frontmatter (`frontend/src/lib/frontmatter.ts`):**
+  - For `[...]` inline YAML arrays (`tags`, `logged_activity`), attempt `JSON.parse(rawValue)` first and fall back to comma-splitting only for unquoted legacy values so items containing literal commas are never corrupted.
+- [x] **Reuse shared local journal preference helper (`frontend/src/hooks/useJournalPreferences.ts`, `frontend/src/components/account/IntegrationsCard.tsx`):**
+  - Export a small `patchLocalJournalPrefs(userId, patch)` helper from `useJournalPreferences.ts` and call it from `IntegrationsCard.tsx` instead of duplicating `localStorage` read/merge/write logic.
+- [x] **Backend migration & config cleanup (`backend/alembic/versions/0006_todo_activity_and_long_titles.py`, `backend/app/config.py`, `backend/app/github_journal.py`, `backend/.env.example`):**
+  - In migration `0006`, bind `now.isoformat()` (or a typed `sa.table(...)` update) for the `created_at` backfill to eliminate Python 3.12+ sqlite3 datetime adapter deprecation warnings in `pytest`, and guard `downgrade()` against titles longer than 255 characters on PostgreSQL (e.g., truncate `SUBSTR(title, 1, 255)` before shrinking the column).
+  - Remove unused GitHub OAuth scaffolding (`github_client_id`, `github_client_secret`, `github_redirect_uri`, `oauth_available`, `auth_start_url`) until a real GitHub OAuth flow is implemented, keeping the backend lean and aligned with `frontend/src/types.ts`.
+
+### 13.4 Phase 13 Verification
+- [x] Backend: run `pytest -v` — all tests pass with **zero** sqlite3 datetime adapter deprecation warnings from `0005`/`0006` migrations (also check `0005` if it emits the same warning).
+- [x] Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors; verify completing a task in a nested list logs cleanly into the day's `.md` entry without crashing, pending tasks display `Work / Q4` properly (and no dangling `·` for root tasks), rapid task completions don't clobber each other, and reconnecting GitHub from the banner pre-fills the saved repo/branch.
+
+---
+
+## Phase 14: Bundle Slimming, CSS Splitting, Conditional Markdown Engines & Dead-Code Cleanup
+
+> **Goal:** Slash initial JS (`586 KB` → ~`250–300 KB`), initial CSS (`109 KB` → ~`55–65 KB`), and typical Journal Markdown Preview weight (`637 KB` → ~`150–170 KB`) while trimming ~700–900 lines of dead/duplicated UI code — with zero features removed and zero visual regressions.
+
+### 14.1 Route/Tab Code-Splitting & Main Entry Slimming
+- [x] **Lazy-load top-level panels in `frontend/src/App.tsx`:**
+  - Convert `TodoPanel`, `CalendarPanel`, `JournalPanel`, `AccountPanel`, and `LoginScreen` to `React.lazy()` wrapped in a lightweight `<Suspense>` fallback (`CrimsonStar` loading card), so the unauthenticated login screen and each active tab only load the JS they actually need.
+- [x] **Decouple RAM token clearing from `App.tsx` (`frontend/src/lib/journalTokenCache.ts`, `googleDriveJournal.ts`, `githubJournal.ts`, `App.tsx`):**
+  - Move the tiny RAM-only token clear/reset hooks (or dispatch a `JOURNAL_TOKENS_CLEAR_EVENT` `CustomEvent` / tiny 20-line `journalTokenCache.ts` module) out of `googleDriveJournal.ts` and `githubJournal.ts` so `App.tsx` never statically pulls the 1,000+ lines of Drive & GitHub sync engines into the main entry bundle.
+- [x] **Drop `date-fns` from `TodoTaskRow.tsx` (`frontend/src/components/todos/TodoTaskRow.tsx`):**
+  - Replace the 3-line `formatDueDate` (`parseISO`/`isValid`/`format`) with native `Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" })` parsing `YYYY-MM-DD` safely, keeping `date-fns` and `@date-fns/tz` 100% out of the main & Tasks chunks.
+  - Also pass `targetKey: queryKey` through `toggleMutation.onMutate` context in `frontend/src/components/TodoPanel.tsx` so `toggleMutation.onError` rolls back against `context.targetKey` instead of a stale closure.
+
+### 14.2 Split `journal-themes.css` & `react-day-picker/style.css` Out of `index.css`
+- [x] **Move `react-day-picker/style.css` out of `frontend/src/index.css`:**
+  - Remove `@import "react-day-picker/style.css";` from `index.css` and import it inside `CalendarPanel.tsx` and `JournalPanel.tsx` (so it only loads with Calendar or Journal).
+- [x] **Split `frontend/src/styles/journal-themes.css` (1,201 lines) along its existing section boundaries:**
+  - `frontend/src/styles/journal-base.css`: shared theme chrome & shell base styles → imported by lazy `JournalPanel.tsx`.
+  - `frontend/src/styles/journal-markdown.css`: Markdown prose, lists, tables, frontmatter, TOC, details, footnotes, KaTeX, and Highlight.js token contrast rules → imported only by lazy `JournalMarkdownPreviewImpl.tsx`.
+  - Per-theme CSS files (`theme-default.css`, `theme-roselle.css`, `theme-sefirah.css`, `theme-quill.css`, `theme-nighthawk.css`) → imported inside each respective lazy shell (`DefaultShell.tsx`, `RoselleShell.tsx`, `SefirahShell.tsx`, `QuillNotebookShell.tsx`, `NighthawkShell.tsx`), and delete the monolithic `journal-themes.css` + remove its `@import` from `index.css`.
+  - Keep every CSS rule/selector/token 100% identical so all 5 themes look unchanged in light & dark mode.
+
+### 14.3 Deduplicate KaTeX & Make KaTeX + Syntax Highlighting Conditional
+- [x] **Deduplicate `katex` in `frontend/package.json` & `package-lock.json`:**
+  - Pin `"katex": "^0.16.21"` in `frontend/package.json` (matching `rehype-katex@7`'s peer/dependency range `^0.16.0`) and run `npm install` so `node_modules` has one single deduplicated KaTeX version (eliminating the duplicate 4.1 MB nested copy and CSS/JS version mismatch).
+- [x] **Conditionally load KaTeX and a curated Highlight.js subset (`frontend/src/components/journal/JournalMarkdownPreviewImpl.tsx`, `frontend/vite.config.ts`):**
+  - Check whether the prepared Markdown body actually contains math delimiters (`\$`, `\\(`, `\\[`) before dynamically importing `remark-math`, `rehype-katex`, and `katex/dist/katex.min.css` (split into a dedicated `journal-markdown-math-*` chunk).
+  - Check whether the body actually contains fenced code blocks (```` ``` ```` or `~~~`) before dynamically importing `rehype-highlight` configured with a curated ~12-language subset (`javascript`, `typescript`, `python`, `bash`, `json`, `css`, `xml`, `sql`, `yaml`, `markdown`, `diff`, `plaintext` via `highlight.js/lib/languages/*`, split into a dedicated `journal-markdown-highlight-*` chunk) instead of all 37 `lowlight/common` languages.
+  - Ensure plain Markdown previews render immediately with zero extra network waterfall for math/code, and entries with math or code seamlessly upgrade once the on-demand chunk resolves (still strictly no `rehype-raw` / no `dangerouslySetInnerHTML`).
+- [x] **Update Workbox PWA precache & runtime caching (`frontend/vite.config.ts`):**
+  - Exclude the new on-demand chunks (`**/journal-markdown-math-*.{js,css}`, `**/journal-markdown-highlight-*.{js,css}`, and per-theme CSS `**/journal-theme-*.css`) from Workbox `globPatterns` via `globIgnores`, and cover them with `CacheFirst` `runtimeCaching` rules (preserving offline support for whichever theme/features the user actually uses).
+
+### 14.4 Dead Code Removal & Theme Shell Slimming
+- [x] **Remove dead `!bannerOnly` code from `frontend/src/components/journal/JournalSyncBanner.tsx`:**
+  - `JournalSyncBanner` is only ever rendered with `bannerOnly={true}` in `JournalPanel.tsx`. Remove the dead `!bannerOnly` action bar (~75 lines) and its unused props (`dirtyCount`, `hasCurrentEntry`, `syncing`, `onSync`, `onDownload`, `bannerOnly`), updating `JournalPanel.tsx` accordingly.
+- [x] **Deduplicate repeated chrome across the 5 theme shells (`frontend/src/components/journal/shared/`, `frontend/src/components/journal/themes/`):**
+  - Extract shared `JournalFocusBar` and `JournalDayStrip` helpers (configurable via theme class/label props) where identical wiring is duplicated across `DefaultShell`, `RoselleShell`, `SefirahShell`, `QuillNotebookShell`, and `NighthawkShell`, trimming ~600+ lines of repetitive JSX without altering any theme's unique visual aesthetic.
+
+### 14.5 Phase 14 Verification
+- [x] Backend: run `pytest -v` (ensure nothing regressed; 23 passed).
+- [x] Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors; report exact before-vs-after sizes for `index-*.js`, `index-*.css`, `journal-markdown-preview-*.js`, `journal-markdown-math-*.js`, `journal-markdown-highlight-*.js`, and Workbox precache total KiB, and confirm `node_modules/rehype-katex/node_modules/katex` no longer exists.
+- [x] Smoke-verify Login, Tasks (including drag-and-drop & due date display), Calendar, Account, and all 5 Journal themes (light/dark, Write/Preview with plain text, fenced code block, and LaTeX math).
+
 ### Future Polish Backlog
 - [ ] **Iterative Journal Design Improvements:** Ongoing visual refinement of all 5 journal styles (material realism, mobile touch ergonomics, animation polish, contrast tuning, and potential future themes) as daily usage highlights improvements.

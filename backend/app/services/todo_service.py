@@ -1,11 +1,42 @@
 from collections import defaultdict
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import HTTPException, status
 from sqlmodel import Session, select
 
 from ..models import TodoNode
 from ..schemas import BreadcrumbItem, TodoNodeRead
+
+
+def ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def resolve_local_day_utc_bounds(
+    date_str: str, tz_name: Optional[str]
+) -> tuple[datetime, datetime]:
+    """Convert a local YYYY-MM-DD date in the user's timezone to UTC [start, end) bounds."""
+    try:
+        target_day = date.fromisoformat(date_str)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="date must be a valid YYYY-MM-DD value",
+        ) from exc
+
+    tz: timezone | ZoneInfo
+    try:
+        tz = ZoneInfo(tz_name or "UTC")
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        tz = timezone.utc
+
+    local_start = datetime.combine(target_day, time.min, tzinfo=tz)
+    local_end = datetime.combine(target_day + timedelta(days=1), time.min, tzinfo=tz)
+    return local_start.astimezone(timezone.utc), local_end.astimezone(timezone.utc)
 
 
 def require_node_id(node: TodoNode) -> int:
@@ -33,8 +64,15 @@ def build_tree_index(
             by_id[node.id] = node
         children_map[node.parent_id].append(node)
 
+    # Lists first, then unfinished tasks in custom position order, then finished tasks at bottom
     for siblings in children_map.values():
-        siblings.sort(key=lambda n: (n.position, n.id or 0))
+        siblings.sort(
+            key=lambda n: (
+                0 if n.is_list else (2 if n.is_completed else 1),
+                n.position,
+                n.id or 0,
+            )
+        )
     return by_id, children_map
 
 
@@ -88,6 +126,8 @@ def serialize_node(
         is_completed=node.is_completed,
         due_date=node.due_date,
         position=node.position,
+        created_at=ensure_utc(node.created_at),
+        completed_at=ensure_utc(node.completed_at) if node.completed_at else None,
         total_tasks=total,
         completed_tasks=completed,
         child_count=len(direct_children),
@@ -107,6 +147,14 @@ def build_breadcrumbs(
         cursor = by_id.get(cursor.parent_id) if cursor.parent_id is not None else None
     crumbs.reverse()
     return crumbs
+
+
+def build_list_path(node: TodoNode, by_id: dict[int, TodoNode]) -> list[str]:
+    """Return ancestor list names from top-level list down to the task's direct parent."""
+    if node.parent_id is None:
+        return []
+    parent = by_id.get(node.parent_id)
+    return [crumb.title for crumb in build_breadcrumbs(parent, by_id)]
 
 
 def is_descendant(
@@ -137,6 +185,12 @@ def build_export_tree(nodes: list[TodoNode]) -> list[dict[str, Any]]:
                 "is_completed": item.is_completed,
                 "due_date": item.due_date.isoformat() if item.due_date else None,
                 "position": item.position,
+                "created_at": ensure_utc(item.created_at).isoformat(),
+                "completed_at": (
+                    ensure_utc(item.completed_at).isoformat()
+                    if item.completed_at
+                    else None
+                ),
             }
             if item.is_list:
                 entry["children"] = _build_subtree(item.id)
