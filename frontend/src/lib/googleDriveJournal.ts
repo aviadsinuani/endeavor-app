@@ -40,6 +40,13 @@ export interface JournalSyncResult {
   totalEntries: number;
 }
 
+export interface JournalSyncOptions {
+  /** Which dirty local dates to upload: "all" (default), "none" (pull-only), or explicit YYYY-MM-DD array. */
+  uploadDates?: string[] | "all" | "none";
+  /** Whether to pull missing or newer remote entries (default: true). */
+  pullRemote?: boolean;
+}
+
 export class DriveReconnectRequiredError extends Error {
   constructor(
     message = "Google Drive session expired. Reconnect Google Drive to sync your journal."
@@ -430,8 +437,28 @@ export async function uploadEntryToDrive(
 }
 
 export async function syncJournalWithDrive(
-  userId: number
+  userId: number,
+  options: JournalSyncOptions = {}
 ): Promise<JournalSyncResult> {
+  const uploadDates = options.uploadDates ?? "all";
+  const pullRemote = options.pullRemote ?? true;
+  const allowedUploadDates = Array.isArray(uploadDates)
+    ? new Set(uploadDates)
+    : null;
+  const nothingToUpload =
+    uploadDates === "none" ||
+    (allowedUploadDates !== null && allowedUploadDates.size === 0);
+
+  if (!pullRemote && nothingToUpload) {
+    const localEntries = await listLocalEntries(userId);
+    return {
+      uploaded: 0,
+      downloaded: 0,
+      conflicts: 0,
+      totalEntries: localEntries.length,
+    };
+  }
+
   const [localEntries, remoteEntries] = await Promise.all([
     listLocalEntries(userId),
     listRemoteEntries(userId),
@@ -452,120 +479,125 @@ export async function syncJournalWithDrive(
   let downloaded = 0;
   let conflicts = 0;
 
-  // 1. Push all locally dirty entries with conflict detection & mid-sync edit protection
-  for (const local of localEntries) {
-    if (!local.dirty) continue;
-    const remoteMatch = remoteByDate.get(local.date);
+  // 1. Push only selected dirty local entries (strictly skipped when uploadDates === "none")
+  if (uploadDates !== "none") {
+    for (const local of localEntries) {
+      if (!local.dirty) continue;
+      if (allowedUploadDates && !allowedUploadDates.has(local.date)) continue;
+      const remoteMatch = remoteByDate.get(local.date);
 
-    let entryToUpload: JournalEntry =
-      !local.driveFileId && remoteMatch
-        ? { ...local, driveFileId: remoteMatch.id }
-        : local;
+      let entryToUpload: JournalEntry =
+        !local.driveFileId && remoteMatch
+          ? { ...local, driveFileId: remoteMatch.id }
+          : local;
 
-    // Detect remote edits made on another device since our last sync
-    const hasRemoteConflict = Boolean(
-      remoteMatch &&
-        ((local.driveModifiedTime &&
-          remoteMatch.modifiedTime > local.driveModifiedTime) ||
-          !local.driveFileId)
-    );
-
-    if (hasRemoteConflict && remoteMatch) {
-      const remoteRaw = await fetchRemoteEntryContent(remoteMatch.id);
-      const remoteParsed = parseEntryFromMarkdown(
-        local.date,
-        remoteRaw,
-        remoteMatch.title
+      // Detect remote edits made on another device since our last sync
+      const hasRemoteConflict = Boolean(
+        remoteMatch &&
+          ((local.driveModifiedTime &&
+            remoteMatch.modifiedTime > local.driveModifiedTime) ||
+            !local.driveFileId)
       );
-      const remoteBody = remoteParsed.content.trim();
-      const localBody = local.content.trim();
 
-      if (remoteBody && remoteBody !== localBody) {
-        const mergedContent = localBody
-          ? `${localBody}\n\n---\n\n### Conflict Copy (Google Drive · ${remoteMatch.modifiedTime})\n\n${remoteBody}`
-          : remoteBody;
-        const mergedLoggedIds = Array.from(
-          new Set([
-            ...(local.loggedActivityIds ?? []),
-            ...remoteParsed.loggedActivityIds,
-          ])
+      if (hasRemoteConflict && remoteMatch) {
+        const remoteRaw = await fetchRemoteEntryContent(remoteMatch.id);
+        const remoteParsed = parseEntryFromMarkdown(
+          local.date,
+          remoteRaw,
+          remoteMatch.title
         );
-        entryToUpload = {
-          ...entryToUpload,
-          title: local.title.trim() || remoteParsed.title || remoteMatch.title,
-          content: mergedContent,
-          bookmarked: Boolean(local.bookmarked || remoteParsed.bookmarked),
-          loggedActivityIds: mergedLoggedIds,
-          driveFileId: remoteMatch.id,
-        };
-        conflicts += 1;
+        const remoteBody = remoteParsed.content.trim();
+        const localBody = local.content.trim();
+
+        if (remoteBody && remoteBody !== localBody) {
+          const mergedContent = localBody
+            ? `${localBody}\n\n---\n\n### Conflict Copy (Google Drive · ${remoteMatch.modifiedTime})\n\n${remoteBody}`
+            : remoteBody;
+          const mergedLoggedIds = Array.from(
+            new Set([
+              ...(local.loggedActivityIds ?? []),
+              ...remoteParsed.loggedActivityIds,
+            ])
+          );
+          entryToUpload = {
+            ...entryToUpload,
+            title: local.title.trim() || remoteParsed.title || remoteMatch.title,
+            content: mergedContent,
+            bookmarked: Boolean(local.bookmarked || remoteParsed.bookmarked),
+            loggedActivityIds: mergedLoggedIds,
+            driveFileId: remoteMatch.id,
+          };
+          conflicts += 1;
+        }
       }
-    }
 
-    const result = await uploadEntryToDrive(userId, entryToUpload);
+      const result = await uploadEntryToDrive(userId, entryToUpload);
 
-    // Serialize post-upload write against concurrent local edits / activity logs
-    const saved = await updateLocalEntry(userId, local.date, (latest) => {
-      const editedWhileUploading = Boolean(
-        latest && latest.updatedAt !== local.updatedAt
-      );
-      if (editedWhileUploading && latest) {
+      // Serialize post-upload write against concurrent local edits / activity logs
+      const saved = await updateLocalEntry(userId, local.date, (latest) => {
+        const editedWhileUploading = Boolean(
+          latest && latest.updatedAt !== local.updatedAt
+        );
+        if (editedWhileUploading && latest) {
+          return {
+            ...latest,
+            driveFileId: result.id,
+            driveModifiedTime: result.modifiedTime,
+            dirty: true,
+          };
+        }
         return {
-          ...latest,
+          ...entryToUpload,
           driveFileId: result.id,
           driveModifiedTime: result.modifiedTime,
-          dirty: true,
+          dirty: false,
         };
-      }
-      return {
-        ...entryToUpload,
-        driveFileId: result.id,
-        driveModifiedTime: result.modifiedTime,
-        dirty: false,
-      };
-    });
+      });
 
-    if (saved) {
-      localByDate.set(saved.date, saved);
+      if (saved) {
+        localByDate.set(saved.date, saved);
+      }
+      uploaded += 1;
     }
-    uploaded += 1;
   }
 
   // 2. Pull missing or newer remote entries without overwriting any dirty local drafts
-  for (const [date, remote] of remoteByDate.entries()) {
-    const local = localByDate.get(date);
-    if (local?.dirty) continue;
+  if (pullRemote) {
+    for (const [date, remote] of remoteByDate.entries()) {
+      const local = localByDate.get(date);
+      if (local?.dirty) continue;
 
-    const needsDownload =
-      !local ||
-      !local.driveModifiedTime ||
-      remote.modifiedTime > local.driveModifiedTime;
+      const needsDownload =
+        !local ||
+        !local.driveModifiedTime ||
+        remote.modifiedTime > local.driveModifiedTime;
 
-    if (!needsDownload) continue;
+      if (!needsDownload) continue;
 
-    const rawMarkdown = await fetchRemoteEntryContent(remote.id);
-    const parsed = parseEntryFromMarkdown(date, rawMarkdown, remote.title);
+      const rawMarkdown = await fetchRemoteEntryContent(remote.id);
+      const parsed = parseEntryFromMarkdown(date, rawMarkdown, remote.title);
 
-    const saved = await updateLocalEntry(userId, date, (latest) => {
-      // Guard against the user editing this date while the remote download was in flight
-      if (latest?.dirty) return null;
-      return {
-        date,
-        title: parsed.title || remote.title,
-        content: parsed.content,
-        updatedAt: parsed.updatedAt || remote.modifiedTime,
-        bookmarked: parsed.bookmarked,
-        loggedActivityIds: parsed.loggedActivityIds,
-        driveFileId: remote.id,
-        driveModifiedTime: remote.modifiedTime,
-        githubSha: latest?.githubSha ?? local?.githubSha,
-        dirty: false,
-      };
-    });
+      const saved = await updateLocalEntry(userId, date, (latest) => {
+        // Guard against the user editing this date while the remote download was in flight
+        if (latest?.dirty) return null;
+        return {
+          date,
+          title: parsed.title || remote.title,
+          content: parsed.content,
+          updatedAt: parsed.updatedAt || remote.modifiedTime,
+          bookmarked: parsed.bookmarked,
+          loggedActivityIds: parsed.loggedActivityIds,
+          driveFileId: remote.id,
+          driveModifiedTime: remote.modifiedTime,
+          githubSha: latest?.githubSha ?? local?.githubSha,
+          dirty: false,
+        };
+      });
 
-    if (saved) {
-      localByDate.set(date, saved);
-      downloaded += 1;
+      if (saved) {
+        localByDate.set(date, saved);
+        downloaded += 1;
+      }
     }
   }
 

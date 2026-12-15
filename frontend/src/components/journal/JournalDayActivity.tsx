@@ -14,7 +14,7 @@ export function JournalDayActivity({
   pendingTasks,
   upcomingEvents,
 }: JournalDayActivityProps) {
-  const [expanded, setExpanded] = useState(true);
+  const [expanded, setExpanded] = useState(false);
   const totalCount = pendingTasks.length + upcomingEvents.length;
 
   if (totalCount === 0) {

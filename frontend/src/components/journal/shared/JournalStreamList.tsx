@@ -1,6 +1,46 @@
+import { useEffect, useMemo, useRef, type RefObject } from "react";
+import { Plus } from "lucide-react";
 import type { JournalEntry } from "../../../lib/journalDb";
 import { JournalMarkdownPreview } from "../JournalMarkdownPreview";
-import { formatDayFull, splitEntrySections } from "../themes/types";
+import {
+  formatDayFull,
+  sortEntriesChronologically,
+  splitEntrySections,
+} from "../themes/types";
+
+/**
+ * Auto-scrolls a chronological Scroll All stream to the bottom when entering
+ * the view (and once initial entries arrive) while streamSearch is empty.
+ * Never jumps scroll position while the user is typing in Search.
+ */
+export function useAutoScrollStreamBottom(
+  bottomRef: RefObject<HTMLDivElement | null>,
+  entryCount: number,
+  streamSearch: string
+): void {
+  const hasScrolledRef = useRef(false);
+  const lastCountRef = useRef(0);
+
+  useEffect(() => {
+    if (entryCount === 0) {
+      hasScrolledRef.current = false;
+      lastCountRef.current = 0;
+      return;
+    }
+    if (streamSearch.trim().length > 0) return;
+
+    const shouldScroll = !hasScrolledRef.current || lastCountRef.current === 0;
+    if (!shouldScroll) return;
+
+    hasScrolledRef.current = true;
+    lastCountRef.current = entryCount;
+
+    const rafId = window.requestAnimationFrame(() => {
+      bottomRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [bottomRef, entryCount, streamSearch]);
+}
 
 export interface JournalStreamListProps {
   entries: JournalEntry[];
@@ -24,14 +64,17 @@ export interface JournalStreamListProps {
   inputClassName: string;
   pinnedButtonActiveClassName: string;
   pinnedButtonIdleClassName: string;
+  writeTodayButtonClassName?: string;
   inlineTimestamp?: boolean;
   onStreamSearchChange: (q: string) => void;
   onToggleOnlyBookmarked: () => void;
   onOpenDate: (date: string) => void;
+  onWriteToday: () => void;
 }
 
 /**
  * Shared Scroll All continuous reading view reused across theme shells.
+ * Displays entries in ascending chronological order (oldest at top -> newest at bottom).
  */
 export function JournalStreamList({
   entries,
@@ -55,11 +98,25 @@ export function JournalStreamList({
   inputClassName,
   pinnedButtonActiveClassName,
   pinnedButtonIdleClassName,
+  writeTodayButtonClassName,
   inlineTimestamp = false,
   onStreamSearchChange,
   onToggleOnlyBookmarked,
   onOpenDate,
+  onWriteToday,
 }: JournalStreamListProps) {
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const chronologicalEntries = useMemo(
+    () => sortEntriesChronologically(entries),
+    [entries]
+  );
+
+  useAutoScrollStreamBottom(
+    bottomRef,
+    chronologicalEntries.length,
+    streamSearch
+  );
+
   return (
     <div className="mx-auto max-w-[65ch] space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -90,13 +147,13 @@ export function JournalStreamList({
         </div>
       </div>
 
-      {entries.length === 0 ? (
+      {chronologicalEntries.length === 0 ? (
         <div className={`py-8 text-center text-sm ${mutedClassName}`}>
           {emptyText}
         </div>
       ) : (
         <div className="space-y-7">
-          {entries.map((entry, idx) => (
+          {chronologicalEntries.map((entry, idx) => (
             <article
               key={entry.date}
               className={`space-y-3 ${
@@ -163,6 +220,23 @@ export function JournalStreamList({
           ))}
         </div>
       )}
+
+      <div
+        ref={bottomRef}
+        className={`flex justify-end border-t pt-5 ${dividerClassName}`}
+      >
+        <button
+          type="button"
+          onClick={onWriteToday}
+          className={
+            writeTodayButtonClassName ??
+            `inline-flex min-h-11 items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition ${pinnedButtonActiveClassName}`
+          }
+        >
+          <Plus className="h-3.5 w-3.5" />
+          <span>Write Today</span>
+        </button>
+      </div>
     </div>
   );
 }

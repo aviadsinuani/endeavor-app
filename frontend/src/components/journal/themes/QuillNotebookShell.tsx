@@ -1,16 +1,18 @@
 import "../../../styles/theme-quill.css";
-import type { CSSProperties } from "react";
-import { Download, Feather, Maximize2, Moon, RefreshCw, Sun } from "lucide-react";
+import { useMemo, useRef, type CSSProperties } from "react";
+import { Download, Feather, Maximize2, Moon, Plus, RefreshCw, Sun } from "lucide-react";
 import { JournalMarkdownPreview } from "../JournalMarkdownPreview";
 import { JournalCardDeck } from "../shared/JournalCardDeck";
 import { JournalDayStrip } from "../shared/JournalDayStrip";
 import { JournalEditorPane } from "../shared/JournalEditorPane";
 import { JournalFocusBar } from "../shared/JournalFocusBar";
+import { useAutoScrollStreamBottom } from "../shared/JournalStreamList";
 import {
   formatDayFull,
   getFontSizePx,
   getLineHeightPx,
   getReadingClasses,
+  sortEntriesChronologically,
   splitEntrySections,
   type JournalShellProps,
 } from "./types";
@@ -48,6 +50,7 @@ export default function QuillNotebookShell(props: JournalShellProps) {
     onToggleMode,
     onToggleFocus,
     onSelectViewTab,
+    onWriteToday,
     onSelectDate,
     onStepDate,
     onToggleDatePicker,
@@ -74,6 +77,8 @@ export default function QuillNotebookShell(props: JournalShellProps) {
   const readCls = getReadingClasses(prefs);
   const isConnected = isStorageConnected;
   const hasContent = Boolean(currentEntry?.content.trim() || draftContent.trim());
+  const diarySections = currentSections.filter((sec) => !sec.isActivityLog);
+  const activityLogSection = currentSections.find((sec) => sec.isActivityLog);
 
   const linedCls = light ? "quill-lined-light" : "quill-lined-dark";
   const txtMain = light ? "text-[#1d1a17]" : "text-[#eee8dc]";
@@ -90,6 +95,17 @@ export default function QuillNotebookShell(props: JournalShellProps) {
   } as CSSProperties;
 
   const indexDays = recentDays.slice().reverse();
+  const streamBottomRef = useRef<HTMLDivElement | null>(null);
+  const chronologicalStreamEntries = useMemo(
+    () => sortEntriesChronologically(filteredEntries),
+    [filteredEntries]
+  );
+
+  useAutoScrollStreamBottom(
+    streamBottomRef,
+    viewTab === "stream" ? chronologicalStreamEntries.length : 0,
+    streamSearch
+  );
 
   return (
     <div
@@ -229,7 +245,7 @@ export default function QuillNotebookShell(props: JournalShellProps) {
                     : "text-ink-silver"
                 }`}
               >
-                ✦ Tarot Deck
+                Memory Deck
               </button>
             </div>
           </div>
@@ -362,10 +378,10 @@ export default function QuillNotebookShell(props: JournalShellProps) {
                   className={`${linedCls} ${fontCls} pe-5 ps-[54px]`}
                   style={linedStyle}
                 >
-                  {filteredEntries.length === 0 ? (
+                  {chronologicalStreamEntries.length === 0 ? (
                     <div className={`italic ${txtMuted}`}>No notebook pages yet.</div>
                   ) : (
-                    filteredEntries.map((entry) => (
+                    chronologicalStreamEntries.map((entry) => (
                       <article key={entry.date} style={{ marginBottom: `${lh}px` }}>
                         <div className="flex items-baseline justify-between gap-2">
                           <div className={`font-mystic font-bold ${txtMain}`}>
@@ -396,6 +412,26 @@ export default function QuillNotebookShell(props: JournalShellProps) {
                       </article>
                     ))
                   )}
+
+                  <div
+                    ref={streamBottomRef}
+                    className={`flex justify-end border-t pt-4 ${
+                      light ? "border-[#d6cebe]" : "border-white/10"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={onWriteToday}
+                      className={`inline-flex min-h-11 items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold shadow transition ${
+                        light
+                          ? "bg-[#1b1918] text-[#fbf7ee] hover:bg-[#302c2a]"
+                          : "bg-[#f3ede2] text-[#101014] hover:bg-white"
+                      }`}
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>Write Today</span>
+                    </button>
+                  </div>
                 </div>
               </div>
             ) : viewTab === "deck" ? (
@@ -403,7 +439,7 @@ export default function QuillNotebookShell(props: JournalShellProps) {
                 <JournalCardDeck
                   entries={filteredEntries}
                   onlyBookmarked={onlyBookmarked}
-                  heading="✦ Journal Tarot Deck"
+                  heading="✦ Memory Deck"
                   headingClassName={`font-mystic text-xs font-bold uppercase tracking-widest ${txtMuted}`}
                   emptyText="No notebook pages recorded yet."
                   cardClassName={`${
@@ -509,13 +545,9 @@ export default function QuillNotebookShell(props: JournalShellProps) {
                   style={linedStyle}
                 >
                   <div className="max-w-[65ch]">
-                    {dayActivitySlot && (
-                      <div className="mb-4">{dayActivitySlot}</div>
-                    )}
-
                     {writeMode === "append" &&
-                      (currentSections.length > 0 ? (
-                        currentSections.map((sec, idx) => (
+                      (diarySections.length > 0 ? (
+                        diarySections.map((sec, idx) => (
                           <article
                             key={`${sec.time ?? "body"}-${idx}`}
                             className="relative"
@@ -587,6 +619,19 @@ export default function QuillNotebookShell(props: JournalShellProps) {
                       onAppendSubmit={onAppendSubmit}
                       onFlushSave={onFlushSave}
                     />
+
+                    {writeMode === "append" && activityLogSection && (
+                      <article
+                        className="mt-5"
+                        style={{ marginBottom: `${lh}px` }}
+                      >
+                        <JournalMarkdownPreview content={activityLogSection.body} />
+                      </article>
+                    )}
+
+                    {dayActivitySlot && (
+                      <div className="mt-5">{dayActivitySlot}</div>
+                    )}
                   </div>
                 </div>
               </div>

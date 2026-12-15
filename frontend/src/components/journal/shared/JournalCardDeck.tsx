@@ -2,8 +2,9 @@ import type { ReactNode } from "react";
 import type { JournalEntry } from "../../../lib/journalDb";
 import {
   buildEntrySnippet,
+  countDiaryNotes,
   formatDayFull,
-  splitEntrySections,
+  formatNoteCount,
 } from "../themes/types";
 
 export interface JournalCardDeckProps {
@@ -21,7 +22,8 @@ export interface JournalCardDeckProps {
   footerClassName?: string;
   footerLeft?: ReactNode;
   footerRight?: string;
-  noteUnit?: string;
+  noteSingular?: string;
+  notePlural?: string;
   emptySnippet?: string;
   pinnedButtonActiveClassName: string;
   pinnedButtonIdleClassName: string;
@@ -32,7 +34,7 @@ export interface JournalCardDeckProps {
 }
 
 /**
- * Shared Cards / Tarot Deck archive grid reused across Default, Roselle, Sefirah, and Quill shells.
+ * Shared Memory Deck archive grid reused across Default, Roselle, Sefirah, and Quill shells.
  */
 export function JournalCardDeck({
   entries,
@@ -49,7 +51,8 @@ export function JournalCardDeck({
   footerClassName,
   footerLeft,
   footerRight,
-  noteUnit = "notes",
+  noteSingular = "note",
+  notePlural = "notes",
   emptySnippet = "Empty entry",
   pinnedButtonActiveClassName,
   pinnedButtonIdleClassName,
@@ -83,7 +86,7 @@ export function JournalCardDeck({
       ) : (
         <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
           {entries.map((entry) => {
-            const count = splitEntrySections(entry.content).length;
+            const count = countDiaryNotes(entry.content);
             return (
               <button
                 key={entry.date}
@@ -96,7 +99,9 @@ export function JournalCardDeck({
                     {formatDayFull(entry.date)}
                   </span>
                   <span className={metaClassName}>
-                    {entry.bookmarked ? "★ Pinned" : `${count} ${noteUnit}`}
+                    {entry.bookmarked
+                      ? "★ Pinned"
+                      : formatNoteCount(count, noteSingular, notePlural)}
                   </span>
                 </div>
                 <div className="my-3">

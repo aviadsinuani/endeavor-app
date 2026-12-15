@@ -30,6 +30,7 @@ import {
 import {
   DriveReconnectRequiredError,
   syncJournalWithDrive,
+  type JournalSyncOptions,
 } from "../lib/googleDriveJournal";
 import {
   GitHubReconnectRequiredError,
@@ -38,6 +39,7 @@ import {
 } from "../lib/githubJournal";
 import {
   JOURNAL_LOCAL_UPDATED_EVENT,
+  appendDiaryBlockBeforeActivityLog,
   isCalendarEventEnded,
   syncFinishedActivityToDayEntry,
 } from "../lib/journalActivityLog";
@@ -51,7 +53,9 @@ import { CrimsonStar } from "./ui/CrimsonStar";
 import { JournalAppearanceSheet } from "./journal/JournalAppearanceSheet";
 import { JournalDayActivity } from "./journal/JournalDayActivity";
 import { JournalSyncBanner } from "./journal/JournalSyncBanner";
+import { JournalSyncPickerModal } from "./journal/JournalSyncPickerModal";
 import {
+  countDiaryNotes,
   countWords,
   formatDayFull,
   formatDayShort,
@@ -205,9 +209,10 @@ export function JournalPanel({
   const [loadingLocal, setLoadingLocal] = useState(true);
   const [hasSyncedThisSession, setHasSyncedThisSession] = useState(false);
 
-  const [viewTab, setViewTab] = useState<JournalViewTab>("day");
+  const [viewTab, setViewTab] = useState<JournalViewTab>("stream");
   const [focusMode, setFocusMode] = useState(false);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
+  const [syncPickerOpen, setSyncPickerOpen] = useState(false);
   const [datePickerOpen, setDatePickerOpen] = useState(false);
   const [visibleMonth, setVisibleMonth] = useState<Date>(() =>
     parseLocalDate(todayDate)
@@ -238,6 +243,7 @@ export function JournalPanel({
   const lastAutoSyncRef = useRef<number>(0);
   const lastSyncAtRef = useRef<number>(0);
   const initialPullRequestedRef = useRef<string | null>(null);
+  const syncRequestingRef = useRef(false);
 
   const entriesByDate = useMemo(
     () => new Map(entries.map((entry) => [entry.date, entry])),
@@ -245,10 +251,11 @@ export function JournalPanel({
   );
 
   const currentEntry = entriesByDate.get(selectedDate) ?? null;
-  const dirtyCount = useMemo(
-    () => entries.filter((entry) => entry.dirty).length,
+  const dirtyEntries = useMemo(
+    () => entries.filter((entry) => entry.dirty),
     [entries]
   );
+  const dirtyCount = dirtyEntries.length;
 
   const entryDateObjects = useMemo(
     () => entries.map((e) => parseISO(e.date)),
@@ -272,13 +279,13 @@ export function JournalPanel({
       const dObj = subDays(endDay, offset);
       const dateStr = format(dObj, "yyyy-MM-dd");
       const entry = entriesByDate.get(dateStr);
-      const sections = entry ? splitEntrySections(entry.content) : [];
+      const sectionCount = entry ? countDiaryNotes(entry.content) : 0;
       list.push({
         date: dateStr,
         shortLabel: formatDayShort(dateStr),
         fullLabel: formatDayFull(dateStr),
         hasEntry: Boolean(entry && entry.content.trim().length > 0),
-        sectionCount: sections.length,
+        sectionCount,
         bookmarked: Boolean(entry?.bookmarked),
         title: entry?.title ?? "",
       });
@@ -550,7 +557,11 @@ export function JournalPanel({
       toast.success(
         `GitHub connected (${nextStatus.owner}/${nextStatus.repo}).`
       );
-      syncMutation.mutate({ silent: true });
+      syncMutation.mutate({
+        uploadDates: "none",
+        pullRemote: true,
+        silent: false,
+      });
     },
     onError: (err) => {
       toast.error(
@@ -560,19 +571,30 @@ export function JournalPanel({
   });
 
   const syncMutation = useMutation({
-    mutationFn: async (opts?: { silent?: boolean }) => {
-      await flushPendingEdit();
+    mutationFn: async (opts?: JournalSyncOptions & { silent?: boolean }) => {
+      const syncOptions: JournalSyncOptions = {
+        uploadDates: opts?.uploadDates ?? "all",
+        pullRemote: opts?.pullRemote ?? true,
+      };
+      const pullOnly =
+        syncOptions.uploadDates === "none" ||
+        (Array.isArray(syncOptions.uploadDates) &&
+          syncOptions.uploadDates.length === 0);
+      if (!pullOnly) {
+        await flushPendingEdit();
+      }
       const result =
         storageProvider === "github"
-          ? await syncJournalWithGitHub(userId)
-          : await syncJournalWithDrive(userId);
-      return { result, silent: Boolean(opts?.silent) };
+          ? await syncJournalWithGitHub(userId, syncOptions)
+          : await syncJournalWithDrive(userId, syncOptions);
+      return { result, silent: Boolean(opts?.silent), pullOnly };
     },
-    onSuccess: async ({ result, silent }) => {
+    onSuccess: async ({ result, silent, pullOnly }) => {
       setNeedsReconnect(false);
       setHasSyncedThisSession(true);
       lastSyncAtRef.current = Date.now();
-      await reloadLocalEntries();
+      const loadedEntries = await reloadLocalEntries();
+      const hasRemainingDirty = loadedEntries.some((entry) => entry.dirty);
       setJustSynced(true);
       if (justSyncedTimerRef.current !== null) {
         window.clearTimeout(justSyncedTimerRef.current);
@@ -588,7 +610,11 @@ export function JournalPanel({
         );
       } else if (result.uploaded === 0 && result.downloaded === 0) {
         if (!silent) {
-          toast.success(`Journal is up to date with ${storageProviderLabel}.`);
+          toast.success(
+            pullOnly && hasRemainingDirty
+              ? `No new updates on ${storageProviderLabel}.`
+              : `Journal is up to date with ${storageProviderLabel}.`
+          );
         }
       } else {
         const parts: string[] = [];
@@ -620,7 +646,7 @@ export function JournalPanel({
     },
   });
 
-  // Trigger sync right after returning from Google Drive OAuth callback
+  // Trigger pull-only refresh right after returning from Google Drive OAuth callback
   useEffect(() => {
     if (
       autoSyncToken > 0 &&
@@ -630,11 +656,15 @@ export function JournalPanel({
     ) {
       lastAutoSyncRef.current = autoSyncToken;
       setNeedsReconnect(false);
-      syncMutation.mutate({ silent: false });
+      syncMutation.mutate({
+        uploadDates: "none",
+        pullRemote: true,
+        silent: false,
+      });
     }
   }, [autoSyncToken, driveStatusQuery.data?.authenticated, syncMutation]);
 
-  // Multi-device auto-pull on mount (and when switching storage providers)
+  // Multi-device pull-only auto-refresh on mount (and when switching storage providers)
   useEffect(() => {
     const pullKey = `${userId}:${storageProvider}`;
     if (
@@ -647,7 +677,11 @@ export function JournalPanel({
       return;
     }
     initialPullRequestedRef.current = pullKey;
-    syncMutation.mutate({ silent: true });
+    syncMutation.mutate({
+      uploadDates: "none",
+      pullRemote: true,
+      silent: true,
+    });
   }, [
     hasSyncedThisSession,
     isStorageConnected,
@@ -657,13 +691,17 @@ export function JournalPanel({
     userId,
   ]);
 
-  // Background auto-pull on tab refocus / app resume after 2-minute cooldown
+  // Background pull-only auto-refresh on tab refocus / app resume after 2-minute cooldown
   useEffect(() => {
     const maybeRefocusSync = () => {
       if (document.visibilityState === "hidden") return;
       if (!isStorageConnected || syncMutation.isPending) return;
       if (Date.now() - lastSyncAtRef.current < REFOCUS_SYNC_COOLDOWN_MS) return;
-      syncMutation.mutate({ silent: true });
+      syncMutation.mutate({
+        uploadDates: "none",
+        pullRemote: true,
+        silent: true,
+      });
     };
     window.addEventListener("focus", maybeRefocusSync);
     document.addEventListener("visibilitychange", maybeRefocusSync);
@@ -672,6 +710,39 @@ export function JournalPanel({
       document.removeEventListener("visibilitychange", maybeRefocusSync);
     };
   }, [isStorageConnected, syncMutation]);
+
+  async function handleRequestSync() {
+    if (syncRequestingRef.current || syncMutation.isPending) return;
+    syncRequestingRef.current = true;
+    try {
+      await flushPendingEdit();
+      const latest = await listLocalEntries(userId);
+      setEntries(latest);
+      const unsynced = latest.filter((entry) => entry.dirty);
+      if (unsynced.length === 0) {
+        syncMutation.mutate({
+          uploadDates: "none",
+          pullRemote: true,
+          silent: false,
+        });
+        return;
+      }
+      setSyncPickerOpen(true);
+    } finally {
+      syncRequestingRef.current = false;
+    }
+  }
+
+  function handleWriteToday() {
+    void flushPendingEdit();
+    setSelectedDate(todayDate);
+    setVisibleMonth(parseLocalDate(todayDate));
+    setAppendText("");
+    setWriteMode("append");
+    setEditorView("write");
+    setViewTab("day");
+    setDatePickerOpen(false);
+  }
 
   function handleConnectDrive() {
     const status = driveStatusQuery.data;
@@ -741,10 +812,7 @@ export function JournalPanel({
     void persistEntry(
       selectedDate,
       draftTitle || currentEntry?.title || "",
-      (existingBody) => {
-        const trimmed = existingBody.trimEnd();
-        return trimmed ? `${trimmed}\n\n${block}` : block;
-      }
+      (existingBody) => appendDiaryBlockBeforeActivityLog(existingBody, block)
     ).then((saved) => {
       if (saved) setDraftContent(saved.content);
       setAppendText("");
@@ -949,6 +1017,7 @@ export function JournalPanel({
       void flushPendingEdit();
       setViewTab(tab);
     },
+    onWriteToday: handleWriteToday,
     onSelectDate: handleSelectDate,
     onStepDate: handleStepDate,
     onToggleDatePicker: () => {
@@ -956,7 +1025,7 @@ export function JournalPanel({
       setDatePickerOpen((prev) => !prev);
     },
     onToggleBookmark: handleToggleBookmark,
-    onSync: () => syncMutation.mutate({ silent: false }),
+    onSync: () => void handleRequestSync(),
     onDownload: handleDownload,
     onSetWriteMode: (nextMode) => {
       void flushPendingEdit();
@@ -1013,6 +1082,22 @@ export function JournalPanel({
         prefs={prefs}
         onUpdate={updatePrefs}
         onClose={() => setAppearanceOpen(false)}
+      />
+
+      <JournalSyncPickerModal
+        open={syncPickerOpen}
+        providerLabel={storageProviderLabel}
+        dirtyEntries={dirtyEntries}
+        syncing={syncMutation.isPending}
+        onCancel={() => setSyncPickerOpen(false)}
+        onConfirm={(selectedDates, pullRemote) => {
+          setSyncPickerOpen(false);
+          syncMutation.mutate({
+            uploadDates: selectedDates.length > 0 ? selectedDates : "none",
+            pullRemote,
+            silent: false,
+          });
+        }}
       />
 
       <ConfirmDialog

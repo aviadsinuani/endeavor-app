@@ -95,37 +95,124 @@ export function formatCalendarActivityLine(
   return `- 🗓️ ${startStr}–${endStr} — ${cleanSummary}`;
 }
 
+const FENCE_RE = /^[ \t]*(`{3,}|~{3,})/;
+const ACTIVITY_LOG_HEADING_RE = /^## Activity Log[ \t]*$/;
+const NEXT_SECTION_RE = /^(?:#{1,6}\s+|(?:---|\*\*\*|___)[ \t]*$)/;
+
+/**
+ * Fence-aware extraction of any top-level `## Activity Log` section(s).
+ * Stops capturing an Activity Log block at any top-level Markdown heading,
+ * horizontal rule (`---`, `***`, `___`), or EOF.
+ */
+export function extractActivityLog(content: string): {
+  diaryBody: string;
+  activityLines: string[];
+} {
+  const normalized = content.replace(/\r\n/g, "\n");
+  if (!normalized.trim()) {
+    return { diaryBody: "", activityLines: [] };
+  }
+
+  const lines = normalized.split("\n");
+  const diaryLines: string[] = [];
+  const activityLines: string[] = [];
+  let inFence = false;
+  let inActivityLog = false;
+
+  for (const line of lines) {
+    if (FENCE_RE.test(line)) {
+      inFence = !inFence;
+      if (inActivityLog) {
+        activityLines.push(line);
+      } else {
+        diaryLines.push(line);
+      }
+      continue;
+    }
+
+    if (!inFence) {
+      if (ACTIVITY_LOG_HEADING_RE.test(line)) {
+        inActivityLog = true;
+        continue;
+      }
+      if (inActivityLog && NEXT_SECTION_RE.test(line)) {
+        inActivityLog = false;
+        diaryLines.push(line);
+        continue;
+      }
+    }
+
+    if (inActivityLog) {
+      activityLines.push(line);
+    } else {
+      diaryLines.push(line);
+    }
+  }
+
+  // Trim blank lines around extracted activity log items while preserving internal structure
+  let start = 0;
+  while (start < activityLines.length && activityLines[start].trim() === "") {
+    start += 1;
+  }
+  let end = activityLines.length;
+  while (end > start && activityLines[end - 1].trim() === "") {
+    end -= 1;
+  }
+
+  const diaryBody = diaryLines
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  return {
+    diaryBody,
+    activityLines: activityLines.slice(start, end),
+  };
+}
+
+function combineDiaryAndActivity(
+  diaryBody: string,
+  activityLines: string[]
+): string {
+  const cleanDiary = diaryBody.trim();
+  const cleanActivity = activityLines.filter((l, i, arr) => {
+    if (l.trim() !== "") return true;
+    // Preserve single internal blank lines if any, drop leading/trailing
+    return i > 0 && i < arr.length - 1 && arr[i - 1].trim() !== "";
+  });
+
+  if (cleanActivity.length === 0) {
+    return cleanDiary;
+  }
+  const activityBlock = `${ACTIVITY_LOG_HEADING}\n\n${cleanActivity.join("\n")}`;
+  return cleanDiary ? `${cleanDiary}\n\n${activityBlock}` : activityBlock;
+}
+
 export function appendLinesToActivityLog(
   content: string,
   newLines: string[]
 ): string {
   if (newLines.length === 0) return content;
 
-  const normalized = content.replace(/\r\n/g, "\n").trimEnd();
-  const block = newLines.join("\n");
+  const { diaryBody, activityLines } = extractActivityLog(content);
+  const combinedActivity = [...activityLines, ...newLines];
+  return combineDiaryAndActivity(diaryBody, combinedActivity);
+}
 
-  if (!normalized) {
-    return `${ACTIVITY_LOG_HEADING}\n\n${block}`;
-  }
+/**
+ * Append a new diary block (e.g. `### HH:MM\n...`) at the end of the diary prose
+ * while keeping `## Activity Log` strictly at the very bottom of the entry.
+ */
+export function appendDiaryBlockBeforeActivityLog(
+  content: string,
+  block: string
+): string {
+  const cleanBlock = block.replace(/\r\n/g, "\n").trim();
+  if (!cleanBlock) return content;
 
-  const headingRegex = /^## Activity Log[ \t]*$/m;
-  const match = headingRegex.exec(normalized);
-  if (!match) {
-    return `${normalized}\n\n${ACTIVITY_LOG_HEADING}\n\n${block}`;
-  }
-
-  const afterHeadingIdx = match.index + match[0].length;
-  const rest = normalized.slice(afterHeadingIdx);
-  const nextSectionMatch = /\n##\s+/.exec(rest);
-
-  if (!nextSectionMatch) {
-    return `${normalized}\n${block}`;
-  }
-
-  const insertAt = afterHeadingIdx + nextSectionMatch.index;
-  const before = normalized.slice(0, insertAt).trimEnd();
-  const after = normalized.slice(insertAt);
-  return `${before}\n${block}\n${after}`;
+  const { diaryBody, activityLines } = extractActivityLog(content);
+  const nextDiary = diaryBody ? `${diaryBody}\n\n${cleanBlock}` : cleanBlock;
+  return combineDiaryAndActivity(nextDiary, activityLines);
 }
 
 function notifyLocalJournalUpdated(userId: number, date: string): void {

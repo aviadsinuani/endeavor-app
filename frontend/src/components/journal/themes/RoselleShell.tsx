@@ -42,6 +42,7 @@ export default function RoselleShell(props: JournalShellProps) {
     onToggleMode,
     onToggleFocus,
     onSelectViewTab,
+    onWriteToday,
     onSelectDate,
     onStepDate,
     onToggleDatePicker,
@@ -64,6 +65,8 @@ export default function RoselleShell(props: JournalShellProps) {
   const readCls = getReadingClasses(prefs);
   const isConnected = isStorageConnected;
   const hasContent = Boolean(currentEntry?.content.trim() || draftContent.trim());
+  const diarySections = currentSections.filter((sec) => !sec.isActivityLog);
+  const activityLogSection = currentSections.find((sec) => sec.isActivityLog);
 
   const txtMain = light ? "text-[#281b11]" : "text-[#efe3cc]";
   const txtMuted = light ? "text-[#6e4e2a]" : "text-[#b49d7d]";
@@ -284,7 +287,7 @@ export default function RoselleShell(props: JournalShellProps) {
                   : "text-[#b8a58a]"
               }`}
             >
-              ✦ Tarot Deck
+              Memory Deck
             </button>
           </div>
         </div>
@@ -347,14 +350,15 @@ export default function RoselleShell(props: JournalShellProps) {
                   onSelectDate(date);
                   onSelectViewTab("day");
                 }}
+                onWriteToday={onWriteToday}
               />
             ) : viewTab === "deck" ? (
               <JournalCardDeck
                 entries={filteredEntries}
                 onlyBookmarked={onlyBookmarked}
-                heading="✦ Journal Tarot Deck"
+                heading="✦ Memory Deck"
                 headingClassName={`font-mystic text-xs font-bold uppercase tracking-widest ${txtAccent}`}
-                emptyText="No tarot folios recorded yet."
+                emptyText="No memory cards recorded yet."
                 cardClassName={`${
                   light ? "journal-tarot-light" : "journal-tarot-dark"
                 } flex min-h-[180px] flex-col justify-between rounded-2xl p-5 text-start`}
@@ -462,12 +466,10 @@ export default function RoselleShell(props: JournalShellProps) {
                   </div>
                 </div>
 
-                {dayActivitySlot}
-
                 {writeMode === "append" && (
                   <div className="space-y-5">
-                    {currentSections.length > 0 ? (
-                      currentSections.map((sec, idx) => (
+                    {diarySections.length > 0 ? (
+                      diarySections.map((sec, idx) => (
                         <article
                           key={`${sec.time ?? "body"}-${idx}`}
                           className={`journal-ink-settle ${
@@ -518,6 +520,19 @@ export default function RoselleShell(props: JournalShellProps) {
                   onAppendSubmit={onAppendSubmit}
                   onFlushSave={onFlushSave}
                 />
+
+                {writeMode === "append" && activityLogSection && (
+                  <article
+                    className={`journal-ink-settle border-t border-dashed pt-5 ${divCls}`}
+                  >
+                    <JournalMarkdownPreview
+                      content={activityLogSection.body}
+                      className={readCls}
+                    />
+                  </article>
+                )}
+
+                {dayActivitySlot}
               </div>
             )}
           </div>

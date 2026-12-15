@@ -743,5 +743,60 @@ Goal: Strip remaining dead code, reduce bundle bloat, and replace hand-rolled ut
 - [x] Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors; report exact before-vs-after sizes for `index-*.js`, `index-*.css`, `journal-markdown-preview-*.js`, `journal-markdown-math-*.js`, `journal-markdown-highlight-*.js`, and Workbox precache total KiB, and confirm `node_modules/rehype-katex/node_modules/katex` no longer exists.
 - [x] Smoke-verify Login, Tasks (including drag-and-drop & due date display), Calendar, Account, and all 5 Journal themes (light/dark, Write/Preview with plain text, fenced code block, and LaTeX math).
 
+---
+
+## Phase 15: Journal UX Flow, Chronological Scroll All, Memory Deck & Selective Day Sync
+
+> **Goal:** Make opening the Journal feel calm and effortless (defaulting to chronological `Scroll All` at the bottom, renaming the card view to `Memory Deck`, tucking `Day Activity` unobtrusively below the composer), and let users explicitly choose **which days** to sync to Google Drive / GitHub instead of auto-pushing everything.
+
+### 15.1 Journal Reading & Writing Flow (`JournalPanel.tsx`, `JournalDayActivity.tsx`, `JournalStreamList.tsx`, 5 theme shells)
+- [x] **Default to `Scroll All` in chronological order (oldest at top → newest at bottom):**
+  - Change initial `viewTab` in `JournalPanel.tsx` from `"day"` to `"stream"` so opening the Journal lands calmly on reading your recent entries instead of an empty write box.
+  - Flip `Scroll All` sorting in `JournalStreamList.tsx` / `JournalPanel.tsx` to ascending chronological order (`a.date.localeCompare(b.date)` — oldest at top, newest at bottom).
+  - Auto-scroll to the bottom of the stream when entering `Scroll All` (when `streamSearch` is empty and after initial entries load/sync), while keeping the Search + `★ Pinned` header cleanly accessible and never jumping the scroll position while the user is typing a search filter.
+  - Add a clean 1-tap **`+ Write Today`** action button near the bottom of `Scroll All` (opening Today's Day Page in Append mode).
+- [x] **Rename "Tarot Deck" / "Cards" → `Memory Deck`:**
+  - Replace `"Tarot Deck"`, `"✦ Tarot Deck"`, `"✦ Tarot Seats"`, `"Journal Tarot Deck"`, and `"Cards"` tab labels and section titles with **`Memory Deck`** consistently across all 5 theme shells (`DefaultShell`, `RoselleShell`, `SefirahShell`, `QuillNotebookShell`, `NighthawkShell`) — keeping Nighthawk's Corkboard aesthetic/sub-label cleanly aligned if desired, while using plain English everywhere.
+  - Fix singular/plural count formatting (`1 note` vs `12 notes`) across all 5 shells.
+- [x] **Move `Day Activity` out of the way of writing (`JournalDayActivity.tsx`, 5 theme shells):**
+  - Move `{dayActivitySlot}` **below `<JournalEditorPane />`** (at the bottom of the Day Page) across all 5 theme shells so the user's entries and Append/Write composer sit immediately in view with zero scrolling past pending tasks/events.
+  - Default `JournalDayActivity` to **collapsed** (`useState(false)`) as a sleek 1-line bar (`Day Activity · N pending · Show ▾`) that expands on tap.
+
+### 15.2 Selective Manual Day Sync (`JournalPanel.tsx`, `JournalSyncPickerModal.tsx`, `googleDriveJournal.ts`, `githubJournal.ts`)
+- [x] **Keep uploads strictly manual (NO auto-push on edit):**
+  - Parameterize `syncJournalWithDrive(userId, options)` and `syncJournalWithGitHub(userId, options)` with `options?: { uploadDates?: string[] | "all" | "none"; pullRemote?: boolean }` (defaulting to `{ uploadDates: "all", pullRemote: true }`).
+  - Automatic background mount / refocus checks run **pull-only** (`{ uploadDates: "none", pullRemote: true }`) so a second device pulls remote updates without ever silently uploading local drafts the user hasn't chosen to sync.
+- [x] **Add a compact "Choose Days to Sync" Picker (`frontend/src/components/journal/JournalSyncPickerModal.tsx`):**
+  - When the user clicks the **Sync / Seal** button:
+    - If there are **0 unsynced local days**, immediately run a pull check (`{ uploadDates: "none", pullRemote: true }`) with zero extra modal friction.
+    - If there are **1 or more unsynced local days**, open a clean native `<dialog>` / bottom-sheet modal listing each unsynced local day (date, title or snippet, word/note count) with checkboxes (all selected by default, plus `Select all` / `Select none` quick toggles), an optional **"Also pull updates from Drive/GitHub"** checkbox (checked by default), and a **`Sync Selected (N)`** button.
+  - Only the checked dates are uploaded (unchecked days remain safely marked `dirty: true` in IndexedDB on the device until the user decides to sync them later).
+
+### 15.3 Phase 15 Verification & Doc Sync
+- [x] Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors; verify Journal opens on `Scroll All` at the bottom (oldest → newest), `Memory Deck` naming & `1 note` pluralization across all 5 themes, collapsed `Day Activity` below the composer, pull-only background refresh (zero auto-push), and selective per-day sync picker leaving unchecked days unsynced locally.
+- [x] Update `AGENTS.md` and check off Phase 15 in `IMPROVEMENT_PLAN.md` per Rule #7.
+
+### 15.4 Phase 15 Review Fixes
+- [x] **Reset auto-scroll refs when stream becomes inactive (`frontend/src/components/journal/shared/JournalStreamList.tsx`):**
+  - In `useAutoScrollStreamBottom`, when `entryCount === 0`, reset `hasScrolledRef.current = false` and `lastCountRef.current = 0` before returning so `QuillNotebookShell` (which stays mounted across tab switches) scrolls back to the bottom whenever the user re-enters `Scroll All`.
+- [x] **Prevent double-tap sync race & stale picker counts (`frontend/src/components/JournalPanel.tsx`, `frontend/src/components/journal/JournalSyncPickerModal.tsx`):**
+  - Guard `handleRequestSync` in `JournalPanel.tsx` with a `syncRequestingRef` (`try { ... } finally { syncRequestingRef.current = false }`) so rapid double-taps during `flushPendingEdit()` / `listLocalEntries()` cannot fire duplicate sync mutations.
+  - In `JournalSyncPickerModal.tsx`, intersect `selectedDates` against the current `dirtyEntries` dates when computing `selectedCount` and calling `onConfirm` so the counter never drifts if `dirtyEntries` updates while open.
+- [x] **Accurate pull-only toast when local unsynced drafts remain (`frontend/src/components/JournalPanel.tsx`):**
+  - Return `uploadDates` (or `pullOnly: boolean`) from `syncMutation.mutationFn`; when `uploaded === 0 && downloaded === 0 && !silent`, show `"No new updates on ${storageProviderLabel}."` if it was a pull-only sync with unsynced local entries still remaining, rather than `"Journal is up to date"`.
+- [x] **No-op early return in Drive & GitHub sync clients (`frontend/src/lib/googleDriveJournal.ts`, `frontend/src/lib/githubJournal.ts`):**
+  - When `!pullRemote && (uploadDates === "none" || (Array.isArray(uploadDates) && uploadDates.length === 0))`, return `{ uploaded: 0, downloaded: 0, conflicts: 0, totalEntries: localEntries.length }` without making an unnecessary remote list API call.
+- [x] Run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors and check off 15.4.
+
+### 15.5 Activity Log Bottom-Pinning & Edge-Case Polish
+- [x] **Prevent `extractActivityLog` from swallowing conflict copies or headings (`frontend/src/lib/journalActivityLog.ts`):**
+  - Broaden `NEXT_SECTION_RE` so capturing an `## Activity Log` block stops at **any** top-level Markdown heading (`/^(?:#{1,6}\s+)/`) or horizontal rule (`/^(?:---|\*\*\*|___)[ \t]*$/`), ensuring Drive/GitHub `---\n\n### Conflict Copy (...)` blocks and user-written headings below `## Activity Log` are never pulled into `activityLines`.
+- [x] **Tag `## Activity Log` sections & exclude from diary note counts (`frontend/src/components/journal/themes/types.ts`, `JournalCardDeck.tsx`, `NighthawkShell.tsx`, `JournalSyncPickerModal.tsx`, `JournalPanel.tsx`):**
+  - Add `isActivityLog?: boolean` to `JournalSection` and set `isActivityLog: true` on the extracted `## Activity Log` section returned by `splitEntrySections`.
+  - Add a `countDiaryNotes(content: string)` helper (counting sections where `!s.isActivityLog`) and use it in `JournalCardDeck`, `NighthawkShell` corkboard, `JournalSyncPickerModal`, and `JournalPanel` (`recentDays.sectionCount`) so auto-logged tasks/events never inflate the user's diary note count.
+- [x] **Render `## Activity Log` below the Append composer on Day Page (all 5 theme shells):**
+  - In `Append` mode across `DefaultShell`, `RoselleShell`, `SefirahShell`, `QuillNotebookShell`, and `NighthawkShell`, render non-activity diary sections (`!sec.isActivityLog`) above `<JournalEditorPane />`, and render the `isActivityLog` section cleanly **below** `<JournalEditorPane />` (right alongside collapsed `{dayActivitySlot}`), so the user always writes directly beneath their last diary note while keeping `## Activity Log` pinned at the very bottom of the Day Page, `Scroll All`, and the saved `.md` file.
+- [x] Run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors and check off 15.5.
+
 ### Future Polish Backlog
 - [ ] **Iterative Journal Design Improvements:** Ongoing visual refinement of all 5 journal styles (material realism, mobile touch ergonomics, animation polish, contrast tuning, and potential future themes) as daily usage highlights improvements.
