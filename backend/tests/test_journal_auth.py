@@ -433,3 +433,28 @@ def test_journal_token_rate_limit_and_redirect_uri_derivation(test_env):
 
     unset = Settings(google_redirect_uri=None, google_drive_redirect_uri=None)
     assert unset.resolved_google_drive_redirect_uri is None
+
+
+def test_calendar_oauth_start_disables_incremental_scopes(test_env):
+    """Calendar OAuth must not enable include_granted_scopes='true', otherwise
+    connecting Calendar after Google Drive causes Google to return both scopes
+    and oauthlib rejects the token exchange with a scope-changed Warning."""
+    make_client, _engine = test_env
+    client = make_client()
+    _register_user(client, "cal.scopes@example.com")
+
+    fake_flow = MagicMock()
+    fake_flow.code_verifier = "pkce-cal-verifier"
+    fake_flow.authorization_url.return_value = (
+        "https://accounts.google.com/o/oauth2/auth?scope=https://www.googleapis.com/auth/calendar&state=cal-state",
+        "cal-state",
+    )
+
+    with patch("app.routers.calendar.create_web_oauth_flow", return_value=fake_flow):
+        resp = client.get("/api/calendar/auth/start", follow_redirects=False)
+        assert resp.status_code == 302
+        fake_flow.authorization_url.assert_called_once_with(
+            access_type="offline",
+            include_granted_scopes="false",
+            prompt="consent",
+        )

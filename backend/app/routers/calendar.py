@@ -93,7 +93,7 @@ def calendar_auth_start(
     flow = create_web_oauth_flow()
     authorization_url, state = flow.authorization_url(
         access_type="offline",
-        include_granted_scopes="true",
+        include_granted_scopes="false",
         prompt="consent",
     )
 
