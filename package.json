@@ -1,0 +1,20 @@
+{
+  "name": "endeavor-app",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Endeavor — mobile-first personal productivity PWA",
+  "scripts": {
+    "dev": "concurrently -k -n api,web -c red,gray \"npm run dev:backend\" \"npm run dev:frontend\"",
+    "dev:backend": "node scripts/run-backend.mjs",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "build": "npm --prefix frontend run build",
+    "start": "node scripts/run-backend.mjs --prod"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  },
+  "dependencies": {
+    "@neon/config": "^1.14.19",
+    "@neon/env": "^2.1.22"
+  }
+}

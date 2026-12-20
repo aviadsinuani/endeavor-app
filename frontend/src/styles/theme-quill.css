@@ -1,0 +1,138 @@
+/* ==========================================================================
+   Theme 4: 0-08 Real Notebook (2-Page Spread + Baseline-Locked Lined Paper)
+   ========================================================================== */
+
+[data-journal-theme="quill"][data-journal-mode="light"] {
+  --j-ink: #1d1a17;
+  --j-muted: #716a5e;
+  --j-accent: #8f141e;
+  --j-accent-contrast: #fbf7ee;
+  --j-border: #d6cebe;
+  --j-surface: #fbf7ee;
+  --j-surface-soft: #f2ecde;
+  --j-surface-elevated: rgba(255, 252, 245, 0.9);
+  --j-input-bg: transparent;
+  --j-input-border: #cfc6b4;
+  --j-md-heading: #191716;
+  --j-md-h3: #4a453f;
+  --j-md-h-border: rgba(180, 96, 98, 0.55);
+  --j-md-quote-border: #2b2724;
+  --j-md-quote-bg: rgba(30, 26, 22, 0.045);
+  --j-md-quote-ink: #3d3832;
+  --j-md-quote-style: italic;
+  --j-md-inline-bg: rgba(30, 26, 22, 0.08);
+  --j-md-inline-ink: #7a1c14;
+  --j-md-inline-border: rgba(30, 26, 22, 0.14);
+  --j-md-code-bg: rgba(28, 25, 22, 0.05);
+  --j-md-code-head-bg: rgba(28, 25, 22, 0.08);
+  --j-md-code-head-ink: #544e46;
+  --j-md-code-border: #cfc6b4;
+  --j-md-code-ink: #1d1a17;
+  --j-md-box-bg: rgba(255, 252, 245, 0.88);
+  --j-md-box-border: #d4ccbc;
+  --j-md-thead-bg: rgba(112, 152, 202, 0.14);
+  --j-md-thead-ink: #201c19;
+  --j-md-cell-border: #dfd7c8;
+  --j-md-heading-font: var(--font-display);
+  --j-hljs-kw: #8f141e;
+  --j-hljs-str: #246848;
+  --j-hljs-com: #7a7265;
+  --j-hljs-num: #9c5812;
+  --j-hljs-fn: #264873;
+}
+
+[data-journal-theme="quill"][data-journal-mode="dark"] {
+  --j-ink: #eee8dc;
+  --j-muted: #8b92a3;
+  --j-accent: #e2be79;
+  --j-accent-contrast: #101014;
+  --j-border: rgba(226, 222, 214, 0.16);
+  --j-surface: #14141c;
+  --j-surface-soft: rgba(255, 255, 255, 0.05);
+  --j-surface-elevated: rgba(9, 9, 14, 0.78);
+  --j-input-bg: transparent;
+  --j-input-border: rgba(255, 255, 255, 0.16);
+  --j-md-heading: #f4efe6;
+  --j-md-h3: #c8a96e;
+  --j-md-h-border: rgba(214, 72, 82, 0.45);
+  --j-md-quote-border: #c8a96e;
+  --j-md-quote-bg: rgba(255, 255, 255, 0.04);
+  --j-md-quote-ink: #d2ccc0;
+  --j-md-quote-style: italic;
+  --j-md-inline-bg: rgba(255, 255, 255, 0.09);
+  --j-md-inline-ink: #f0d396;
+  --j-md-inline-border: rgba(255, 255, 255, 0.12);
+  --j-md-code-bg: rgba(6, 6, 10, 0.85);
+  --j-md-code-head-bg: rgba(255, 255, 255, 0.06);
+  --j-md-code-head-ink: #c8a96e;
+  --j-md-code-border: rgba(255, 255, 255, 0.14);
+  --j-md-code-ink: #ece7dc;
+  --j-md-box-bg: rgba(9, 9, 14, 0.76);
+  --j-md-box-border: rgba(255, 255, 255, 0.13);
+  --j-md-thead-bg: rgba(255, 255, 255, 0.07);
+  --j-md-thead-ink: #f4efe6;
+  --j-md-cell-border: rgba(255, 255, 255, 0.08);
+  --j-md-heading-font: var(--font-display);
+  --j-hljs-kw: #ff7b89;
+  --j-hljs-str: #9ad1b3;
+  --j-hljs-com: #7e889c;
+  --j-hljs-num: #e8c77b;
+  --j-hljs-fn: #f0d396;
+}
+
+.quill-cover {
+  position: relative;
+  background: linear-gradient(145deg, #211f24 0%, #111015 55%, #19181f 100%);
+  border: 2px solid #2e2c36;
+  border-radius: 12px;
+  padding: 10px 12px;
+  box-shadow: 0 28px 65px rgba(0, 0, 0, 0.82), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.quill-page {
+  background-color: var(--j-surface);
+  color: var(--j-ink);
+  border: 1px solid var(--j-border);
+}
+
+.quill-left-shadow-light {
+  box-shadow: inset -18px 0 24px -14px rgba(45, 32, 16, 0.28), -3px 0 0 #ebe4d5, -5px 0 0 #cfc6b4;
+}
+
+.quill-right-shadow-light {
+  box-shadow: inset 18px 0 24px -14px rgba(45, 32, 16, 0.28), 3px 0 0 #ebe4d5, 5px 0 0 #cfc6b4, 7px 0 0 #e4dccb;
+}
+
+.quill-left-shadow-dark {
+  box-shadow: inset -18px 0 24px -12px rgba(0, 0, 0, 0.8), -3px 0 0 #1c1c26, -5px 0 0 #0a0a0f;
+}
+
+.quill-right-shadow-dark {
+  box-shadow: inset 18px 0 24px -12px rgba(0, 0, 0, 0.8), 3px 0 0 #1c1c26, 5px 0 0 #0a0a0f, 7px 0 0 #181822;
+}
+
+.quill-lined-light {
+  background-image:
+    linear-gradient(90deg, transparent 42px, rgba(210, 92, 96, 0.42) 42px, rgba(210, 92, 96, 0.42) 43.5px, transparent 43.5px),
+    linear-gradient(to bottom, transparent calc(var(--nb-lh) - 1px), rgba(112, 152, 202, 0.38) calc(var(--nb-lh) - 1px), rgba(112, 152, 202, 0.38) var(--nb-lh));
+  background-size: 100% var(--nb-lh);
+  background-attachment: local;
+  line-height: var(--nb-lh);
+}
+
+.quill-lined-dark {
+  background-image:
+    linear-gradient(90deg, transparent 42px, rgba(214, 72, 82, 0.32) 42px, rgba(214, 72, 82, 0.32) 43.5px, transparent 43.5px),
+    linear-gradient(to bottom, transparent calc(var(--nb-lh) - 1px), rgba(182, 194, 218, 0.13) calc(var(--nb-lh) - 1px), rgba(182, 194, 218, 0.13) var(--nb-lh));
+  background-size: 100% var(--nb-lh);
+  background-attachment: local;
+  line-height: var(--nb-lh);
+}
+
+.quill-lined-textarea {
+  line-height: var(--nb-lh);
+  padding-top: 0;
+  padding-bottom: 0;
+  background-size: 100% var(--nb-lh);
+  background-attachment: local;
+}

@@ -1,0 +1,74 @@
+/* ==========================================================================
+   Wiki Theme 3: White Tower Athenaeum (Reader / Omniscient Eye Pathway)
+   ========================================================================== */
+
+[data-wiki-theme="tower"] {
+  --j-ink: #f3ede0;
+  --j-muted: #b5ab97;
+  --j-accent: #f0cf88;
+  --j-accent-contrast: #10131d;
+  --j-border: rgba(212, 179, 114, 0.34);
+  --j-surface: #10131d;
+  --j-md-heading: #f8e6bd;
+  --j-md-h3: #e8c77b;
+  --j-md-h-border: rgba(212, 179, 114, 0.34);
+  --j-md-quote-border: #d4b372;
+  --j-md-quote-bg: rgba(212, 179, 114, 0.09);
+  --j-md-quote-ink: #e8dcc4;
+  --j-md-quote-style: italic;
+  --j-md-inline-bg: rgba(212, 179, 114, 0.14);
+  --j-md-inline-ink: #f6d998;
+  --j-md-inline-border: rgba(212, 179, 114, 0.32);
+  --j-md-code-bg: #0b0e16;
+  --j-md-code-head-bg: rgba(212, 179, 114, 0.12);
+  --j-md-code-head-ink: #e8c77b;
+  --j-md-code-border: rgba(212, 179, 114, 0.28);
+  --j-md-code-ink: #f3ede0;
+  --j-md-box-bg: rgba(15, 19, 30, 0.9);
+  --j-md-box-border: rgba(212, 179, 114, 0.3);
+  --j-md-thead-bg: rgba(212, 179, 114, 0.14);
+  --j-md-thead-ink: #f6d998;
+  --j-md-cell-border: rgba(212, 179, 114, 0.18);
+  --j-md-heading-font: var(--font-mystic);
+  --j-hljs-kw: #f0cf88;
+  --j-hljs-str: #9ad1b3;
+  --j-hljs-com: #8f96aa;
+  --j-hljs-num: #ff9c8a;
+  --j-hljs-fn: #a8c7ff;
+  color: #f3ede0;
+}
+
+.wiki-tower-shell {
+  position: relative;
+  background:
+    linear-gradient(
+      90deg,
+      rgba(212, 179, 114, 0.08) 0px,
+      transparent 22px,
+      transparent calc(100% - 22px),
+      rgba(212, 179, 114, 0.08) 100%
+    ),
+    linear-gradient(180deg, #1b202e 0%, #10131d 100%);
+  color: #f3ede0;
+  border: 2px solid rgba(212, 179, 114, 0.56);
+  box-shadow:
+    0 28px 65px rgba(0, 0, 0, 0.8),
+    inset 0 0 0 5px #0d1018,
+    inset 0 0 0 6.5px rgba(212, 179, 114, 0.28);
+}
+
+.wiki-tower-pane {
+  background: rgba(13, 16, 24, 0.88);
+  color: #f3ede0;
+}
+
+.wiki-tower-pediment {
+  background: linear-gradient(180deg, rgba(212, 179, 114, 0.14), rgba(212, 179, 114, 0.03));
+  border-bottom: 2px double rgba(212, 179, 114, 0.45);
+}
+
+.wl-tower {
+  color: #f2d48f;
+  background: rgba(212, 179, 114, 0.15);
+  border: 1px solid rgba(212, 179, 114, 0.34);
+}

@@ -1,0 +1,228 @@
+/* ==========================================================================
+   Theme 5: Nighthawk Cabinet (Steel Drawer + Manila Tabs + Corkboard)
+   ========================================================================== */
+
+[data-journal-theme="nighthawk"][data-journal-mode="light"] {
+  --j-ink: #1e1914;
+  --j-muted: #635647;
+  --j-accent: #8f141e;
+  --j-accent-contrast: #faf7f0;
+  --j-border: #d8cebc;
+  --j-surface: #faf7f0;
+  --j-surface-soft: #f3ede0;
+  --j-surface-elevated: #fffdf8;
+  --j-input-bg: #fffdf8;
+  --j-input-border: #cfc4ae;
+  --j-md-heading: #8f141e;
+  --j-md-h3: #2d261f;
+  --j-md-h-border: #26201a;
+  --j-md-quote-border: #241e18;
+  --j-md-quote-bg: rgba(180, 155, 110, 0.15);
+  --j-md-quote-ink: #362e24;
+  --j-md-quote-style: normal;
+  --j-md-inline-bg: rgba(36, 30, 24, 0.1);
+  --j-md-inline-ink: #8f141e;
+  --j-md-inline-border: rgba(36, 30, 24, 0.18);
+  --j-md-code-bg: #221e1a;
+  --j-md-code-head-bg: #2f2922;
+  --j-md-code-head-ink: #e1ca9b;
+  --j-md-code-border: #3c342b;
+  --j-md-code-ink: #f4efe4;
+  --j-md-box-bg: #f3ede0;
+  --j-md-box-border: #cfc4ae;
+  --j-md-thead-bg: #e6dcc6;
+  --j-md-thead-ink: #1f1914;
+  --j-md-cell-border: #dbd1be;
+  --j-md-heading-font: "Courier New", Courier, ui-monospace, monospace;
+  /* Nighthawk day code block is dark obsidian, so tokens stay bright */
+  --j-hljs-kw: #ff7b89;
+  --j-hljs-str: #9ad1b3;
+  --j-hljs-com: #9a9080;
+  --j-hljs-num: #e8c77b;
+  --j-hljs-fn: #e1ca9b;
+}
+
+[data-journal-theme="nighthawk"][data-journal-mode="dark"] {
+  --j-ink: #eae4d8;
+  --j-muted: #96a0b3;
+  --j-accent: #6ea88b;
+  --j-accent-contrast: #0b0e14;
+  --j-border: rgba(255, 255, 255, 0.12);
+  --j-surface: #141822;
+  --j-surface-soft: #0e121b;
+  --j-surface-elevated: #1d222d;
+  --j-input-bg: #0d1018;
+  --j-input-border: rgba(255, 255, 255, 0.16);
+  --j-md-heading: #6ea88b;
+  --j-md-h3: #c8a96e;
+  --j-md-h-border: rgba(110, 168, 139, 0.4);
+  --j-md-quote-border: #6ea88b;
+  --j-md-quote-bg: rgba(110, 168, 139, 0.09);
+  --j-md-quote-ink: #d1d9e5;
+  --j-md-quote-style: normal;
+  --j-md-inline-bg: rgba(110, 168, 139, 0.16);
+  --j-md-inline-ink: #8ed1af;
+  --j-md-inline-border: rgba(110, 168, 139, 0.25);
+  --j-md-code-bg: #0a0c12;
+  --j-md-code-head-bg: rgba(110, 168, 139, 0.1);
+  --j-md-code-head-ink: #6ea88b;
+  --j-md-code-border: rgba(110, 168, 139, 0.25);
+  --j-md-code-ink: #dce3ee;
+  --j-md-box-bg: #0e121b;
+  --j-md-box-border: rgba(110, 168, 139, 0.24);
+  --j-md-thead-bg: rgba(110, 168, 139, 0.12);
+  --j-md-thead-ink: #8ed1af;
+  --j-md-cell-border: rgba(255, 255, 255, 0.08);
+  --j-md-heading-font: "Courier New", Courier, ui-monospace, monospace;
+  --j-hljs-kw: #ff7b89;
+  --j-hljs-str: #9ad1b3;
+  --j-hljs-com: #7e889c;
+  --j-hljs-num: #e8c77b;
+  --j-hljs-fn: #8ed1af;
+}
+
+.nighthawk-drawer {
+  position: relative;
+  background: linear-gradient(90deg, #2a303c 0%, #1b2029 6%, #141820 50%, #1b2029 94%, #2a303c 100%);
+  border: 2px solid #3c4454;
+  border-radius: 16px;
+  padding: 14px 12px;
+  box-shadow:
+    0 26px 60px rgba(0, 0, 0, 0.82),
+    inset 0 12px 28px rgba(0, 0, 0, 0.65),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.nighthawk-brass-plate {
+  background: linear-gradient(180deg, #b89452 0%, #7d5f29 100%);
+  padding: 3px;
+  border-radius: 5px;
+  box-shadow: 0 3px 8px rgba(0, 0, 0, 0.6);
+}
+
+.nighthawk-brass-card {
+  background: #f5eedb;
+  color: #201a14;
+  border-radius: 3px;
+  padding: 3px 12px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+}
+
+.nighthawk-tab {
+  position: relative;
+  border-radius: 8px 10px 0 0;
+  border: 1px solid rgba(110, 86, 48, 0.55);
+  border-bottom: none;
+  transition: transform 160ms ease, background-color 160ms ease;
+  box-shadow: 0 -2px 6px rgba(0, 0, 0, 0.32);
+}
+
+.nighthawk-tab-back-light {
+  background: linear-gradient(180deg, #cbb382 0%, #b59a67 100%);
+  color: #3a2b19;
+  transform: translateY(3px);
+}
+
+.nighthawk-tab-back-light:hover {
+  transform: translateY(1px);
+  background: linear-gradient(180deg, #d8c193 0%, #c4aa77 100%);
+}
+
+.nighthawk-tab-active-light {
+  background: linear-gradient(180deg, #ecd8ae 0%, #e1ca9b 100%);
+  color: #1f160d;
+  z-index: 20;
+  transform: translateY(1px);
+}
+
+.nighthawk-tab-back-dark {
+  background: #262c38;
+  color: #9ba5b8;
+  border-color: #3f4859;
+  transform: translateY(3px);
+}
+
+.nighthawk-tab-active-dark {
+  background: #313949;
+  color: #f3ecdc;
+  border-color: #6ea88b;
+  z-index: 20;
+  transform: translateY(1px);
+}
+
+.nighthawk-folder-light {
+  position: relative;
+  z-index: 15;
+  background: linear-gradient(180deg, #e1ca9b 0%, #d6bc8a 100%);
+  border: 1px solid #a88d59;
+  border-radius: 0 10px 10px 10px;
+  padding: 12px;
+  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 248, 232, 0.45);
+}
+
+.nighthawk-folder-dark {
+  position: relative;
+  z-index: 15;
+  background: linear-gradient(180deg, #272d3a 0%, #1d222d 100%);
+  border: 1px solid #475266;
+  border-radius: 0 10px 10px 10px;
+  padding: 12px;
+  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.72);
+}
+
+.nighthawk-report-light {
+  position: relative;
+  background: #faf7f0;
+  color: #201c18;
+  border: 1px solid #d4cab6;
+  border-radius: 3px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.24), 2px 3px 0 rgba(244, 239, 226, 0.85);
+  transform: rotate(-0.2deg);
+}
+
+.nighthawk-report-dark {
+  position: relative;
+  background: #141822;
+  color: #eae4d8;
+  border: 1px solid rgba(182, 191, 206, 0.18);
+  border-radius: 4px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+}
+
+.nighthawk-corkboard {
+  background-color: #362519;
+  background-image:
+    radial-gradient(circle at 50% 50%, rgba(168, 120, 74, 0.14), rgba(22, 14, 8, 0.45)),
+    url("data:image/svg+xml,%3Csvg viewBox='0 0 160 160' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='ck'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='3'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23ck)' opacity='0.22'/%3E%3C/svg%3E");
+  border: 3px solid #24170e;
+  box-shadow: inset 0 0 28px rgba(0, 0, 0, 0.65);
+}
+
+.nighthawk-pushpin {
+  width: 12px;
+  height: 12px;
+  border-radius: 9999px;
+  background: radial-gradient(circle at 35% 30%, #ff6b72 0%, #b91c2b 58%, #5e0911 100%);
+  box-shadow: 0 3px 5px rgba(0, 0, 0, 0.6);
+}
+
+.nighthawk-stamp-red {
+  transform: rotate(-7deg);
+  border: 2.5px solid rgba(178, 24, 34, 0.85);
+  color: #a61620;
+  box-shadow: inset 0 0 0 1px rgba(178, 24, 34, 0.3);
+}
+
+.nighthawk-stamp-green {
+  transform: rotate(-6deg);
+  border: 2.5px solid rgba(36, 114, 78, 0.85);
+  color: #1f6b47;
+  box-shadow: inset 0 0 0 1px rgba(36, 114, 78, 0.3);
+}
+
+.nighthawk-stamp-green-dark {
+  transform: rotate(-6deg);
+  border: 2px solid rgba(110, 168, 139, 0.9);
+  color: #6ea88b;
+}

@@ -1,0 +1,75 @@
+/* ==========================================================================
+   Theme 3: Sefirah Castle (Sky Portal + Obsidian-Bronze Altar)
+   ========================================================================== */
+
+[data-journal-theme="sefirah"] {
+  --j-ink: #eae4d8;
+  --j-muted: #98a2b6;
+  --j-accent: #f2d59b;
+  --j-accent-contrast: #0b0e18;
+  --j-border: rgba(200, 169, 110, 0.24);
+  --j-surface: #0d1019;
+  --j-surface-soft: rgba(8, 10, 16, 0.72);
+  --j-surface-elevated: rgba(15, 19, 30, 0.88);
+  --j-input-bg: rgba(7, 9, 16, 0.82);
+  --j-input-border: rgba(255, 255, 255, 0.14);
+  --j-md-heading: #f2d59b;
+  --j-md-h3: #ff7a84;
+  --j-md-h-border: rgba(230, 57, 70, 0.32);
+  --j-md-quote-border: #e63946;
+  --j-md-quote-bg: linear-gradient(90deg, rgba(185, 28, 43, 0.14), transparent);
+  --j-md-quote-ink: #d7dce8;
+  --j-md-quote-style: italic;
+  --j-md-inline-bg: rgba(230, 57, 70, 0.14);
+  --j-md-inline-ink: #ff99a1;
+  --j-md-inline-border: rgba(230, 57, 70, 0.28);
+  --j-md-code-bg: rgba(5, 7, 12, 0.88);
+  --j-md-code-head-bg: rgba(200, 169, 110, 0.09);
+  --j-md-code-head-ink: #c8a96e;
+  --j-md-code-border: rgba(200, 169, 110, 0.24);
+  --j-md-code-ink: #dce2ee;
+  --j-md-box-bg: rgba(7, 9, 16, 0.74);
+  --j-md-box-border: rgba(200, 169, 110, 0.22);
+  --j-md-thead-bg: rgba(185, 28, 43, 0.18);
+  --j-md-thead-ink: #f2d59b;
+  --j-md-cell-border: rgba(255, 255, 255, 0.08);
+  --j-md-heading-font: var(--font-display);
+  --j-hljs-kw: #ff7b89;
+  --j-hljs-str: #9ad1b3;
+  --j-hljs-com: #7e889c;
+  --j-hljs-num: #e8c77b;
+  --j-hljs-fn: #f2d59b;
+}
+
+.sefirah-sky-portal {
+  position: relative;
+  border-radius: 24px;
+  overflow: hidden;
+  border: 1px solid rgba(200, 169, 110, 0.3);
+  background:
+    radial-gradient(ellipse at 50% 0%, rgba(215, 225, 245, 0.16), transparent 65%),
+    linear-gradient(180deg, #0b0e18 0%, #121828 55%, #0a0c14 100%);
+  box-shadow: 0 24px 55px rgba(0, 0, 0, 0.75), inset 0 0 40px rgba(0, 0, 0, 0.55);
+}
+
+.sefirah-altar {
+  position: relative;
+  background: linear-gradient(
+    180deg,
+    rgba(102, 84, 58, 0.3) 0%,
+    rgba(36, 48, 50, 0.18) 12%,
+    rgba(13, 16, 25, 0.93) 34%,
+    rgba(9, 11, 18, 0.97) 100%
+  );
+  border: 1.5px solid rgba(196, 164, 112, 0.36);
+  box-shadow:
+    0 26px 60px rgba(0, 0, 0, 0.8),
+    0 0 38px rgba(185, 28, 43, 0.12),
+    inset 0 1px 0 rgba(236, 210, 160, 0.32);
+}
+
+.sefirah-echo {
+  background: linear-gradient(135deg, rgba(22, 27, 42, 0.86), rgba(9, 11, 18, 0.94));
+  border: 1px solid rgba(200, 212, 232, 0.14);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.48);
+}

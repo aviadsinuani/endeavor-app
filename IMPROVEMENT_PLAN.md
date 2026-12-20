@@ -1,0 +1,995 @@
+# Endeavor — Engineering & UI/UX Improvement Plan
+
+This document is an actionable implementation blueprint derived from a full-stack audit of `endeavor-app` (FastAPI + SQLModel + Alembic backend; React 19 + Vite + TypeScript + Tailwind v4 PWA frontend).
+
+Execute the phases in order so structural bugs, security issues, and data-layer changes are resolved before the UI/UX overhaul.
+
+---
+
+## Global Guardrails
+
+- **Never modify, log, or commit local secret/runtime files:** `backend/credentials.json`, `backend/.session_secret`, `backend/endeavor.db`, `.env.local`, `.neon`.
+- **Dual-database compatibility:** Every SQLModel/Alembic change must work on both **SQLite** (local dev) and **PostgreSQL/Neon** (`psycopg3`). Use `op.batch_alter_table(...)` in Alembic migrations for SQLite compatibility.
+- **No breaking API surprises:** Keep existing API routes backward-compatible unless both backend and `frontend/src/api.ts` are updated together.
+- **Verify after every phase:**
+  - Backend: verify Python imports, Alembic upgrade (`python -m app.migrations`), and API behavior.
+  - Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero TypeScript or Vite errors.
+
+---
+
+## Phase 1: Backend Architecture, Refactoring & Security Hardening
+
+### 1.1 Dependencies & Configuration
+- [x] **Declare all direct dependencies in `backend/requirements.txt`:**
+  - Explicitly add `cryptography` (used in `backend/app/auth.py`) and `requests` (used in `backend/app/google_calendar.py`).
+  - Add `pydantic-settings` and `pydantic[email]` (for `EmailStr`).
+  - Add `slowapi` (or lightweight rate-limiting middleware) for auth endpoint throttling.
+- [x] **Refactor `backend/app/config.py` with `pydantic-settings`:**
+  - Replace manual `os.getenv(...)` parsing, string splitting, and `int(...)` casting with a typed `Settings(BaseSettings)` class using `SecretStr` for `SESSION_SECRET` and `TOKEN_ENCRYPTION_KEY`.
+  - Remove module-import-time disk writes (`_load_or_create_session_secret()` writing `backend/.session_secret` at import time); load or initialize local dev fallback cleanly during app startup/settings resolution.
+  - Add an `AUTO_MIGRATE: bool = True` (dev default; set `AUTO_MIGRATE=false` in `Dockerfile` since `Dockerfile` already runs `python -m app.migrations` before Uvicorn) so multi-worker production boots do not race on Alembic DDL locks.
+- [x] **Tighten `.gitignore` and `.dockerignore`:**
+  - Ignore `backend/.env*` with `!backend/.env.example` so `backend/.env.local` or `backend/.env.production` cannot be accidentally committed.
+
+### 1.2 Schema Separation, Validation & Database Migration
+- [x] **Split `backend/app/models.py` into ORM models and API schemas:**
+  - Keep SQLModel table models (`User`, `TodoNode`, `OAuthToken`) in `backend/app/models.py` and move all request/response DTOs into `backend/app/schemas.py`.
+- [x] **Replace custom validation boilerplate with standard validators:**
+  - Replace `_EMAIL_RE` in `backend/app/routers/auth.py` with Pydantic `EmailStr` on `AuthRegisterRequest` and `AuthLoginRequest`.
+  - Validate `timezone` on `AuthRegisterRequest` and `AccountProfileUpdate` against Python's stdlib `zoneinfo.available_timezones()`.
+  - Validate `start` and `end` on `CalendarEventPayload` and `CalendarEventUpdate` (valid `YYYY-MM-DD` when `all_day=True`, valid ISO-8601 datetime with timezone offset/Z when `all_day=False`).
+  - Remove duplicated `_serialize_user()` functions in `backend/app/routers/auth.py` and `backend/app/routers/account.py`; return `User` directly against `response_model=UserRead` or use `UserRead.model_validate(user, from_attributes=True)`.
+- [x] **Create Alembic migration `0004_session_version_and_tz_timestamps.py`:**
+  - Add `token_version: int = Field(default=1, nullable=False)` (`server_default="1"`) to `users` table for session revocation.
+  - Ensure `DateTime(timezone=True)` is used on `users.created_at` and `oauthtoken.updated_at` (compatible with both SQLite and PostgreSQL).
+
+### 1.3 Security Hardening
+- [x] **Implement revocable sessions via `token_version` (`backend/app/auth.py`, `backend/app/routers/account.py`):**
+  - Embed `"tv": user.token_version` alongside `"uid": user.id` in `create_session_token(user)`.
+  - In `get_optional_user`, verify that `payload.get("tv") == user.token_version`; otherwise treat the session as invalid.
+  - Increment `current_user.token_version += 1` inside `POST /api/account/password` and reissue the session cookie on the current response so other devices are immediately signed out.
+- [x] **Eliminate login email-enumeration timing oracle & add rate limiting (`backend/app/routers/auth.py`, `backend/app/routers/account.py`):**
+  - When `user is None` in `auth_login`, run a dummy Argon2 `verify_password(payload.password, DUMMY_PASSWORD_HASH)` so invalid emails take the same time as invalid passwords.
+  - Add rate limiting on `POST /api/auth/login`, `POST /api/auth/register`, and `DELETE /api/account`.
+  - Catch `sqlalchemy.exc.IntegrityError` on `auth_register` commit, roll back, and return `409 Conflict` instead of `500`.
+- [x] **Remove automatic orphan-node claiming during open signup (`backend/app/routers/auth.py`):**
+  - Remove lines 101–109 that assign all `TodoNode.user_id IS NULL` rows to the first registrant (security risk if `INVITE_CODE` is unset). If legacy claiming is still desired, provide an explicit CLI helper command instead.
+- [x] **Revoke upstream Google OAuth token on account deletion (`backend/app/routers/account.py`):**
+  - Call `disconnect_calendar(session, current_user.id)` before deleting the user in `DELETE /api/account` so refresh tokens are revoked with Google.
+- [x] **Harden OAuth callback & proxy/CORS config (`backend/app/routers/calendar.py`, `backend/app/main.py`, `Dockerfile`, `scripts/run-backend.mjs`):**
+  - In `calendar_auth_callback`, never pass raw `str(exc)` into `?calendar_error=...`. Log the exception server-side and redirect with a safe error code (e.g., `token_exchange_failed`, `session_expired`).
+  - Use `Depends(get_optional_user)` in `calendar_auth_callback`; if `current_user is None`, redirect cleanly to `_frontend_redirect({"calendar_error": "session_required"})` instead of returning raw JSON `401`.
+  - Replace wildcard `allow_methods=["*"]` and `allow_headers=["*"]` in `CORSMiddleware` with explicit methods (`["GET", "POST", "PATCH", "DELETE", "OPTIONS"]`) and headers (`["Content-Type", "Authorization", "X-Requested-With"]`).
+  - Make `--forwarded-allow-ips` configurable via env var (`FORWARDED_ALLOW_IPS`, default `127.0.0.1` locally and configurable in Docker/cloud).
+
+### 1.4 Clean Service Layer & Calendar / Todo Backend Fixes
+- [x] **Inject `Session` into `backend/app/google_calendar.py`:**
+  - Pass `session: Session` from FastAPI `Depends(get_session)` into `save_credentials`, `disconnect_calendar`, `load_credentials`, `get_calendar_status`, and `get_calendar_service` instead of creating `Session(engine)` internally.
+- [x] **Prevent concurrent OAuth token refresh races (`backend/app/google_calendar.py`):**
+  - Protect per-user token refresh + DB persistence with a per-user `threading.Lock` (or DB row lock `with_for_update()` on Postgres) so simultaneous requests with an expired token do not race to refresh and overwrite each other.
+  - Add a reasonable timeout/guard around `InstalledAppFlow.run_local_server()` (e.g., `timeout_seconds=120`) so abandoned desktop OAuth flows do not leak worker threads.
+- [x] **Fix Google Calendar `list_events` & `update_event` (`backend/app/routers/calendar.py`):**
+  - Follow `nextPageToken` in `list_events` (up to a sensible safety cap) so users with >250 events in a range aren't silently truncated.
+  - Switch `update_event` from read-modify-write (`events().get` + `events().update`) to Google's native `events().patch(...)` to avoid overwriting concurrent edits made in Google Calendar.
+  - When `all_day` changes in `update_event`, require or convert both `start` and `end` consistently so Google never receives a mismatched `{date}` + `{dateTime}` pair.
+- [x] **Centralize Google error mapping (`backend/app/main.py` & `backend/app/routers/calendar.py`):**
+  - Register FastAPI `@app.exception_handler` handlers for `GoogleCalendarNotConfiguredError`, `GoogleCalendarNotAuthenticatedError`, and `googleapiclient.errors.HttpError`, removing repetitive `try/except` wrappers across `routers/calendar.py`.
+- [x] **Extract `backend/app/services/todo_service.py` & fix todo edge cases (`backend/app/routers/todos.py`, `backend/app/routers/account.py`):**
+  - Move tree indexing, descendant stats calculation, cycle detection, and recursive export building into `services/todo_service.py` so `todos.py` and `account.py` share one implementation.
+  - Replace all production `assert current_user.id is not None` / `assert node.id is not None` statements with proper helper guards or non-optional types.
+  - In `PATCH /api/todos/{node_id}`, ignore or reject `is_completed=True` when `node.is_list` is `True` (consistent with `POST`).
+  - Avoid redundant full-table reloads in `POST /api/todos` (a newly created node has `0` children/descendants) and double reloads in `PATCH /api/todos/{node_id}`.
+
+---
+
+## Phase 2: Frontend Architecture, State Management & Bug Fixes
+
+### 2.1 Eliminate Double-Mounted Panels & Handle OAuth Redirects Properly
+- [x] **Fix dual mobile/desktop mounting in `frontend/src/App.tsx`:**
+  - Currently `App.tsx` renders `<div className="lg:hidden">` and `<div className="hidden lg:grid">` simultaneously, mounting two live instances of `TodoPanel` and `CalendarPanel` at once (firing duplicate API calls and causing state divergence).
+  - Add a `useMediaQuery("(min-width: 1024px)")` hook (or render a single panel instance per view) so only one `TodoPanel` and one `CalendarPanel` mount at any time.
+- [x] **Move `?calendar=connected` / `?calendar_error=...` handling to `frontend/src/App.tsx`:**
+  - Parse and strip `calendar` and `calendar_error` query parameters once at the top level in `App.tsx`.
+  - Automatically switch to the Calendar tab (or show a top-level dismissible toast/banner with human-readable error mapping) so mobile users always see OAuth feedback.
+
+### 2.2 Data Fetching, Race Conditions & URL Navigation
+- [x] **Adopt `@tanstack/react-query` (recommended) or implement `AbortController` + request guards:**
+  - Install `@tanstack/react-query` and wrap `<App />` in `QueryClientProvider`.
+  - Deduplicate `calendarStatus` across `CalendarPanel` and `AccountPanel`.
+  - Prevent stale-response overwrites when rapidly drilling into nested lists (`TodoPanel`) or paging months (`CalendarPanel`).
+  - Implement **optimistic updates** with rollback on error for task checkbox toggling (`handleToggleTask`) and guard against rapid double-taps / double-submits on inline edits.
+- [x] **Sync navigation state with URL search params (`?tab=lists&list=12`):**
+  - Persist `parentId` and active tab in the URL via `history.pushState` / `popstate` (or lightweight router) so:
+    1. Pressing the mobile **Back** button goes up one list level instead of closing the PWA.
+    2. Switching `Lists -> Calendar -> Lists` on mobile preserves the user's current nested list.
+- [x] **Graceful `404` recovery in `TodoPanel`:**
+  - If `GET /api/todos?parent_id=X` returns `404` (e.g., list deleted on another device), automatically reset `parentId` to `null` and show a subtle notice.
+- [x] **Fix `accountApi.downloadExport()` auth handling (`frontend/src/api.ts`):**
+  - Check for `response.status === 401 && response.headers.get("X-App-Auth-Required") === "1"` and dispatch `AUTH_REQUIRED_EVENT` consistently with `request()`.
+
+### 2.3 Calendar Bug Fixes (`frontend/src/components/CalendarPanel.tsx`)
+- [x] **Fix multi-day event display & editing:**
+  - Expand multi-day events across every day they span (`start` through exclusive `end` for all-day events, or inclusive end day for timed events) so `eventDates` dots and `dayEvents` list show the event on *every* active day, not just Day 1.
+  - Add an optional `endDate` field to `EventFormState` so editing a multi-day event preserves (and allows changing) its duration instead of truncating it to 1 day.
+- [x] **Respect `user.timezone` preference:**
+  - Pass `user.timezone` from `App.tsx` into `CalendarPanel`.
+  - Format event times and construct ISO payloads respecting `user.timezone` (e.g., using `Intl.DateTimeFormat` or `@date-fns/tz`).
+  - Validate end time vs. start time explicitly instead of silently clamping cross-midnight times (`23:00`–`01:00`) to `start + 1h`.
+
+### 2.4 Component Modularity & Missing UX
+- [x] **Decompose monolithic panels into focused components:**
+  - `frontend/src/components/todos/`: `TodoBreadcrumbs.tsx`, `TodoComposer.tsx`, `TodoListCard.tsx`, `TodoTaskRow.tsx`.
+  - `frontend/src/components/calendar/`: `CalendarStatusBanner.tsx`, `CalendarEventForm.tsx`, `CalendarEventCard.tsx`.
+  - `frontend/src/components/account/`: `ProfileCard.tsx`, `IntegrationsCard.tsx`, `SecurityCard.tsx`, `DangerZoneCard.tsx`.
+  - `frontend/src/components/ui/ConfirmDialog.tsx`: Glassmorphic themed modal replacing all native `window.confirm()` calls (`TodoPanel`, `CalendarPanel`, `AccountPanel`).
+- [x] **Allow editing/clearing task `due_date` inline** inside `TodoTaskRow` (already supported by `PATCH /api/todos/{node_id}`).
+
+---
+
+## Phase 3: PWA & Mobile-First Readiness
+
+- [x] **Replace manual `frontend/public/sw.js` with `vite-plugin-pwa`:**
+  - Install `vite-plugin-pwa` as a devDependency and configure it in `frontend/vite.config.ts` with `registerType: "autoUpdate"`.
+  - Automatically precache Vite-hashed JS/CSS/font assets, exclude `/api/` routes from caching (`navigateFallbackDenylist: [/^\/api\//]`), and provide proper SPA offline navigation fallback to `index.html`.
+  - Remove the hand-written `frontend/public/sw.js` and manual registration in `frontend/src/main.tsx` (use `virtual:pwa-register`).
+- [x] **Generate proper raster PWA icons & fix `manifest.json` / `index.html`:**
+  - Generate PNG icons from `frontend/public/icon.svg`:
+    - `public/icons/apple-touch-icon-180.png` (`180x180`, no transparency)
+    - `public/icons/icon-192.png` (`192x192`, `purpose: "any"`)
+    - `public/icons/icon-512.png` (`512x512`, `purpose: "any"`)
+    - `public/icons/icon-512-maskable.png` (`512x512`, full-bleed background with star centered inside the 80% safe zone, `purpose: "maskable"`)
+  - Update `frontend/public/manifest.json` to reference the PNG icons (keeping `icon.svg` as an extra entry if desired) and update `theme_color` / `background_color` to `#08090d`.
+  - Update `frontend/index.html` to point `<link rel="apple-touch-icon">` to `/icons/apple-touch-icon-180.png` and add `<meta name="mobile-web-app-capable" content="yes" />`.
+- [x] **Fix mobile touch targets, iOS zoom & safe areas:**
+  - Add top safe-area inset to the main wrapper in `frontend/src/App.tsx`: `pt-[calc(1rem+env(safe-area-inset-top))]`.
+  - Expand all mobile interactive controls (task checkboxes, rename/delete/external-link icon buttons) to at least **44×44px** tap targets (e.g., wrapping visual 20px checkboxes inside an `h-11 w-11 -m-2.5 flex items-center justify-center` button).
+  - Use `text-base sm:text-sm` (`16px` on mobile) on all `<input>`, `<textarea>`, and `<select>` elements to prevent iOS Safari auto-zoom on focus.
+  - Remove `background-attachment: fixed` from `frontend/src/index.css` (move the base gradient onto the `fixed inset-0` layer inside `GrayFogBackground.tsx`).
+
+---
+
+## Phase 4: UI/UX Overhaul — "Lord of the Mysteries" & Sefirah Castle Gray Fog
+
+### Design Direction
+Move away from neon-red cyberpunk dark mode toward **Sefirah Castle above the Gray Fog**:
+- **80% cool obsidian/slate/ash mist** (`#08090d` → `#1d2230`)
+- **15% warm parchment & muted silver** typography and hairline borders (`#ece7dc`, `#b6bfce`, `rgba(198,207,222,0.14)`)
+- **5% deep crimson-star focal accents** (`#b91c2b`, `#e63946`) reserved for active states, checkboxes, focus rings, and star indicators—plus subtle **Astral Brass** (`#c8a96e`) for 100% completion / ornamental dividers and **Spirit Sage** (`#6ea88b`) for success/connected notices (eliminating red success text).
+
+### 4.1 Typography (`frontend/index.html`, `frontend/src/index.css`)
+- [x] Load **`Cinzel`** (weights 500, 600, 700) for ceremonial Victorian headers (`Endeavor`, login title, list titles, calendar month caption) and **`Plus Jakarta Sans`** (weights 400, 500, 600, 700) for clean mobile body legibility:
+
+```html
+<!-- frontend/index.html -->
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link
+  href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+  rel="stylesheet"
+/>
+```
+
+- [x] Apply `font-variant-numeric: tabular-nums` on completion percentages, task counters, and calendar event times.
+
+### 4.2 Design Tokens, Layered Gray Fog & Sefirah Frosted Glass (`frontend/src/index.css`, `frontend/src/components/GrayFogBackground.tsx`)
+- [x] Define Tailwind v4 `@theme` tokens and layered fog/glass primitives in `frontend/src/index.css`:
+
+```css
+@theme {
+  --font-display: "Cinzel", Georgia, "Times New Roman", serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+
+  --color-fog-abyss: #08090d;
+  --color-fog-slate: #12151e;
+  --color-fog-ash: #1d2230;
+  --color-ink-parchment: #ece7dc;
+  --color-ink-silver: #b6bfce;
+  --color-ink-ash: #7d8699;
+  --color-crimson-deep: #881320;
+  --color-crimson-star: #b91c2b;
+  --color-crimson-flare: #e63946;
+  --color-astral-gold: #c8a96e;
+  --color-spirit-sage: #6ea88b;
+}
+
+.font-mystic {
+  font-family: var(--font-display);
+  letter-spacing: 0.04em;
+}
+
+/* Multi-plane Gray Fog */
+.fog-base {
+  background: radial-gradient(ellipse 80% 55% at 50% -10%, #232836 0%, #11141c 48%, #08090d 100%);
+}
+
+.fog-bank-a {
+  background: radial-gradient(ellipse 60% 45% at 20% 30%, rgba(182, 192, 210, 0.16), transparent 70%);
+  filter: blur(56px);
+  animation: fog-drift-a 32s ease-in-out infinite;
+  will-change: transform;
+}
+
+.fog-bank-b {
+  background: radial-gradient(ellipse 65% 40% at 82% 70%, rgba(148, 158, 178, 0.13), transparent 72%);
+  filter: blur(64px);
+  animation: fog-drift-b 42s ease-in-out infinite;
+  will-change: transform;
+}
+
+.fog-vignette {
+  background:
+    radial-gradient(ellipse at 50% 105%, rgba(154, 165, 186, 0.12) 0%, transparent 55%),
+    radial-gradient(circle at 50% 45%, transparent 45%, rgba(5, 6, 9, 0.78) 100%);
+}
+
+.fog-grain {
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.04'/%3E%3C/svg%3E");
+}
+
+/* Sefirah Castle translucent glass surfaces (silver rim at rest, crimson on interaction) */
+.sefirah-card {
+  background: linear-gradient(155deg, rgba(28, 32, 43, 0.62) 0%, rgba(14, 17, 24, 0.74) 100%);
+  border: 1px solid rgba(198, 207, 222, 0.13);
+  box-shadow:
+    0 12px 32px rgba(0, 0, 0, 0.5),
+    inset 0 1px 0 rgba(226, 232, 240, 0.11);
+  backdrop-filter: blur(18px) saturate(115%);
+  -webkit-backdrop-filter: blur(18px) saturate(115%);
+  transition: border-color 180ms ease, box-shadow 200ms ease, transform 150ms ease;
+}
+
+.sefirah-card-interactive:hover {
+  border-color: rgba(200, 30, 43, 0.45);
+  box-shadow:
+    0 14px 36px rgba(0, 0, 0, 0.58),
+    0 0 24px rgba(200, 30, 43, 0.14),
+    inset 0 1px 0 rgba(244, 212, 214, 0.18);
+}
+
+/* Refined Crimson interactive states (warm parchment ink for WCAG AA+ contrast) */
+.crimson-btn {
+  background: linear-gradient(145deg, #c92434 0%, #a31624 58%, #7f101c 100%);
+  color: #f9f3eb;
+  font-weight: 600;
+  border: 1px solid rgba(255, 160, 168, 0.32);
+  box-shadow:
+    0 4px 18px rgba(185, 28, 43, 0.35),
+    inset 0 1px 0 rgba(255, 224, 224, 0.25);
+}
+
+.crimson-pill {
+  background: rgba(18, 21, 30, 0.62);
+  border: 1px solid rgba(198, 207, 222, 0.14);
+  color: var(--color-ink-silver);
+}
+
+.crimson-pill-active {
+  background: linear-gradient(145deg, rgba(185, 28, 43, 0.34), rgba(127, 16, 28, 0.48));
+  border: 1px solid rgba(230, 57, 70, 0.65);
+  color: #f9f3eb;
+  font-weight: 600;
+  box-shadow: 0 0 18px rgba(217, 38, 56, 0.28), inset 0 1px 0 rgba(255, 200, 204, 0.2);
+}
+
+.crimson-input {
+  background: rgba(10, 12, 18, 0.72);
+  border: 1px solid rgba(198, 207, 222, 0.16);
+  color: var(--color-ink-parchment);
+}
+
+.crimson-input::placeholder {
+  color: var(--color-ink-ash);
+}
+
+.crimson-input:focus {
+  outline: none;
+  border-color: rgba(230, 57, 70, 0.78);
+  box-shadow: 0 0 0 3px rgba(217, 38, 56, 0.16), 0 0 16px rgba(217, 38, 56, 0.18);
+}
+```
+
+- [x] Update `frontend/src/components/GrayFogBackground.tsx`:
+  - Render `.fog-base`, `.fog-bank-a`, `.fog-bank-b`, `.fog-vignette`, and `.fog-grain`.
+  - Shrink `tsParticles` sizes to `{ min: 1, max: 3 }` (subtle starlight & distant crimson motes instead of large 22px solid circles) with colors `["#cbd5e1", "#94a3b8", "#e63946"]` and soft opacity animation.
+
+### 4.3 Mystical Micro-Interactions & Component Updates
+- [x] **Create `frontend/src/components/ui/CrimsonStar.tsx`:**
+  - Reusable 4-pointed star SVG matching `frontend/public/icon.svg` (`M256 92 L286 226 L420 256 L286 286 L256 420 L226 286 L92 256 L226 226 Z`), supporting `size`, `pulse`, and `variant="crimson" | "gold" | "dim"`.
+  - Use it in `App.tsx` header emblem, `LoginScreen.tsx`, `TodoPanel.tsx` list indicators & empty states, and `CalendarPanel.tsx` status beacon / event items.
+- [x] **Add GPU-only keyframes in `frontend/src/index.css` (all disabled under `@media (prefers-reduced-motion: reduce)`):**
+  - `star-breathe` (`4.5s ease-in-out infinite`) for active list stars and connected calendar indicators.
+  - `crimson-ripple` (`380ms`) on `.crimson-checkbox-checked::after` for satisfying task completion feedback.
+  - `mist-emerge` (`240ms`, opacity + `translateY(6px)` + `blur(3px)` → clear) keyed on `parentId ?? "root"` in `TodoPanel.tsx` when drilling into or out of sub-lists.
+- [x] **Upgrade progress bars & semantic badges:**
+  - In `TodoPanel.tsx`, add a subtle glowing tip on active progress bars and transition the fill to `--color-astral-gold` (`#c8a96e`) when `completion_percent === 100`.
+  - In `AccountPanel.tsx`, style `"Profile saved."`, `"Password updated successfully."`, and `"Connected"` badges using `--color-spirit-sage` (`#6ea88b`) instead of red.
+  - Add ceremonial hairline dividers (`bg-gradient-to-r from-transparent via-slate-400/25 to-transparent` with a tiny centered `<CrimsonStar />`) in `LoginScreen.tsx` and empty states.
+  - Update `DayPicker` styles in `frontend/src/index.css` so selected dates use warm parchment `#f9f3eb` text on deep crimson `#b91c2b`, weekday labels use `--color-ink-silver`, and `.rdp-month_caption` uses `.font-mystic`.
+
+---
+
+## Phase 5: Verification Checklist
+
+- [x] Backend: install updated `requirements.txt`, run `python -m app.migrations` cleanly on SQLite, confirm `/api/health`, auth register/login/logout/password-change (verifying old token is invalidated), todo CRUD (verifying `is_completed` cannot be set on lists), and calendar status/events error handling.
+- [x] Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors and verify generated PWA manifest & service worker in `frontend/dist`.
+- [x] Responsive & visual check: verify single-mounted panels across `< 1024px` and `>= 1024px`, URL back-button navigation through nested lists, 44×44px mobile touch targets, no iOS input zoom (`16px` inputs), top/bottom safe-area padding, and `prefers-reduced-motion` compliance.
+
+
+---
+
+## Phase 6: Lean Code & Library Consolidation Pass
+
+Goal: Strip remaining dead code, reduce bundle bloat, and replace hand-rolled utilities with established packages or native platform APIs.
+
+### 6.1 Backend Trimming & Built-in Simplifications
+- [x] **Remove unused `python-dotenv` from `backend/requirements.txt`:**
+  - `pydantic-settings` reads `.env` natively via `SettingsConfigDict(env_file=...)`; `python-dotenv` has zero imports in `backend/`.
+- [x] **Deduplicate secret resolution & remove 8 unused module constants in `backend/app/config.py`:**
+  - Delete unused constants `CORS_ORIGINS`, `SESSION_COOKIE_NAME`, `SESSION_MAX_AGE_SECONDS`, `GOOGLE_CREDENTIALS_FILE`, `GOOGLE_REDIRECT_URI`, `FRONTEND_URL`, `FRONTEND_DIST_DIR`, and `AUTO_MIGRATE` (keep `DATABASE_URL` only if needed by `database.py`/`migrations.py`/`alembic/env.py`, or switch those to `settings.database_url`).
+  - Merge `init_runtime_secrets()` and `get_session_secret()` into a single clean helper (e.g., `get_session_secret(persist_if_missing: bool = False)`).
+- [x] **Cache serializers & lazy-compute `DUMMY_PASSWORD_HASH` in `backend/app/auth.py`:**
+  - Cache `_get_session_serializer()`, `_get_oauth_serializer()`, and `_get_fernet()` with `@functools.lru_cache(maxsize=1)` (clearing/initializing once after `init_runtime_secrets()` on startup) instead of re-hashing SHA-256 and constructing `Fernet` / `URLSafeTimedSerializer` on every request.
+  - Lazy-compute `get_dummy_password_hash()` via `@functools.lru_cache(maxsize=1)` (or a static precomputed Argon2id hash string) so module imports don't run Argon2 synchronously.
+- [x] **Use Pydantic v2 built-in string stripping & datetime types (`backend/app/schemas.py`, `backend/app/routers/todos.py`):**
+  - Set `model_config = ConfigDict(str_strip_whitespace=True)` on request schemas (`TodoNodeCreate`, `TodoNodeUpdate`, `AuthRegisterRequest`, `AccountProfileUpdate`, `CalendarEventPayload`, `CalendarEventUpdate`).
+  - Delete manual `_clean_display_name` validators in `schemas.py` and redundant `title.strip()` / blank-check `HTTPException(422)` blocks in `routers/todos.py` (`min_length=1` now rejects whitespace-only strings automatically).
+  - Simplify `_validate_calendar_bound` using Pydantic's `AwareDatetime` / stdlib `date.fromisoformat` and Python 3.11+ native `"Z"` support in `datetime.fromisoformat`.
+- [x] **Use `weakref.WeakValueDictionary` for per-user OAuth refresh locks (`backend/app/google_calendar.py`):**
+  - Replace the unbounded `_user_refresh_locks: dict[int, threading.Lock]` with a `WeakValueDictionary` (or bounded LRU cache) so locks for inactive/deleted users don't leak memory.
+- [x] **Delete duplicate `serialize_fresh_node()` & simplify deletes (`backend/app/services/todo_service.py`, `backend/app/routers/todos.py`):**
+  - Remove `serialize_fresh_node(node)` and call `serialize_node(node, {}, {})` directly.
+  - Rely on the database's `ON DELETE CASCADE` foreign key on `TodoNode.parent_id` (verified with `PRAGMA foreign_keys=ON` on SQLite and PostgreSQL) so `DELETE /api/todos/{node_id}` deletes the target node without loading the entire user tree into Python (remove `collect_subtree_ids` if unused after verifying cascade behavior on SQLite).
+
+### 6.2 Frontend Trimming & Library Adoption
+- [x] **Remove `@tsparticles/*` (3 packages) and replace with lightweight pure-CSS starlight motes:**
+  - Uninstall `@tsparticles/engine`, `@tsparticles/react`, and `@tsparticles/slim` from `frontend/package.json`.
+  - In `frontend/src/components/GrayFogBackground.tsx`, replace `<Particles />` with ~18 lightweight GPU-composited pure-CSS motes (tiny `1–3px` silver/crimson dots with gentle drift/twinkle animations, disabled under `prefers-reduced-motion`). Target a significant reduction from the current `557 KB` main JS bundle.
+  - Reuse `useMediaQuery` inside `GrayFogBackground.tsx` instead of duplicating `window.matchMedia` and `resize` listeners (and simplify `frontend/src/hooks/useMediaQuery.ts` using React's `useSyncExternalStore`).
+- [x] **Replace hand-rolled `useUrlNavigation.ts` (101 lines) with `wouter` (fixes StrictMode double-`pushState` bug):**
+  - Install `wouter` (`~2 KB`) and replace `frontend/src/hooks/useUrlNavigation.ts` (which currently calls `window.history.pushState` inside a `setState` updater—causing duplicate history entries under React 19 StrictMode).
+  - Keep clean URL query/path navigation for `tab` (`lists` / `calendar` / `account`) and `listId` so mobile Back button navigates up the list hierarchy cleanly.
+- [x] **Replace hand-rolled `ConfirmDialog` div with native `<dialog>` (or `@radix-ui/react-alert-dialog`):**
+  - Refactor `frontend/src/components/ui/ConfirmDialog.tsx` to use the native HTML `<dialog>` element with `.showModal()` / `.close()` and styled `::backdrop` (giving built-in focus trapping, Escape handling, top-layer stacking, and scroll isolation with less code) — OR adopt `@radix-ui/react-alert-dialog`.
+- [x] **Replace custom toast in `App.tsx` & repetitive transient notices with `sonner`:**
+  - Install `sonner`, mount `<Toaster />` once in `App.tsx` styled to match the Sefirah Castle dark theme (`sefirah-card` aesthetic, spirit-sage success, crimson-flare errors), and replace the custom `toast` state in `App.tsx` plus transient success/error notices in account cards (`ProfileCard`, `SecurityCard`, `DangerZoneCard`) and `TodoPanel` 404 recovery.
+- [x] **Use `@tanstack/react-query` consistently across Auth & Account components:**
+  - Refactor `authApi.me()` in `App.tsx` to `useQuery`, and convert manual `useState(saving/error)` + `try/catch/finally` mutations in `LoginScreen.tsx`, `ProfileCard.tsx`, `SecurityCard.tsx`, and `DangerZoneCard.tsx` to `useMutation`.
+- [x] **Consolidate `api.ts` error handling:**
+  - Extract a shared `assertOk(response, fallbackMessage)` helper in `frontend/src/api.ts` used by both `request()` and `accountApi.downloadExport()`.
+- [x] **Use Tailwind v4 `@theme` utilities instead of hardcoded hex codes & drop dead CSS:**
+  - Replace hardcoded hex arbitrary classes (`text-[#ece7dc]`, `text-[#b6bfce]`, `text-[#7d8699]`, `text-[#e63946]`, `text-[#c8a96e]`, `text-[#6ea88b]`, etc.) across `frontend/src/**/*.tsx` with the generated `@theme` utilities (`text-ink-parchment`, `text-ink-silver`, `text-ink-ash`, `text-crimson-flare`, `text-astral-gold`, `text-spirit-sage`, etc.).
+  - Remove the unused `.crimson-card` and `.crimson-card-interactive` aliases from `frontend/src/index.css` and remove the redundant `crimson-card` class from `ConfirmDialog.tsx`.
+
+### 6.3 Phase 6 Verification
+- [x] Backend: install updated `requirements.txt`, run `python -m app.migrations`, and verify auth login/register/password-change, Pydantic whitespace rejection (`"   "` -> `422`), calendar event validation, and cascading nested list deletion on SQLite.
+- [x] Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors, verify the main JS chunk in `frontend/dist/assets/` is substantially smaller than `557 KB`, and verify `wouter` back-button navigation, `<dialog>` focus/Escape behavior, and `sonner` toasts.
+
+
+---
+
+## Phase 7: Final Bug Fix & Polish
+
+- [x] **Fix password whitespace stripping mismatch in `backend/app/schemas.py`:**
+  - Remove `model_config = ConfigDict(str_strip_whitespace=True)` from `AuthRegisterRequest` so `password` is never silently trimmed during registration (matching `AuthLoginRequest` and `AccountPasswordChange`).
+  - Use `Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]` on `display_name` and `Annotated[Optional[str], StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]` on `timezone` (and strip `invite_code` or keep `verify_invite_code` stripping it) while leaving `password` untouched.
+- [x] **Fix `<dialog>` padding backdrop-click false positive in `frontend/src/components/ui/ConfirmDialog.tsx`:**
+  - Set `p-0` on `<dialog>` and wrap its inner contents in `<div className="p-5">` so `e.target === dialogRef.current` only fires when clicking the backdrop outside the card, not on the 20px inner padding.
+- [x] **Skip duplicate `wouter` history entries in `frontend/src/App.tsx`:**
+  - In `navigateParams`, return early without calling `setLocation(...)` if `targetTab === current.tab && targetListId === current.listId`.
+- [x] **Verify:**
+  - Backend: confirm registering + logging in with a password containing a leading/trailing space succeeds, and whitespace-only `display_name` (`"   "`) still returns `422`.
+  - Frontend: run `npm --prefix frontend run build` with zero errors.
+
+
+---
+
+## Phase 8: Session Hardening, BiDi Polish & Auth Test Coverage
+
+### 8.1 Backend Session Security & Validation
+- [x] **Add `get_current_session` dependency (`backend/app/auth.py`, `backend/app/routers/account.py`):**
+  - Mirror `get_optional_session` with a `get_current_session` dependency returning `tuple[User, SessionInfo]` (raising the same `401` with `X-App-Auth-Required: 1` when unauthenticated).
+  - Use `get_current_session` in `POST /api/account/password` instead of manually decoding the session cookie a second time.
+  - Tighten `decode_session_token` integer checks to `type(payload.get("uid")) is int and type(payload.get("tv")) is int` (so booleans are not accepted as ints).
+- [x] **Add "Sign out all devices" endpoint (`backend/app/routers/account.py`, `frontend/src/api.ts`, `frontend/src/components/account/SecurityCard.tsx`):**
+  - Add `POST /api/account/logout-all` (`204 No Content`) that increments `current_user.token_version += 1`, commits, clears the current session cookie, and sets `Cache-Control: no-store`.
+  - Expose a "Sign Out All Devices" button in `SecurityCard` (with `ConfirmDialog` confirmation) so users have a quick way to revoke lost/stolen 90-day persistent sessions without changing their password.
+- [x] **Add cross-field session TTL validation in `backend/app/config.py`:**
+  - Add a `@model_validator(mode="after")` on `Settings` ensuring `session_ephemeral_max_age_seconds <= session_max_age_seconds` and `session_renew_after_seconds < session_max_age_seconds`.
+- [x] **Add `.gitattributes` at repository root (`endeavor-app/.gitattributes`):**
+  - Set `* text=auto eol=lf` to eliminate CRLF/LF drift warnings across Windows and Linux/Docker builds.
+- [x] **Add focused backend auth/session test suite (`backend/tests/test_auth_sessions.py`):**
+  - Add `pytest` (and `httpx` if needed for FastAPI `TestClient`) to a dev requirements file or verify in `.venv`, and test against an in-memory SQLite DB:
+    1. `remember_me=True` sets persistent cookie (`Max-Age` / `Expires`), `remember_me=False` sets session cookie and expires server-side after `session_ephemeral_max_age_seconds`.
+    2. Sliding renewal on `GET /api/auth/me` reissues the cookie once older than `session_renew_after_seconds` (and never renews `remember_me=False` cookies).
+    3. `POST /api/account/password` and `POST /api/account/logout-all` increment `token_version` and immediately reject previously issued tokens.
+    4. `Cache-Control: no-store` is present on `/api/auth/me`, `/api/auth/login`, `/api/auth/register`, and `/api/auth/logout`.
+    5. Passwords with leading/trailing spaces register and log in identically, while whitespace-only `display_name` returns `422`.
+
+### 8.2 Frontend Session Reliability & BiDi Polish
+- [x] **Enable sliding session renewal for long-lived PWA sessions (`frontend/src/App.tsx`):**
+  - On `authQuery` (`["auth", "me"]`), set `staleTime: 60 * 60 * 1000` (1 hour), `refetchOnWindowFocus: true`, and `refetchOnReconnect: true` so installed mobile PWAs and pinned tabs periodically hit `/api/auth/me` and renew the 90-day cookie without requiring full page reloads.
+- [x] **Cancel in-flight non-auth queries on logout / 401 (`frontend/src/App.tsx`):**
+  - Inside `clearNonAuthQueries()`, call `void queryClient.cancelQueries({ predicate })` immediately before `queryClient.removeQueries({ predicate })` so slow in-flight requests from a signed-out user cannot repopulate the cache after logout/account switch.
+- [x] **Prevent initial-load checkbox ripple flash on `LoginScreen.tsx`:**
+  - Because `rememberMe` defaults to `true`, `.crimson-checkbox-checked::after` fires `crimson-ripple` on mount. Avoid running the ripple animation on initial render (e.g., use a dedicated `crimson-checkbox-checked-static` class or only apply the ripple class after user interaction).
+- [x] **Fix Unicode surrogate-pair slicing for avatar initial (`frontend/src/components/AccountPanel.tsx`):**
+  - Replace `user.display_name.slice(0, 1).toUpperCase()` with `Array.from(user.display_name.trim())[0]?.toUpperCase() ?? "?"` so emoji/surrogate-pair display names don't render a broken character.
+- [x] **Refine compact row BiDi alignment (`frontend/src/components/todos/TodoTaskRow.tsx`, `frontend/src/components/todos/TodoListCard.tsx`, `frontend/src/components/calendar/CalendarEventCard.tsx`):**
+  - Keep `dir="auto"` (for accurate Hebrew/mixed-text BiDi ordering and punctuation) on single-line titles, and ensure inputs, textareas, and multi-line descriptions keep `.bidi-text` (`text-align: start`), while keeping compact single-line task/list/event rows aligned cleanly next to their left-side checkboxes/icons (`text-left` with `dir="auto"`) so short Hebrew items do not detach across wide cards.
+
+### 8.3 Phase 8 Verification
+- [x] Backend: run `pytest backend/tests/test_auth_sessions.py` and confirm all tests pass cleanly.
+- [x] Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero TypeScript or Vite errors.
+
+
+---
+
+## Phase 9: Journal Feature ("Diary Above the Fog" — Token Broker + Direct Drive + IndexedDB Vault)
+
+> **Core Principle:** Users' own resources hold their journal data. Zero journal text is ever stored in Neon PostgreSQL or passed through/logged by the FastAPI/Render backend.
+
+### 9.1 Backend Google Drive OAuth & Token Broker
+- [x] **Reuse existing `oauthtoken` table (zero new DB tables / migrations needed):**
+  - Store each user's Google Drive refresh token Fernet-encrypted under `provider = "google_drive"`, strictly scoped to `https://www.googleapis.com/auth/drive.file` (independent from `google_calendar`).
+- [x] **Configuration (`backend/app/config.py`, `backend/.env.example`, `SETUP_GOOGLE.md`):**
+  - Add optional `google_drive_redirect_uri: Optional[str] = None` to `Settings`. When unset but `google_redirect_uri` is set, automatically derive `https://<same-origin>/api/journal/auth/callback`.
+  - Document enabling **Google Drive API** and registering `https://<your-domain>/api/journal/auth/callback` in Google Cloud Console in `SETUP_GOOGLE.md`.
+- [x] **Drive OAuth service (`backend/app/google_drive.py`):**
+  - Mirror `google_calendar.py`'s clean architecture: injected `Session`, per-user `threading.Lock` on token refresh to avoid race conditions, `InstalledAppFlow` timeout guard for local desktop dev, and PKCE web OAuth flow (`endeavor_drive_oauth_state` or provider-tagged signed state cookie bound to `user_id`).
+  - Add `disconnect_drive(session, user_id)` with best-effort token revocation and call it inside `DELETE /api/account` (`backend/app/routers/account.py`) alongside `disconnect_calendar`.
+  - Register centralized exception handlers in `backend/app/main.py` for Drive not-configured / not-authenticated errors (ensuring `401` responses **never** include `X-App-Auth-Required: 1`).
+- [x] **Journal auth & token router (`backend/app/routers/journal.py`, `backend/app/schemas.py`):**
+  - Register under `/api/journal` (all endpoints set `Cache-Control: no-store` and use `Depends(get_current_user)` except OAuth callback using `Depends(get_optional_user)` with clean frontend error redirects):
+    - `GET /api/journal/status` -> `{ configured, authenticated, auth_mode, auth_start_url, account_email, message }`
+    - `POST /api/journal/auth` -> local desktop OAuth flow
+    - `GET /api/journal/auth/start` & `GET /api/journal/auth/callback` -> cloud web OAuth redirect back to `/?tab=journal&journal=connected` (or `journal_error=<code>` — never raw exception text)
+    - `DELETE /api/journal/auth` -> disconnect & revoke Drive token
+    - `POST /api/journal/token` (rate-limited via `slowapi`) -> decrypts `google_drive` token, refreshes if expired, and returns ONLY `{ access_token, expires_in, account_email }`. Returns `401` (without `X-App-Auth-Required: 1`) if unconnected or revoked.
+
+### 9.2 Frontend IndexedDB Vault, Offline Outbox & Direct Phone-to-Drive Client
+- [x] **In-memory-only Drive token handling (`frontend/src/lib/googleDriveJournal.ts`, `frontend/src/api.ts`):**
+  - Keep `access_token` strictly in JS memory (RAM) with expiry tracking—**never** write it to `localStorage`, `sessionStorage`, or IndexedDB. Clear it immediately on logout and `AUTH_REQUIRED_EVENT`.
+- [x] **On-device IndexedDB vault & offline outbox (`frontend/src/lib/journalDb.ts`):**
+  - Use a minimal package (e.g., `idb-keyval`) or clean IndexedDB wrapper, strictly namespaced by `user.id` + `YYYY-MM-DD` so multiple accounts on one device never share drafts.
+  - Store `{ date, title, content, updatedAt, driveFileId?, driveModifiedTime?, dirty: boolean }` locally so reading cached entries and writing/appending/editing is 0ms instant (works offline, works while Render sleeps, and lets non-Google users journal immediately on-device).
+  - Queue unsynced edits across multiple days safely—never discard local drafts on page reload, network drop, or 7-day OAuth expiry.
+- [x] **Direct Phone ↔ Google Drive REST client (`frontend/src/lib/googleDriveJournal.ts`):**
+  - Call Google Drive REST v3 (`https://www.googleapis.com/drive/v3/files` & `https://www.googleapis.com/upload/drive/v3/files`) directly from the browser over HTTPS/CORS with `Authorization: Bearer <access_token>`.
+  - Find or create the `Endeavor Journal` folder tagged with `appProperties: { endeavor_role: "journal_root" }` (so renaming/moving the folder in Drive still works; re-resolve if 404).
+  - Store one UTF-8 Markdown file per day (`YYYY-MM-DD.md`) with clean YAML frontmatter (`date`, `title`) + body, and Drive `appProperties` (`endeavor_date`, `endeavor_title`) so listing all dates/titles requires **1 single Drive `files.list` call**.
+  - On Drive `401`, refresh the in-memory token once via `POST /api/journal/token`; if that fails with `401`, keep all local drafts untouched and surface the inline 1-tap **Reconnect Google Drive** banner inside Journal.
+  - Explicit **Sync to Drive** flow: uploads all `dirty` local entries to Drive, pulls remote metadata/entries without overwriting unsynced local drafts, and updates sync status cleanly.
+
+### 9.3 Journal UI, Navigation & Account Integrations
+- [x] **Navigation & URL State (`frontend/src/App.tsx`, `frontend/src/components/account/IntegrationsCard.tsx`):**
+  - Expand mobile bottom nav to 4 tabs (`Lists` | `Calendar` | `Journal` | `Account`, 44px+ touch targets) and add a `Journal` pill in the desktop header (`Split | Lists | Calendar | Journal | Account`).
+  - Support `?tab=journal` in `parseNavParams`, handle `?journal=connected` / `?journal_error=...` toasts, and clear in-memory Drive tokens on logout/401.
+  - Add **Google Drive (Journal)** connect/disconnect card in `Account -> Integrations` alongside Google Calendar.
+- [x] **Journal Panel (`frontend/src/components/JournalPanel.tsx` + focused subcomponents under `frontend/src/components/journal/`):**
+  - **Minimal V1 (NO Mood strip).**
+  - **Date Navigation & Archive:** `< Prev` | clickable date opening a compact `react-day-picker` popover marking dates with entries (Astral Gold indicators) | `Next >` | `Today` + an **Archive** view with instant search across local/synced entries.
+  - **Three Writing Modes — `Append` | `Edit` | `Rewrite`:**
+    - **Append (default quick mode):** Displays the day's existing entry above and a quick bottom composer box. Tapping **Append** adds a timestamped Markdown section (`### HH:MM\n<text>`) to that day's entry in IndexedDB immediately.
+    - **Edit:** Opens the full day's title & Markdown body in an auto-growing textarea to modify existing text in place.
+    - **Rewrite:** Prompts via `ConfirmDialog` before clearing the body to start a fresh version safely.
+  - **Write / Preview Toggle:** Toggle between raw Markdown editing and rendered Markdown preview using `react-markdown` (**strictly NO raw HTML rendering — no `rehype-raw`, no `dangerouslySetInnerHTML`**), styled for Gray Fog / Parchment / Astral Gold headings.
+  - **Sync & Onboarding Controls:** Status pill (`On device` / `Pending sync (N)` / `Synced to Drive` in Spirit Sage), explicit **Sync to Drive** button, inline 1-tap **Connect / Reconnect Google Drive** banner (preserving unsynced drafts), and 1-click **Download `.md`** export.
+  - **Full Hebrew + English BiDi Support:** Apply `dir="auto"`, `.bidi-text`, and `<bdi>` on journal titles, composer/edit textareas, rendered Markdown paragraphs/headings/list items, and archive snippets.
+
+### 9.4 Phase 9 Verification & Doc Sync
+- [x] Backend: add `backend/tests/test_journal_auth.py` verifying `/api/journal/status`, `/api/journal/token` (`Cache-Control: no-store`, `401` without `X-App-Auth-Required`, token refresh, rate limit), disconnect, account deletion revocation, and multi-tenant isolation; run `pytest` and confirm all tests pass.
+- [x] Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors, and verify offline IndexedDB `Append`/`Edit`/`Rewrite`, `Write`/`Preview` toggle (no raw HTML execution), Hebrew + English BiDi rendering, and `.md` download.
+- [x] Update `AGENTS.md` (and `VISION.md` if anything changed during implementation) per Rule #7.
+
+
+---
+
+## Phase 10: Per-User Journal Styles, Rich Markdown & Reading UX
+
+> **Goal:** Let every user choose their own Journal style (`Default (Clean)` + 4 LOTM themes) with instant local load + cross-device sync, zero duplicated Journal logic, and complete rich `.md` Markdown rendering across every style.
+
+### 10.1 Backend Per-User Journal Preferences (`User.journal_prefs`)
+- [x] **Database & Migration (`backend/app/models.py`, `backend/alembic/versions/0005_user_journal_prefs.py`):**
+  - Add nullable `journal_prefs: Optional[str] = Field(default=None, sa_column=Column(Text, nullable=True))` on `User` storing compact JSON (`{"theme":"default","mode":"light","font":"sans","size":"md"}`), strictly preference metadata only (zero diary text).
+  - Create Alembic migration `0005_user_journal_prefs.py` (batch-safe for SQLite and PostgreSQL).
+- [x] **Schemas & API (`backend/app/schemas.py`, `backend/app/routers/account.py`):**
+  - Define strict Pydantic `JournalPreferences` (`theme: Literal["default", "roselle", "sefirah", "quill", "nighthawk"] = "default"`, `mode: Literal["light", "dark"] = "light"`, `font: Literal["sans", "serif"] = "sans"`, `size: Literal["sm", "md", "lg"] = "md"`) and `JournalPreferencesUpdate` (all fields optional).
+  - Include resolved `journal_prefs: JournalPreferences` in `UserRead` (so `GET /api/auth/me` hydrates preferences automatically with no extra round-trip).
+  - Add `PATCH /api/account/preferences` (`Depends(get_current_user)`, `Cache-Control: no-store`) returning updated `UserRead` (or `JournalPreferences`).
+
+### 10.2 Frontend Preference Store, Unified Appearance Picker & 5 Lazy-Loaded Shells
+- [x] **Hybrid Preference Hook (`frontend/src/hooks/useJournalPreferences.ts`, `frontend/src/api.ts`, `frontend/src/types.ts`):**
+  - Read `localStorage` (`endeavor:journal_prefs:${userId}`) synchronously on mount for zero theme flash and full offline support; hydrate/reconcile from `user.journal_prefs` (`["auth", "me"]`).
+  - Optimistically apply changes immediately (UI + `localStorage` + TanStack Query cache) and persist via `PATCH /api/account/preferences` in the background.
+  - Default new users to `{ theme: "default", mode: "light", font: "sans", size: "md" }`.
+- [x] **Unified `Aa / Style` Appearance Sheet (`frontend/src/components/journal/JournalAppearanceSheet.tsx`):**
+  - Single header button (`Aa / Style`) opening a bottom sheet on mobile / popover on desktop:
+    - 5 visual mini-preview swatch cards (`Default (Clean)`, `Roselle's Diary`, `Sefirah Castle`, `0-08: Real Notebook`, `Nighthawk Cabinet`) with instant live preview on tap.
+    - Light / Dark toggle (hidden/disabled for `sefirah`, which is always dark), Font (`Sans` / `Serif`), and Size (`Small` / `Medium` / `Large`).
+- [x] **Shared Journal Engine + 5 Lazy-Loaded Theme Shells (`frontend/src/components/journal/themes/`):**
+  - Keep **one** shared data/state engine (`JournalPanel.tsx`, `journalDb.ts`, `googleDriveJournal.ts`, `JournalSyncBanner.tsx`, `JournalMarkdownPreview.tsx`) — never duplicate Drive/IndexedDB/composer logic across themes.
+  - Drive shared colors & Markdown styling via semantic CSS custom properties (`[data-journal-theme][data-journal-mode]`) with explicit base ink `color` on every shell and `.md-prose` container (preventing body text inheritance bugs).
+  - Implement 5 `React.lazy` theme shells with plain-English dates (**no Roman numerals**), **Day Page / Scroll All / Cards (Tarot Deck)** views, **Focus Mode**, bookmark pinning, and Hebrew/English BiDi:
+    1. `DefaultShell`: Unthemed, low-glare Soft Light (`#f7f7f5` / `#20242a`) & Soft Dark (`#171a21` / `#dce2ec`), clean sans hierarchy, simple day pill strip.
+    2. `RoselleShell`: Dedicated background layer warped with SVG `<feTurbulence>` + `<feDisplacementMap>` for organic ragged goatskin edges (keeping text sharp), rawhide spine lacing, wax seal CTA, silk bookmark ribbon, Daylight / Candlelight modes.
+    3. `SefirahShell`: Live interactive `<canvas>` gray fog & clickable glowing crimson/gold prayer stars with ripple waves (respecting `prefers-reduced-motion`), obsidian-bronze altar.
+    4. `QuillNotebookShell`: Open 2-page hardcover spread on desktop (left Index page + right writing page), mathematically baseline-locked lined paper (`line-height === background-size`, `background-attachment: local`), Cream / Dark Paper modes.
+    5. `NighthawkShell`: Brushed metal filing drawer with pullable overlapping manila folder tabs, typed report sheet, angled rubber sync stamp, and red-string detective Corkboard archive (Day / Noir Slate modes).
+
+### 10.3 Rich `.md` Markdown Support & Mobile Formatting Toolbar
+- [x] **Rich Markdown Pipeline (`frontend/src/components/journal/JournalMarkdownPreview.tsx`):**
+  - Upgrade `react-markdown` pipeline with `remark-gfm`, `remark-math`, `rehype-katex` (importing `katex/dist/katex.min.css`), `remark-frontmatter` (rendered as a compact metadata card when YAML frontmatter is present), `rehype-highlight` (with light/dark token contrast matched to each theme's code block background), and `rehype-slug` (enabling `#anchor` links and clickable `[[TOC]]` / `[[*TOC*]]` Table of Contents).
+  - Support nested unordered/ordered/mixed lists (numeric/alpha, **no Roman numerals**), nested task checklists, aligned horizontally scrollable tables, multi-paragraph & nested blockquotes, footnotes (`[^1]` with `↩` return links), definition lists (`Term` / `: Definition`), images with alt/fallback, escaped characters, long unbroken token wrapping, full Unicode/Hebrew/English BiDi (`dir="auto"`, `.bidi-text`), and **safe** collapsible `<details><summary>` disclosures (**strictly NO `rehype-raw` or arbitrary raw HTML execution**).
+- [x] **Compact Mobile Markdown Formatting Toolbar (`frontend/src/components/journal/JournalMarkdownToolbar.tsx`):**
+  - 1-tap snippet buttons (`H2`, `B`, `I`, `S`, `Quote`, `List`, `Task`, `Code`) inserting/wrapping around the current composer selection cleanly on mobile and desktop.
+
+### 10.4 Phase 10 Verification & Future Polish
+- [x] Backend: add unit tests in `backend/tests/test_journal_prefs.py` covering default prefs on `/api/auth/me`, `PATCH /api/account/preferences` persistence, invalid enum rejection (`422`), and migration `0005`; run `pytest`.
+- [x] Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors; verify all 5 themes (Light & Dark where applicable), instant live switching, offline persistence, Focus Mode, Day / Scroll All / Cards views, and every construct in the Markdown Feature Lab fixture.
+- [x] Update `AGENTS.md` and `VISION.md` per Rule #7.
+
+### 10.5 On-Demand Theme Chunk Caching (Only Active Style on Device)
+- [x] **Exclude optional LOTM theme chunks from PWA precache (`frontend/vite.config.ts`):**
+  - Name the 4 optional LOTM theme shells with a `journal-theme-<name>` prefix via Rollup `manualChunks` (`RoselleShell` -> `journal-theme-roselle`, `SefirahShell` -> `journal-theme-sefirah`, `QuillNotebookShell` -> `journal-theme-quill`, `NighthawkShell` -> `journal-theme-nighthawk`), keeping `DefaultShell` precached for guaranteed offline availability.
+  - Add `globIgnores: ["**/journal-theme-*.{js,css}"]` to Workbox so unused styles are never pre-downloaded onto users' phones.
+  - Add a Workbox `runtimeCaching` `CacheFirst` rule (`cacheName: "endeavor-journal-themes"`) for `/\/assets\/journal-theme-.*\.(?:js|css)$/` so whichever optional style a user selects is fetched once on demand and cached for offline use.
+- [x] **Evict previous unused theme chunks & handle offline switch gracefully (`frontend/src/hooks/useJournalPreferences.ts`, `frontend/src/components/JournalPanel.tsx`):**
+  - When the user switches themes, best-effort prune stale `journal-theme-*` entries from the `endeavor-journal-themes` Cache Storage that do not match the newly selected theme so only the active style stays cached on the phone.
+  - Wrap the lazy `<ThemeShell />` in a lightweight error boundary that catches offline dynamic-import failures, shows a friendly Sonner toast (*"Connect to the internet once to load this style."*), and falls back cleanly to `DefaultShell` instead of crashing.
+
+---
+
+## Phase 11: Journal Sync Hardening, OAuth Deduplication & Bundle Optimization
+
+> **Goal:** Eliminate data-loss/conflict races in Drive sync & autosave, fix React 19 `setState` purity and shared Google OAuth revocation bugs, slash the 631 KB Markdown/KaTeX precache payload, and deduplicate the backend OAuth broker and frontend theme shells.
+
+### 11.1 Data Integrity, Sync Safety & React 19 Purity
+- [x] **Prevent clobbering in-flight local edits during Drive sync (`frontend/src/lib/googleDriveJournal.ts`):**
+  - After `await uploadEntryToDrive(userId, entryToUpload)` resolves, re-read `getLocalEntry(userId, local.date)` before writing back to IndexedDB.
+  - Only set `dirty: false` if `latest?.updatedAt === local.updatedAt`; if the user kept typing while the upload was in flight, preserve `latest.title`, `latest.content`, `latest.updatedAt`, and `dirty: true` while attaching `driveFileId` and `driveModifiedTime`.
+- [x] **Add remote conflict detection before overwriting Drive files (`frontend/src/lib/googleDriveJournal.ts`):**
+  - Before `PATCH`ing a dirty entry when `remoteMatch` exists, check whether `local.driveModifiedTime && remoteMatch.modifiedTime > local.driveModifiedTime` (or `!local.driveFileId && remoteMatch` with non-empty remote content).
+  - On conflict, download the remote entry and preserve both versions (e.g., append a clearly marked conflict section or save a conflict copy without silently overwriting the newer remote edits) and surface a clear toast notice so the user never loses multi-device work.
+- [x] **Fix premature debounce flush in `frontend/src/components/JournalPanel.tsx`:**
+  - Store `entriesByDate` in a ref (`entriesByDateRef`) so `persistEntry` depends only on `[userId]` (not `[entriesByDate, userId]`), preventing the unmount flush `useEffect` from firing on every save/state change.
+  - Track `justSaved` and `justSynced` timeouts in refs and clear them before rescheduling and on unmount.
+  - Refresh `todayDate` on `visibilitychange` / window focus so long-lived PWA sessions roll over cleanly past midnight.
+- [x] **Remove side effects from `setState` updater in `frontend/src/hooks/useJournalPreferences.ts`:**
+  - Track current `prefs` in a `prefsRef` and compute `next` *outside* `setPrefs(...)`.
+  - Perform `writeLocalPrefs`, `pruneUnusedThemeCache`, `queryClient.setQueryData`, `pendingWritesRef`, and `accountApi.updatePreferences(patch)` directly inside `updatePrefs` (never inside a `setPrefs(prev => ...)` updater) so React 19 StrictMode does not fire duplicate `PATCH` requests or render-phase warnings.
+- [x] **Purge local IndexedDB journal entries on account deletion (`frontend/src/lib/journalDb.ts`, `frontend/src/components/account/DangerZoneCard.tsx`):**
+  - Add `clearUserJournalData(userId: number)` in `journalDb.ts` (deleting all entries + cached folder ID for `userId`) and call it when `deleteAccount` succeeds so deleted accounts do not leave plaintext diary data in browser storage.
+- [x] **Security & privacy hardening in `frontend/src/lib/googleDriveJournal.ts` & `frontend/src/components/journal/JournalMarkdownPreview.tsx`:**
+  - Validate cached `folderId` matches `/^[a-zA-Z0-9_-]+$/` before interpolating into Google Drive `q` queries (falling back to folder search if invalid).
+  - Use `crypto.randomUUID()` (with fallback) for the multipart upload boundary in `uploadEntryToDrive`.
+  - Add `referrerPolicy="no-referrer"` to `<img />` in `SafeMarkdownImage` so external image URLs do not leak the app URL.
+
+### 11.2 Backend Shared OAuth Broker & Revocation Fix
+- [x] **Fix shared-client Google OAuth revocation bug (`backend/app/google_calendar.py`, `backend/app/google_drive.py`, `backend/app/services/google_oauth.py`):**
+  - Because Google Calendar and Google Drive share one app-level OAuth `client_id`, calling `https://oauth2.googleapis.com/revoke` when disconnecting Drive can silently revoke the user's Calendar grant too (and vice versa).
+  - Extract a shared `backend/app/services/google_oauth.py` module consolidating `_UserLock`, token lookup/save/disconnect, locked refresh, web OAuth flow, and status helpers used by both `google_calendar.py` and `google_drive.py`.
+  - Inside `disconnect`, delete the target provider's `OAuthToken` row first and **only** call `https://oauth2.googleapis.com/revoke` when **no other Google `OAuthToken` rows remain for that `user_id`** (e.g., disconnecting the last Google integration or deleting the account).
+- [x] **Minor backend polish & tests:**
+  - Include `journal_prefs` in `GET /api/account/export` (`backend/app/routers/account.py`).
+  - Generalize `_handle_google_http_error` log/detail message in `backend/app/main.py` from `"Google Calendar API ..."` to `"Google API ..."`.
+  - Add `path_separator = os` to `backend/alembic.ini` to eliminate Alembic deprecation warnings in `pytest`.
+  - Add a pytest test in `backend/tests/test_journal_auth.py` verifying that disconnecting Drive while Calendar is connected deletes only the Drive row and does **not** call `/revoke`, whereas disconnecting when it is the sole remaining Google token (or deleting the account) **does** call `/revoke`.
+
+### 11.3 Bundle Size Reduction, Lazy Markdown Preview & Theme Shell Deduplication
+- [x] **Slash the 631 KB Markdown/Highlight/KaTeX chunk & exclude from upfront PWA precache (`frontend/src/components/journal/JournalMarkdownPreview.tsx`, `frontend/vite.config.ts`):**
+  - Restrict `rehype-highlight` (`lowlight`) to `common` languages (or a curated ~15-language set) instead of bundling all ~190 highlight.js languages.
+  - Lazy-load `JournalMarkdownPreview` via `React.lazy` (with a lightweight loading placeholder) so users in Write mode or outside Journal do not download Markdown/KaTeX/Highlight JS upfront.
+  - Give the lazy Markdown preview chunk a dedicated prefix (e.g., `journal-markdown-preview`) and exclude both `**/journal-markdown-preview-*.{js,css}` and `**/KaTeX_*.{woff,woff2,ttf}` from Workbox `globPatterns` via `globIgnores`, caching them on demand with `CacheFirst` `runtimeCaching` instead.
+- [x] **Deduplicate shared UI across the 5 theme shells & consolidate frontmatter parsing:**
+  - Extract shared functional subcomponents (`JournalDayStrip`, `JournalEditorPane`, `JournalStreamList`) driven by lightweight theme class/slot configs so `DefaultShell`, `RoselleShell`, `SefirahShell`, `QuillNotebookShell`, and `NighthawkShell` shed ~2,500+ lines of copy-pasted JSX while preserving every theme's distinct visual identity and lazy-loaded chunks.
+  - Consolidate the duplicate YAML frontmatter parsing between `journalDb.ts` and `JournalMarkdownPreview.tsx` into one shared helper (and remove redundant `remark-frontmatter` if no longer needed).
+- [x] **Untrack TypeScript buildinfo cache:**
+  - Add `*.tsbuildinfo` to `.gitignore` and remove `frontend/tsconfig.app.tsbuildinfo` from git tracking (`git rm --cached frontend/tsconfig.app.tsbuildinfo`).
+
+### 11.4 Phase 11 Verification
+- [x] Backend: run `pytest -v` (all existing + new shared-client revoke tests pass, zero Alembic `path_separator` warnings).
+- [x] Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors; report the new chunk sizes in `frontend/dist/assets/` (comparing against the previous `630.8 KB` `JournalMarkdownToolbar` chunk) and verify Workbox precache manifest no longer includes KaTeX fonts or the lazy preview chunk.
+
+---
+
+## Phase 12: Task Ergonomics, Multi-Device Journal Sync Fix, GitHub Journal Storage & Live Tasks/Calendar Journal Context
+
+> **Goal:** Make daily task management effortless (drag-and-drop reordering, completed tasks at bottom, full multi-line task descriptions, collapsible Add composer), fix multi-device Google Drive journal syncing, add a private GitHub repository storage option for the Journal, and connect live Tasks & Calendar activity into each Journal day (automatically excluding deleted items).
+
+### 12.1 Backend: Task Timestamps, Reorder Endpoint & Longer Task Descriptions
+- [x] **Schema & Migration (`backend/app/models.py`, `backend/app/schemas.py`, `backend/alembic/versions/0006_todo_activity_and_long_titles.py`):**
+  - Add timezone-aware UTC `created_at` (non-null, defaulting to UTC now) and nullable `completed_at` (`DateTime(timezone=True)`) columns to `TodoNode`.
+  - Raise `TodoNode.title` limit from `255` to `1000` characters (`String(1000)` / `max_length=1000`) so multi-line task descriptions are never truncated.
+  - Create batch-safe Alembic migration `0006_todo_activity_and_long_titles.py` (works on SQLite and PostgreSQL; backfills existing rows' `created_at` safely).
+- [x] **Auto-Sort Finished Tasks, Timestamp Tracking & Batch Reorder (`backend/app/routers/todos.py`, `backend/app/services/todo_service.py`):**
+  - In `update_todo`, set `node.completed_at = _utc_now()` when a task transitions to `is_completed=True` and clear `node.completed_at = None` when unchecked.
+  - Update sibling sorting in `build_tree_index` to `(0 if n.is_list else (2 if n.is_completed else 1), n.position, n.id or 0)` so unfinished tasks stay in custom dragged order at the top and finished tasks automatically sit at the bottom.
+  - Add `POST /api/todos/reorder` accepting `{ parent_id: Optional[int], ordered_ids: list[int] }`: validate every ID belongs to `current_user` and shares `parent_id`, then update `position = 0, 1, 2, ...` atomically.
+  - Add `GET /api/todos/activity?date=YYYY-MM-DD`: using `current_user.timezone` (`zoneinfo.ZoneInfo` with UTC fallback), convert local day `[00:00, 24:00)` to UTC bounds and return `{ date, created: [...], completed: [...] }` of non-list `TodoNode` items (each with `id`, `title`, `list_path`, `is_completed`, `created_at`, `completed_at`). Deleted tasks are hard-deleted from `TodoNode` so they never appear.
+
+### 12.2 Frontend: Task UX Upgrades (Drag-and-Drop, Auto-Bottom, Multi-Line, Collapsible Composer)
+- [x] **Multi-Line Task Descriptions (`frontend/src/components/todos/TodoTaskRow.tsx`, `TodoListCard.tsx`, `TodoPanel.tsx`):**
+  - Remove `truncate` on task text in `TodoTaskRow.tsx`; render with `whitespace-pre-wrap break-words leading-snug` and `items-start` row alignment so the full task description is always visible across multiple rows.
+  - Use an auto-growing multi-line `<textarea>` when editing/creating tasks (`Enter` submits, `Shift+Enter` inserts newline on desktop; wraps naturally on mobile).
+  - Replace single-line `truncate` on `TodoListCard.tsx` and `TodoPanel.tsx` header titles with `line-clamp-2 break-words`.
+- [x] **Automatically Move Finished Tasks to Bottom (`frontend/src/components/TodoPanel.tsx`):**
+  - Partition/sort tasks by `(is_completed ASC, position ASC, id ASC)` including inside `toggleMutation`'s optimistic update so checking a task moves it to the bottom immediately and unchecking brings it back to active tasks.
+- [x] **Touch + Desktop Drag-and-Drop Reordering (`frontend/src/components/TodoPanel.tsx`, `TodoTaskRow.tsx`, `TodoListCard.tsx`):**
+  - Install `@dnd-kit/core`, `@dnd-kit/sortable`, and `@dnd-kit/utilities`.
+  - Add an explicit `GripVertical` drag handle (`touch-action: none`, 44px mobile touch target) on active tasks and lists so vertical page scrolling on phones never accidentally triggers a drag.
+  - Restrict dragging within active (unfinished) tasks and within lists separately; optimistically reorder in TanStack Query cache and persist via `POST /api/todos/reorder` (rolling back on error).
+- [x] **Collapsible Add List / Task Composer (`frontend/src/components/todos/TodoComposer.tsx`, `TodoPanel.tsx`):**
+  - Hide the composer form by default behind a sleek `+ New List` (root) or `+ Add Task / Sub-list` button at the top of the list view.
+  - Clicking expands the composer inline with auto-focus and a `Cancel` / `Esc` collapse control (auto-collapsing cleanly or letting users close it in 1 tap).
+
+### 12.3 Multi-Device Journal Sync Bug Fix (Google Drive & GitHub)
+- [x] **Automatic Initial Pull on New Devices (`frontend/src/components/JournalPanel.tsx`, `frontend/src/lib/googleDriveJournal.ts`):**
+  - Automatically trigger a background sync when `JournalPanel` mounts and the user's active storage provider is authenticated (and on window/tab refocus after a ~2-minute cooldown), so logging into the same Endeavor account on a computer or second phone immediately pulls all remote `.md` entries into the new device's IndexedDB.
+  - Track `hasSyncedThisSession` / `initialSyncing` so a fresh device with 0 local entries shows `"Syncing from Google Drive..."` (or GitHub) instead of falsely displaying a green `"Synced"` pill on an empty page.
+  - In `googleDriveJournal.ts`, sort `ensureJournalFolder` queries by `createdTime asc` so all devices deterministically select the original folder, and scan across all matching `endeavor_role='journal_root'` folders in `listRemoteEntries` so no entry is ever stranded if duplicate folders existed.
+
+### 12.4 Optional GitHub Repository Storage for Journal
+- [x] **Backend GitHub Journal Credential Broker (`backend/app/github_journal.py`, `backend/app/routers/journal.py`, `backend/app/schemas.py`, `backend/app/config.py`):**
+  - Extend `JournalPreferences` (`User.journal_prefs`) with `storage_provider: Literal["google_drive", "github"] = "google_drive"`.
+  - Reuse the existing `oauthtoken` table under `provider = "github"` storing Fernet-encrypted `{ token, owner, repo, branch, account_login }` (zero new DB tables, zero diary text on server).
+  - Support connecting via **Fine-Grained GitHub Personal Access Token (scoped to a single private repo)** + `owner/repo` (default `endeavor-journal`) + `branch` (default `main`) right out of the box, AND optionally support GitHub OAuth App (`GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET`) when configured.
+  - Expose `/api/journal/github/status`, `POST /api/journal/github/connect` (validates token + repo access via GitHub API before saving encrypted), `DELETE /api/journal/github/auth` (disconnect; also called on `DELETE /api/account`), and `POST /api/journal/github/token` (`Cache-Control: no-store`, rate-limited, returns RAM-only `{ access_token, owner, repo, branch, account_login }`).
+- [x] **Direct Browser ↔ GitHub REST Sync Client (`frontend/src/lib/githubJournal.ts`, `frontend/src/lib/journalDb.ts`, `frontend/src/components/account/IntegrationsCard.tsx`, `JournalPanel.tsx`):**
+  - Read/write `journal/YYYY-MM-DD.md` directly from browser to `https://api.github.com/repos/{owner}/{repo}/contents/journal/YYYY-MM-DD.md` using UTF-8 base64 encoding, keeping the GitHub token strictly in RAM (cleared on logout/401).
+  - Store `githubSha` on `JournalEntry` in IndexedDB for clean conflict detection (on 409 SHA mismatch, fetch remote file and preserve both versions as a conflict copy — zero silent overwrites).
+  - Add a **Storage Provider** switcher (`Google Drive` | `GitHub`) + **GitHub (Journal)** connect card in `Account -> Integrations` and inline setup banner in `JournalPanel`.
+
+### 12.5 Connect Tasks & Calendar Entries to the Journal (Live Pending + Permanent Finished History)
+- [x] **Live Pending Day Activity (`frontend/src/components/journal/JournalDayActivity.tsx`, `JournalPanel.tsx`, theme shells):**
+  - Query `GET /api/todos/activity?date=${selectedDate}` and (when Google Calendar is connected) `GET /api/calendar/events?date=${selectedDate}` for the active journal date.
+  - Render a clean, collapsible **"Day Activity"** section inside the Journal Day Page (styled via semantic CSS tokens across all 5 themes) showing **only still-pending items**:
+    - Unfinished tasks created on `selectedDate` (with local creation time + list path) — deleted unfinished tasks automatically disappear.
+    - Upcoming / still-in-progress calendar events on `selectedDate` — deleted upcoming events automatically disappear.
+- [x] **Write Finished Tasks & Finished Calendar Events Directly into the `.md` Entry (`frontend/src/lib/journalActivityLog.ts`, `frontend/src/lib/journalDb.ts`, `TodoPanel.tsx`, `JournalPanel.tsx`):**
+  - Track deduplication keys (`loggedActivityIds?: string[]`, e.g., `task:<id>`, `cal:<eventId>`) in `JournalEntry` (persisted in IndexedDB + YAML frontmatter `logged_activity` so multi-device sync never logs the same item twice).
+  - **When a task is marked completed** in `TodoPanel.tsx`: automatically append a clean Markdown line into today's local journal entry (e.g., under a `## Activity Log` section: `- [x] HH:MM — <task title> *(List Name)*`), mark the entry `dirty: true` so it syncs to Drive/GitHub, and **never delete it** from the `.md` entry if the task is deleted later.
+  - **When a calendar event finishes** (timed event `end <= now`, or all-day event on a past date `date < todayDate`): when viewing/loading that journal date while Google Calendar is connected, automatically append any unlogged finished calendar events directly into that day's `.md` entry (e.g., `- 🗓️ HH:MM–HH:MM — <summary>` or `- 🗓️ All day — <summary>`), mark `dirty: true`, and keep it permanently even if deleted from Google Calendar later.
+  - Avoid showing already-logged finished items in the live pending Day Activity strip so nothing is visually duplicated.
+
+### 12.6 Phase 12 Verification & Doc Sync
+- [x] Backend: add tests in `backend/tests/test_todo_enhancements.py` and `backend/tests/test_github_journal.py` covering `POST /api/todos/reorder`, auto-sorting finished tasks to bottom, `created_at`/`completed_at` & `GET /api/todos/activity` timezone boundaries (and confirming deleted tasks are excluded), 1000-char titles, migration `0006`, and GitHub journal connect/token/disconnect/multi-tenant isolation. Run full `pytest -v`.
+- [x] Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors; verify drag-and-drop reordering on mouse & touch, completed tasks sinking to bottom, multi-line long tasks, collapsible composer, automatic multi-device Drive pull, GitHub storage sync, and live Tasks + Calendar activity in all 5 Journal themes.
+- [x] Update `AGENTS.md` (and `VISION.md` if anything shifts) per Rule #7.
+
+---
+
+## Phase 13: Phase 12 Review Fixes (Activity Log Crash, IndexedDB Races, GitHub Sync & Cleanup)
+
+> **Goal:** Fix the critical `TodoActivityItem.list_path` runtime crash, eliminate IndexedDB read-modify-write races and stale-closure reorder rollbacks, tighten GitHub sync error/401/422 handling and scaling, clean up duplicated PAT forms and unused OAuth scaffolding, and remove migration `0006` sqlite3 deprecation warnings.
+
+### 13.1 Critical: Fix `TodoActivityItem.list_path` Contract Mismatch & Unhandled Rejections
+- [x] **Align `TodoActivityItem.list_path` to `string[]` (`frontend/src/types.ts`, `frontend/src/lib/journalActivityLog.ts`, `frontend/src/components/journal/JournalDayActivity.tsx`):**
+  - Update `TodoActivityItem.list_path` in `frontend/src/types.ts` from `string` to `string[]` to match backend `schemas.TodoActivityItem.list_path: list[str]`.
+  - In `frontend/src/lib/journalActivityLog.ts` (`syncFinishedActivityToDayEntry`), convert `task.list_path` with `task.list_path.join(" / ")` before passing `listPath` to `formatTaskActivityLine` (avoiding `TypeError: text.replace is not a function`).
+  - In `frontend/src/components/journal/JournalDayActivity.tsx`, render the `·` separator and `<bdi>` list path only when `task.list_path.length > 0`, displaying `task.list_path.join(" / ")`.
+  - Add `.catch(...)` error handling (e.g. `console.error` / non-blocking toast) on `syncFinishedActivityToDayEntry(...)` in `frontend/src/components/JournalPanel.tsx` and `logCompletedTaskToJournal(...)` in `frontend/src/components/TodoPanel.tsx` so IndexedDB or activity-logging failures never surface as unhandled promise rejections.
+
+### 13.2 High: Concurrency, Cache Safety & GitHub Sync Error Handling
+- [x] **Serialize local IndexedDB entry updates per `(userId, date)` (`frontend/src/lib/journalDb.ts`, `frontend/src/lib/journalActivityLog.ts`, `frontend/src/components/JournalPanel.tsx`):**
+  - Add a per-key in-memory promise queue helper in `journalDb.ts` (e.g., `updateLocalEntry(userId, date, updater)`) so concurrent `logCompletedTaskToJournal`, `syncFinishedActivityToDayEntry`, and `persistEntry` calls cannot overwrite each other when tasks are checked off rapidly or while a debounced editor draft flushes.
+  - Inside `JournalPanel.tsx`'s `persistEntry`, use `updateLocalEntry` so background `loggedActivityIds`, `driveFileId`, `driveModifiedTime`, and `githubSha` written to IndexedDB since the last render are always preserved instead of reading stale React state from `entriesByDateRef`.
+- [x] **Fix GitHub `PUT` HTTP `422` conflict misclassification & redundant `401` retry (`frontend/src/lib/githubJournal.ts`):**
+  - In `putGitHubFile`, only return `{ conflict: true }` on HTTP `409`, or on HTTP `422` **only** when GitHub's error message explicitly indicates a `sha` mismatch / existing file conflict (e.g. mentions `"sha"` or `"already exists"`). Surface the actual GitHub `422` error message for branch/path/validation failures instead of falling through to a misleading `404` on `fetchRemoteGitHubFile`.
+  - In `githubFetch`, stop retrying HTTP `401` by re-calling `mintGitHubToken()` when the newly returned PAT is identical to the failing token (clear RAM cache and throw `GitHubReconnectRequiredError` immediately so a revoked PAT does not trigger a wasted second GitHub API call).
+- [x] **Fix stale-closure cache rollback on failed todo reorder (`frontend/src/components/TodoPanel.tsx`):**
+  - In `reorderMutation.onError`, restore `variables.previous` to `["todos", variables.targetParentId]` instead of the closed-over `queryKey`, preventing cache corruption if the user navigates to another list before a slow reorder fails.
+
+### 13.3 Medium & Low: UX Polish, Scaling, Frontmatter & Backend Hygiene
+- [x] **Deduplicate GitHub PAT form & hydrate existing repo/branch on reconnect (`frontend/src/components/journal/GitHubConnectForm.tsx`, `JournalSyncBanner.tsx`, `IntegrationsCard.tsx`):**
+  - Extract a shared `<GitHubConnectForm />` component used by both `JournalSyncBanner.tsx` and `IntegrationsCard.tsx`.
+  - Hydrate `owner`, `repo`, and `branch` from `githubStatus` whenever the form opens (fixing `JournalSyncBanner.tsx` showing default `"endeavor-journal"`/`"main"` on reconnect).
+  - Add `autoComplete="off"` and `spellCheck={false}` on the Fine-Grained PAT password input so browsers/password managers do not offer to autofill or save the PAT as the Endeavor account password.
+- [x] **Use Git Trees API for listing remote GitHub journal files (`frontend/src/lib/githubJournal.ts`):**
+  - Replace `/contents/journal` directory listing (capped at 1,000 files) with `GET /repos/{owner}/{repo}/git/trees/{branch}?recursive=1` filtered to `^journal/\d{4}-\d{2}-\d{2}\.md$` (handling `404`/`409` empty-repo responses cleanly) so long-running journals never silently truncate past 1,000 daily entries.
+- [x] **Robust inline array parsing in frontmatter (`frontend/src/lib/frontmatter.ts`):**
+  - For `[...]` inline YAML arrays (`tags`, `logged_activity`), attempt `JSON.parse(rawValue)` first and fall back to comma-splitting only for unquoted legacy values so items containing literal commas are never corrupted.
+- [x] **Reuse shared local journal preference helper (`frontend/src/hooks/useJournalPreferences.ts`, `frontend/src/components/account/IntegrationsCard.tsx`):**
+  - Export a small `patchLocalJournalPrefs(userId, patch)` helper from `useJournalPreferences.ts` and call it from `IntegrationsCard.tsx` instead of duplicating `localStorage` read/merge/write logic.
+- [x] **Backend migration & config cleanup (`backend/alembic/versions/0006_todo_activity_and_long_titles.py`, `backend/app/config.py`, `backend/app/github_journal.py`, `backend/.env.example`):**
+  - In migration `0006`, bind `now.isoformat()` (or a typed `sa.table(...)` update) for the `created_at` backfill to eliminate Python 3.12+ sqlite3 datetime adapter deprecation warnings in `pytest`, and guard `downgrade()` against titles longer than 255 characters on PostgreSQL (e.g., truncate `SUBSTR(title, 1, 255)` before shrinking the column).
+  - Remove unused GitHub OAuth scaffolding (`github_client_id`, `github_client_secret`, `github_redirect_uri`, `oauth_available`, `auth_start_url`) until a real GitHub OAuth flow is implemented, keeping the backend lean and aligned with `frontend/src/types.ts`.
+
+### 13.4 Phase 13 Verification
+- [x] Backend: run `pytest -v` — all tests pass with **zero** sqlite3 datetime adapter deprecation warnings from `0005`/`0006` migrations (also check `0005` if it emits the same warning).
+- [x] Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors; verify completing a task in a nested list logs cleanly into the day's `.md` entry without crashing, pending tasks display `Work / Q4` properly (and no dangling `·` for root tasks), rapid task completions don't clobber each other, and reconnecting GitHub from the banner pre-fills the saved repo/branch.
+
+---
+
+## Phase 14: Bundle Slimming, CSS Splitting, Conditional Markdown Engines & Dead-Code Cleanup
+
+> **Goal:** Slash initial JS (`586 KB` → ~`250–300 KB`), initial CSS (`109 KB` → ~`55–65 KB`), and typical Journal Markdown Preview weight (`637 KB` → ~`150–170 KB`) while trimming ~700–900 lines of dead/duplicated UI code — with zero features removed and zero visual regressions.
+
+### 14.1 Route/Tab Code-Splitting & Main Entry Slimming
+- [x] **Lazy-load top-level panels in `frontend/src/App.tsx`:**
+  - Convert `TodoPanel`, `CalendarPanel`, `JournalPanel`, `AccountPanel`, and `LoginScreen` to `React.lazy()` wrapped in a lightweight `<Suspense>` fallback (`CrimsonStar` loading card), so the unauthenticated login screen and each active tab only load the JS they actually need.
+- [x] **Decouple RAM token clearing from `App.tsx` (`frontend/src/lib/journalTokenCache.ts`, `googleDriveJournal.ts`, `githubJournal.ts`, `App.tsx`):**
+  - Move the tiny RAM-only token clear/reset hooks (or dispatch a `JOURNAL_TOKENS_CLEAR_EVENT` `CustomEvent` / tiny 20-line `journalTokenCache.ts` module) out of `googleDriveJournal.ts` and `githubJournal.ts` so `App.tsx` never statically pulls the 1,000+ lines of Drive & GitHub sync engines into the main entry bundle.
+- [x] **Drop `date-fns` from `TodoTaskRow.tsx` (`frontend/src/components/todos/TodoTaskRow.tsx`):**
+  - Replace the 3-line `formatDueDate` (`parseISO`/`isValid`/`format`) with native `Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" })` parsing `YYYY-MM-DD` safely, keeping `date-fns` and `@date-fns/tz` 100% out of the main & Tasks chunks.
+  - Also pass `targetKey: queryKey` through `toggleMutation.onMutate` context in `frontend/src/components/TodoPanel.tsx` so `toggleMutation.onError` rolls back against `context.targetKey` instead of a stale closure.
+
+### 14.2 Split `journal-themes.css` & `react-day-picker/style.css` Out of `index.css`
+- [x] **Move `react-day-picker/style.css` out of `frontend/src/index.css`:**
+  - Remove `@import "react-day-picker/style.css";` from `index.css` and import it inside `CalendarPanel.tsx` and `JournalPanel.tsx` (so it only loads with Calendar or Journal).
+- [x] **Split `frontend/src/styles/journal-themes.css` (1,201 lines) along its existing section boundaries:**
+  - `frontend/src/styles/journal-base.css`: shared theme chrome & shell base styles → imported by lazy `JournalPanel.tsx`.
+  - `frontend/src/styles/journal-markdown.css`: Markdown prose, lists, tables, frontmatter, TOC, details, footnotes, KaTeX, and Highlight.js token contrast rules → imported only by lazy `JournalMarkdownPreviewImpl.tsx`.
+  - Per-theme CSS files (`theme-default.css`, `theme-roselle.css`, `theme-sefirah.css`, `theme-quill.css`, `theme-nighthawk.css`) → imported inside each respective lazy shell (`DefaultShell.tsx`, `RoselleShell.tsx`, `SefirahShell.tsx`, `QuillNotebookShell.tsx`, `NighthawkShell.tsx`), and delete the monolithic `journal-themes.css` + remove its `@import` from `index.css`.
+  - Keep every CSS rule/selector/token 100% identical so all 5 themes look unchanged in light & dark mode.
+
+### 14.3 Deduplicate KaTeX & Make KaTeX + Syntax Highlighting Conditional
+- [x] **Deduplicate `katex` in `frontend/package.json` & `package-lock.json`:**
+  - Pin `"katex": "^0.16.21"` in `frontend/package.json` (matching `rehype-katex@7`'s peer/dependency range `^0.16.0`) and run `npm install` so `node_modules` has one single deduplicated KaTeX version (eliminating the duplicate 4.1 MB nested copy and CSS/JS version mismatch).
+- [x] **Conditionally load KaTeX and a curated Highlight.js subset (`frontend/src/components/journal/JournalMarkdownPreviewImpl.tsx`, `frontend/vite.config.ts`):**
+  - Check whether the prepared Markdown body actually contains math delimiters (`\$`, `\\(`, `\\[`) before dynamically importing `remark-math`, `rehype-katex`, and `katex/dist/katex.min.css` (split into a dedicated `journal-markdown-math-*` chunk).
+  - Check whether the body actually contains fenced code blocks (```` ``` ```` or `~~~`) before dynamically importing `rehype-highlight` configured with a curated ~12-language subset (`javascript`, `typescript`, `python`, `bash`, `json`, `css`, `xml`, `sql`, `yaml`, `markdown`, `diff`, `plaintext` via `highlight.js/lib/languages/*`, split into a dedicated `journal-markdown-highlight-*` chunk) instead of all 37 `lowlight/common` languages.
+  - Ensure plain Markdown previews render immediately with zero extra network waterfall for math/code, and entries with math or code seamlessly upgrade once the on-demand chunk resolves (still strictly no `rehype-raw` / no `dangerouslySetInnerHTML`).
+- [x] **Update Workbox PWA precache & runtime caching (`frontend/vite.config.ts`):**
+  - Exclude the new on-demand chunks (`**/journal-markdown-math-*.{js,css}`, `**/journal-markdown-highlight-*.{js,css}`, and per-theme CSS `**/journal-theme-*.css`) from Workbox `globPatterns` via `globIgnores`, and cover them with `CacheFirst` `runtimeCaching` rules (preserving offline support for whichever theme/features the user actually uses).
+
+### 14.4 Dead Code Removal & Theme Shell Slimming
+- [x] **Remove dead `!bannerOnly` code from `frontend/src/components/journal/JournalSyncBanner.tsx`:**
+  - `JournalSyncBanner` is only ever rendered with `bannerOnly={true}` in `JournalPanel.tsx`. Remove the dead `!bannerOnly` action bar (~75 lines) and its unused props (`dirtyCount`, `hasCurrentEntry`, `syncing`, `onSync`, `onDownload`, `bannerOnly`), updating `JournalPanel.tsx` accordingly.
+- [x] **Deduplicate repeated chrome across the 5 theme shells (`frontend/src/components/journal/shared/`, `frontend/src/components/journal/themes/`):**
+  - Extract shared `JournalFocusBar` and `JournalDayStrip` helpers (configurable via theme class/label props) where identical wiring is duplicated across `DefaultShell`, `RoselleShell`, `SefirahShell`, `QuillNotebookShell`, and `NighthawkShell`, trimming ~600+ lines of repetitive JSX without altering any theme's unique visual aesthetic.
+
+### 14.5 Phase 14 Verification
+- [x] Backend: run `pytest -v` (ensure nothing regressed; 23 passed).
+- [x] Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors; report exact before-vs-after sizes for `index-*.js`, `index-*.css`, `journal-markdown-preview-*.js`, `journal-markdown-math-*.js`, `journal-markdown-highlight-*.js`, and Workbox precache total KiB, and confirm `node_modules/rehype-katex/node_modules/katex` no longer exists.
+- [x] Smoke-verify Login, Tasks (including drag-and-drop & due date display), Calendar, Account, and all 5 Journal themes (light/dark, Write/Preview with plain text, fenced code block, and LaTeX math).
+
+---
+
+## Phase 15: Journal UX Flow, Chronological Scroll All, Memory Deck & Selective Day Sync
+
+> **Goal:** Make opening the Journal feel calm and effortless (defaulting to chronological `Scroll All` at the bottom, renaming the card view to `Memory Deck`, tucking `Day Activity` unobtrusively below the composer), and let users explicitly choose **which days** to sync to Google Drive / GitHub instead of auto-pushing everything.
+
+### 15.1 Journal Reading & Writing Flow (`JournalPanel.tsx`, `JournalDayActivity.tsx`, `JournalStreamList.tsx`, 5 theme shells)
+- [x] **Default to `Scroll All` in chronological order (oldest at top → newest at bottom):**
+  - Change initial `viewTab` in `JournalPanel.tsx` from `"day"` to `"stream"` so opening the Journal lands calmly on reading your recent entries instead of an empty write box.
+  - Flip `Scroll All` sorting in `JournalStreamList.tsx` / `JournalPanel.tsx` to ascending chronological order (`a.date.localeCompare(b.date)` — oldest at top, newest at bottom).
+  - Auto-scroll to the bottom of the stream when entering `Scroll All` (when `streamSearch` is empty and after initial entries load/sync), while keeping the Search + `★ Pinned` header cleanly accessible and never jumping the scroll position while the user is typing a search filter.
+  - Add a clean 1-tap **`+ Write Today`** action button near the bottom of `Scroll All` (opening Today's Day Page in Append mode).
+- [x] **Rename "Tarot Deck" / "Cards" → `Memory Deck`:**
+  - Replace `"Tarot Deck"`, `"✦ Tarot Deck"`, `"✦ Tarot Seats"`, `"Journal Tarot Deck"`, and `"Cards"` tab labels and section titles with **`Memory Deck`** consistently across all 5 theme shells (`DefaultShell`, `RoselleShell`, `SefirahShell`, `QuillNotebookShell`, `NighthawkShell`) — keeping Nighthawk's Corkboard aesthetic/sub-label cleanly aligned if desired, while using plain English everywhere.
+  - Fix singular/plural count formatting (`1 note` vs `12 notes`) across all 5 shells.
+- [x] **Move `Day Activity` out of the way of writing (`JournalDayActivity.tsx`, 5 theme shells):**
+  - Move `{dayActivitySlot}` **below `<JournalEditorPane />`** (at the bottom of the Day Page) across all 5 theme shells so the user's entries and Append/Write composer sit immediately in view with zero scrolling past pending tasks/events.
+  - Default `JournalDayActivity` to **collapsed** (`useState(false)`) as a sleek 1-line bar (`Day Activity · N pending · Show ▾`) that expands on tap.
+
+### 15.2 Selective Manual Day Sync (`JournalPanel.tsx`, `JournalSyncPickerModal.tsx`, `googleDriveJournal.ts`, `githubJournal.ts`)
+- [x] **Keep uploads strictly manual (NO auto-push on edit):**
+  - Parameterize `syncJournalWithDrive(userId, options)` and `syncJournalWithGitHub(userId, options)` with `options?: { uploadDates?: string[] | "all" | "none"; pullRemote?: boolean }` (defaulting to `{ uploadDates: "all", pullRemote: true }`).
+  - Automatic background mount / refocus checks run **pull-only** (`{ uploadDates: "none", pullRemote: true }`) so a second device pulls remote updates without ever silently uploading local drafts the user hasn't chosen to sync.
+- [x] **Add a compact "Choose Days to Sync" Picker (`frontend/src/components/journal/JournalSyncPickerModal.tsx`):**
+  - When the user clicks the **Sync / Seal** button:
+    - If there are **0 unsynced local days**, immediately run a pull check (`{ uploadDates: "none", pullRemote: true }`) with zero extra modal friction.
+    - If there are **1 or more unsynced local days**, open a clean native `<dialog>` / bottom-sheet modal listing each unsynced local day (date, title or snippet, word/note count) with checkboxes (all selected by default, plus `Select all` / `Select none` quick toggles), an optional **"Also pull updates from Drive/GitHub"** checkbox (checked by default), and a **`Sync Selected (N)`** button.
+  - Only the checked dates are uploaded (unchecked days remain safely marked `dirty: true` in IndexedDB on the device until the user decides to sync them later).
+
+### 15.3 Phase 15 Verification & Doc Sync
+- [x] Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors; verify Journal opens on `Scroll All` at the bottom (oldest → newest), `Memory Deck` naming & `1 note` pluralization across all 5 themes, collapsed `Day Activity` below the composer, pull-only background refresh (zero auto-push), and selective per-day sync picker leaving unchecked days unsynced locally.
+- [x] Update `AGENTS.md` and check off Phase 15 in `IMPROVEMENT_PLAN.md` per Rule #7.
+
+### 15.4 Phase 15 Review Fixes
+- [x] **Reset auto-scroll refs when stream becomes inactive (`frontend/src/components/journal/shared/JournalStreamList.tsx`):**
+  - In `useAutoScrollStreamBottom`, when `entryCount === 0`, reset `hasScrolledRef.current = false` and `lastCountRef.current = 0` before returning so `QuillNotebookShell` (which stays mounted across tab switches) scrolls back to the bottom whenever the user re-enters `Scroll All`.
+- [x] **Prevent double-tap sync race & stale picker counts (`frontend/src/components/JournalPanel.tsx`, `frontend/src/components/journal/JournalSyncPickerModal.tsx`):**
+  - Guard `handleRequestSync` in `JournalPanel.tsx` with a `syncRequestingRef` (`try { ... } finally { syncRequestingRef.current = false }`) so rapid double-taps during `flushPendingEdit()` / `listLocalEntries()` cannot fire duplicate sync mutations.
+  - In `JournalSyncPickerModal.tsx`, intersect `selectedDates` against the current `dirtyEntries` dates when computing `selectedCount` and calling `onConfirm` so the counter never drifts if `dirtyEntries` updates while open.
+- [x] **Accurate pull-only toast when local unsynced drafts remain (`frontend/src/components/JournalPanel.tsx`):**
+  - Return `uploadDates` (or `pullOnly: boolean`) from `syncMutation.mutationFn`; when `uploaded === 0 && downloaded === 0 && !silent`, show `"No new updates on ${storageProviderLabel}."` if it was a pull-only sync with unsynced local entries still remaining, rather than `"Journal is up to date"`.
+- [x] **No-op early return in Drive & GitHub sync clients (`frontend/src/lib/googleDriveJournal.ts`, `frontend/src/lib/githubJournal.ts`):**
+  - When `!pullRemote && (uploadDates === "none" || (Array.isArray(uploadDates) && uploadDates.length === 0))`, return `{ uploaded: 0, downloaded: 0, conflicts: 0, totalEntries: localEntries.length }` without making an unnecessary remote list API call.
+- [x] Run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors and check off 15.4.
+
+### 15.5 Activity Log Bottom-Pinning & Edge-Case Polish
+- [x] **Prevent `extractActivityLog` from swallowing conflict copies or headings (`frontend/src/lib/journalActivityLog.ts`):**
+  - Broaden `NEXT_SECTION_RE` so capturing an `## Activity Log` block stops at **any** top-level Markdown heading (`/^(?:#{1,6}\s+)/`) or horizontal rule (`/^(?:---|\*\*\*|___)[ \t]*$/`), ensuring Drive/GitHub `---\n\n### Conflict Copy (...)` blocks and user-written headings below `## Activity Log` are never pulled into `activityLines`.
+- [x] **Tag `## Activity Log` sections & exclude from diary note counts (`frontend/src/components/journal/themes/types.ts`, `JournalCardDeck.tsx`, `NighthawkShell.tsx`, `JournalSyncPickerModal.tsx`, `JournalPanel.tsx`):**
+  - Add `isActivityLog?: boolean` to `JournalSection` and set `isActivityLog: true` on the extracted `## Activity Log` section returned by `splitEntrySections`.
+  - Add a `countDiaryNotes(content: string)` helper (counting sections where `!s.isActivityLog`) and use it in `JournalCardDeck`, `NighthawkShell` corkboard, `JournalSyncPickerModal`, and `JournalPanel` (`recentDays.sectionCount`) so auto-logged tasks/events never inflate the user's diary note count.
+- [x] **Render `## Activity Log` below the Append composer on Day Page (all 5 theme shells):**
+  - In `Append` mode across `DefaultShell`, `RoselleShell`, `SefirahShell`, `QuillNotebookShell`, and `NighthawkShell`, render non-activity diary sections (`!sec.isActivityLog`) above `<JournalEditorPane />`, and render the `isActivityLog` section cleanly **below** `<JournalEditorPane />` (right alongside collapsed `{dayActivitySlot}`), so the user always writes directly beneath their last diary note while keeping `## Activity Log` pinned at the very bottom of the Day Page, `Scroll All`, and the saved `.md` file.
+- [x] Run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors and check off 15.5.
+
+---
+
+## Phase 16A: Independent GitHub Wiki Vault, Versatile BYOK AI Librarian & Backend Wiki Broker
+
+> **Goal:** Build the standalone, Obsidian-compatible GitHub Wiki Vault template powered by a versatile BYOK nightly AI Librarian (`litellm` + Pydantic + modular `SCHEMA.md` & `wiki/skills/`), plus the decoupled backend storage broker (`github_wiki`) and per-user `User.wiki_prefs` preferences (zero wiki content on Neon or Render).
+
+### 16A.1 Standalone GitHub Wiki Vault Template & Versatile Nightly AI Librarian (`wiki-vault-template/`, `SETUP_WIKI.md`)
+- [x] **Create ready-to-use Vault starter kit (`wiki-vault-template/`):**
+  - `wiki/SCHEMA.md`: Vault constitution covering folder conventions, YAML frontmatter (`type`, `tags`, `aliases`, `sources`, `updated`), the 6 built-in archetypes (`hub`, `project`, `person`, `concept`, `chronicle`, `reference`), custom `wiki/vault.json` archetypes, bilingual Hebrew + English preservation (do not forcibly translate Hebrew terms/names), and strict `#no-wiki` opt-out rules.
+  - `wiki/vault.json`: Starter data-driven archetype & folder symbol/color registry (demonstrating custom archetypes with built-in glyph names, colors, and folder mappings).
+  - `wiki/index.md` and `wiki/log.md`: Starter master catalog and standardized append-only audit log (`## [YYYY-MM-DD] <mode> | ...`).
+  - **Modular Librarian Skills (`wiki/skills/`):**
+    - `wiki/skills/ingest.md`: Nightly ingest procedure (read `index.md` & `vault.json` first to prevent duplicate entities, strictly read-only source files, skip `#no-wiki`, update/create interlinked pages with `[[wikilinks]]` and `[[YYYY-MM-DD]]` date citations, flag contradictions rather than silently overwriting, update `index.md` and `log.md`).
+    - `wiki/skills/lint.md`: Health-check procedure (detect orphan pages, broken `[[wikilinks]]`, duplicate entities across Hebrew/English aliases, contradictory claims, and missing frontmatter `type:`).
+    - `wiki/skills/synthesize.md`: Weekly/monthly rollup synthesis (`wiki/summaries/YYYY-MM.md`).
+  - **Provider-Agnostic Compiler Script (`scripts/compile_wiki.py`, `scripts/requirements.txt`):**
+    - Built on `litellm`, `pydantic`, and `python-frontmatter` so any user can bring their own AI via env vars: `AI_MODEL` (default `gemini/gemini-2.5-flash`), `AI_API_KEY` (or provider-native `GEMINI_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY`), and optional `AI_API_BASE` (custom/local OpenAI-compatible endpoints).
+    - Supports `--mode ingest | lint | synthesize` and `--source-dir <path>` (reading from a checked-out separate Journal repository or local `raw/` directory).
+    - Tracks the last ingested source commit SHA (in `wiki/.state.json`) so each nightly run catches **every** journal file modified since the previous run (`git diff --name-only <last_sha> HEAD -- journal/`), filters out `#no-wiki` sections/files before sending anything to the LLM, enforces strict Pydantic structured JSON output with safe path validation (only allowing writes inside `wiki/`), and updates `index.md` & `log.md`.
+  - **GitHub Actions Cron Workflow (`.github/workflows/nightly-wiki.yml`):**
+    - Scheduled nightly (`cron: '55 21 * * *'` UTC = `23:55 UTC+2`, easily adjustable) + manual `workflow_dispatch` with mode picker (`ingest` | `lint` | `synthesize`).
+    - Supports checking out a separate private Journal repo via optional `JOURNAL_REPO` + `JOURNAL_READ_TOKEN` secrets (decoupled storage!), runs `scripts/compile_wiki.py`, and commits updates back to the Wiki repo with `[skip ci]`.
+  - **Setup Guide (`SETUP_WIKI.md`):** Clear step-by-step instructions to create the private `endeavor-wiki` repo, copy `wiki-vault-template/`, add `AI_API_KEY` + `AI_MODEL` + optional `JOURNAL_REPO`/`JOURNAL_READ_TOKEN` GitHub Secrets, and connect it in Endeavor.
+
+### 16A.2 Backend: Independent Wiki Storage Broker & Per-User Wiki Preferences
+- [x] **Database & Migration (`backend/app/models.py`, `backend/app/schemas.py`, `backend/alembic/versions/0007_user_wiki_prefs.py`):**
+  - Add nullable `wiki_prefs: Optional[str] = Field(default=None, sa_column=Column(Text, nullable=True))` on `User` + batch-safe Alembic migration `0007_user_wiki_prefs.py` (works on SQLite & PostgreSQL).
+  - Add strict Pydantic schemas `WikiPreferences` (`theme: Literal["default", "echoes", "tower", "chanis", "scriptorium", "mindisland"] = "default"`, `mode: Literal["light", "dark"] = "light"`, `font: Literal["sans", "serif"] = "sans"`, `size: Literal["sm", "md", "lg"] = "md"`) and `WikiPreferencesUpdate`.
+  - Include resolved `wiki_prefs` in `UserRead` (`GET /api/auth/me`) and `GET /api/account/export`, and add `PATCH /api/account/wiki-preferences` (`Depends(get_current_user)`, `Cache-Control: no-store`) returning updated `UserRead`.
+- [x] **Independent GitHub Wiki Credential Broker (`backend/app/github_journal.py`, `backend/app/routers/wiki.py`, `backend/app/routers/account.py`, `backend/app/main.py`):**
+  - Generalize `backend/app/github_journal.py` (or extract a shared `github_pat_store.py`) by `provider_key` so Journal uses `provider = "github"` and Wiki uses an entirely independent `provider = "github_wiki"` (default repo `endeavor-wiki`, branch `main`) in `oauthtoken` — disconnecting or changing one never affects the other.
+  - Ensure `DELETE /api/account` also disconnects/deletes `github_wiki`.
+  - Register `/api/wiki` router with `GET /api/wiki/github/status`, `POST /api/wiki/github/connect` (validates PAT + repo access via GitHub API before Fernet-encrypting), `DELETE /api/wiki/github/auth`, and rate-limited `POST /api/wiki/github/token` (`Cache-Control: no-store`, returns RAM-only `{ access_token, owner, repo, branch, account_login }`, `401` without `X-App-Auth-Required: 1` when disconnected).
+
+### 16A.3 Phase 16A Verification
+- [x] Backend: add `backend/tests/test_wiki_backend.py` testing `github_wiki` isolation from Journal's `github` token, connect/token/disconnect/account-delete cleanup, `wiki_prefs` defaults/PATCH/422 validation, migration `0007`, and `compile_wiki.py` unit tests (Pydantic validation, `#no-wiki` stripping, path traversal guard inside `wiki/`). Run `pytest -v`.
+- [x] Update `AGENTS.md` and check off Phase 16A in `IMPROVEMENT_PLAN.md` per Rule #7.
+
+### 16A.4 Phase 16A Review Fixes (`nightly-wiki.yml`, `compile_wiki.py`, `SETUP_WIKI.md`, `.gitignore`)
+- [x] **Fix invalid GitHub Actions `secrets.*` inside `if:` & harden workflow (`wiki-vault-template/.github/workflows/nightly-wiki.yml`, `SETUP_WIKI.md`):**
+  - Remove `secrets.JOURNAL_REPO` from the step-level `if:` expression (GitHub Actions rejects `secrets.*` inside `if:` with `Unrecognized named-value: 'secrets'`); use `vars.JOURNAL_REPO` cleanly (and update `SETUP_WIKI.md` to specify `JOURNAL_REPO` as a Repository Variable).
+  - Add top-level `concurrency: { group: wiki-librarian, cancel-in-progress: false }` so overlapping cron/manual runs cannot race on `git push`.
+  - Pass `LIBRARIAN_MODE: ${{ inputs.mode || 'ingest' }}` via step `env:` instead of interpolating `${{ ... }}` directly inside `run:` shell commands.
+- [x] **Close `#no-wiki` privacy bypass in frontmatter fallback (`wiki-vault-template/scripts/compile_wiki.py`):**
+  - Extend `_parse_frontmatter`'s regex fallback to parse YAML block-list items (`- no-wiki`) under `tags:`.
+  - Fail closed in `strip_no_wiki`: if `python-frontmatter` fails to parse YAML frontmatter and the raw frontmatter header mentions `no-wiki` or `no_wiki`, skip the entire file (`return None`).
+- [x] **Protect append-only `wiki/log.md` & validate `wiki/vault.json` JSON (`wiki-vault-template/scripts/compile_wiki.py`):**
+  - Add `"wiki/log.md"` to `_PROTECTED_WIKI_PATHS` (and update the system prompt to instruct the LLM to emit `"log_entry"` only, never overwrite `wiki/log.md`) so the 60-line truncated `log.md` context can never clobber historical audit logs.
+  - When an LLM update targets `wiki/vault.json`, validate `json.loads(content)` parses to a `dict` (and `archetypes`/`folders`, if present, are dicts) during upfront validation in `apply_updates` before writing any files.
+- [x] **Improve BYOK model compatibility, Unicode git diff & context cap (`wiki-vault-template/scripts/compile_wiki.py`):**
+  - Pass `drop_params=True` to `litellm.completion(**kwargs)` so Anthropic Claude and other models that don't accept OpenAI's `response_format={"type": "json_object"}` work cleanly instead of raising `UnsupportedParamsError`.
+  - Pass `-c core.quotepath=false` in `discover_source_files`'s `git diff --name-only` call so Hebrew/non-ASCII `.md` filenames are never octal-escaped and skipped.
+  - Add a configurable `AI_MAX_CONTEXT_CHARS` budget (e.g., default `120_000`) in `_load_existing_wiki_context` that always preserves `wiki/index.md`, `wiki/vault.json`, and recent `wiki/log.md` while prioritizing newest pages when a vault grows large.
+- [x] **Hygiene & tests (`.gitignore`, `backend/tests/test_wiki_backend.py`):**
+  - Replace hardcoded `backend/.../__pycache__/` lines in root `.gitignore` with a global `__pycache__/` rule.
+  - Add unit tests in `backend/tests/test_wiki_backend.py` covering YAML block-list `tags:\n  - no-wiki` (including malformed YAML frontmatter fail-closed), `wiki/log.md` direct-overwrite rejection, `wiki/vault.json` invalid-JSON rejection, and `core.quotepath=false` non-ASCII diff handling. Run `pytest -v` and check off 16A.4.
+
+---
+
+## Phase 16B: Independent `Library / Wiki` Tab — 6 Per-User Themes, Obsidian Reader & Interactive Graph View
+
+> **Goal:** Add a dedicated top-level `Library / Wiki` tab in Endeavor connected to the user's independent GitHub Wiki Vault, featuring an Obsidian-style Reading Room (`remark-wiki-link` + Backlinks + History), an interactive force-directed Graph View (`react-force-graph-2d` with custom LOTM symbols + extensible `wiki/vault.json` medallions), and all 6 per-user selectable styles (lazy-loaded & excluded from upfront PWA precache).
+
+### 16B.1 Navigation, Account Integrations & Hybrid Wiki Preferences
+- [x] **Top-Level `Library / Wiki` Tab (`frontend/src/App.tsx`, `frontend/src/api.ts`, `frontend/src/types.ts`):**
+  - Add `"wiki"` to `AppTab` (`?tab=wiki`, plus optional `?tab=journal&date=YYYY-MM-DD` support so clicking a `[[2026-12-14]]` journal link in the Wiki jumps straight to that day in the Journal tab!).
+  - Add the 5th tab (`Library` / `Wiki`) to both desktop navigation and mobile bottom nav (keeping 44px+ touch targets), lazy-loading `WikiPanel.tsx` and clearing RAM wiki GitHub tokens on logout / `AUTH_REQUIRED_EVENT`.
+  - Add an independent **Wiki Vault (GitHub)** connection card inside `Account -> Integrations` (`IntegrationsCard.tsx`), clearly separate from Journal storage.
+- [x] **Hybrid Wiki Preference Store & Appearance Sheet (`frontend/src/hooks/useWikiPreferences.ts`, `frontend/src/components/wiki/WikiAppearanceSheet.tsx`):**
+  - Mirror `useJournalPreferences`: read `localStorage` (`endeavor:wiki_prefs:${userId}`) synchronously on mount, reconcile with `user.wiki_prefs`, optimistically update UI + `localStorage` + TanStack Query cache, and persist via `PATCH /api/account/wiki-preferences`.
+  - Default new users to `{ theme: "default", mode: "light", font: "sans", size: "md" }`.
+  - Unified `Aa / Style` button opening a clean bottom sheet (mobile) / popover (desktop) with 6 visual swatch cards (`Default (Clean)`, `Hall of Echoes`, `White Tower Athenaeum`, `Chanis Gate Archive`, `Backlund Scriptorium`, `Mind Island Sanctuary`), Light/Dark toggle (for `default` & `scriptorium`), Font (`Sans` / `Serif`), and Size (`S` / `M` / `L`).
+
+### 16B.2 Fast Incremental GitHub Vault Sync, IndexedDB Cache & Graph Builder
+- [x] **Storage Adapter & Offline Cache (`frontend/src/lib/githubWiki.ts`, `frontend/src/lib/wikiDb.ts`, `frontend/src/lib/wikiGraph.ts`):**
+  - Define a clean `WikiStorageAdapter` interface (GitHub implemented now; ready for Google Drive / in-app BYOK later).
+  - Fetch the entire vault structure in **1 GitHub Git Trees API call** (`GET /repos/{owner}/{repo}/git/trees/{branch}?recursive=1`), cache pages (`wiki/**/*.md`) + `wiki/vault.json` in IndexedDB (`endeavor:wiki:v1:{userId}:...`) keyed by file `sha`, and only download files whose `sha` changed (plus remove deleted paths cleanly and purge on account deletion in `DangerZoneCard.tsx`).
+  - Parse YAML frontmatter (`type`, `tags`, `aliases`, `updated`) and extract `[[wikilinks]]` (ignoring fenced code blocks) to build normalized `{ nodes, links, backlinks, folders, vaultConfig }` in memory.
+  - Resolve node symbols via the **open-ended 4-level pipeline**:
+    1. Built-in 6 archetypes (`hub`, `project`, `person`, `concept`, `chronicle`, `reference`)
+    2. Custom archetypes defined in `wiki/vault.json` (`glyph` from ~20 reusable vector icons, or `icon`/`emoji`/`svg` + `color`, rendered inside each theme's signature medallion frame!)
+    3. Folder-name heuristics & deterministic folder color hashing
+    4. Graceful fallback to `concept` / framed monogram badge so unknown types never break.
+
+### 16B.3 Obsidian-Style Reader (`remark-wiki-link`) & Interactive Graph View (`react-force-graph-2d`)
+- [x] **NO Split View — Clean 2-Mode Toggle (`Graph View` ↔ `Reader`):**
+  - Match the approved V2 visual prototype (`C:\Users\aviad\.gemini\antigravity\brain\5ab400aa-388c-498d-acde-49efb858dfd1\scratch\lotm-wiki-library-themes-v2-browser.html`): spacious full-canvas **Graph View** and clean **Reader** (no crowded 3-column split).
+- [x] **Obsidian-Style Reading Room (`frontend/src/components/wiki/WikiReaderView.tsx`):**
+  - Install `remark-wiki-link` and integrate clickable `[[Page]]`, `[[Page|Alias]]`, and `[[YYYY-MM-DD]]` links cleanly into `JournalMarkdownPreview` (via an optional `onWikiLinkClick` prop — strictly NO `rehype-raw` / raw HTML!).
+  - Collapsible folder file tree (`Index & Log`, `Projects`, `People`, `Topics`, `Summaries`, plus any custom folders) with live search, Back / Forward navigation history, frontmatter metadata bar (archetype badge, `#tags`, last updated), **`◎ View Local Graph`** button, **Backlinks** section at the bottom, and full Hebrew + English BiDi.
+- [x] **Obsidian-Style Interactive Graph View (`frontend/src/components/wiki/WikiGraphView.tsx`, `wikiGraphSymbols.ts`):**
+  - Install `react-force-graph-2d` (lazy-loaded via `React.lazy` in its own chunk `wiki-graph-*`, excluded from upfront Workbox precache and cached on demand via `CacheFirst`).
+  - Render custom on-theme vector symbols via `nodeCanvasObject` and themed edges (e.g., pulsing Spirit Threads in Hall of Echoes, rotating Astral Orrery rings in White Tower, Vault Grid in Chanis Gate, Banker's Lamp glow in Scriptorium, Memory Island halos in Mind Island, clean minimal circles in Default) + Zoom Level-of-Detail (LOD) simplification when zoomed far out on large vaults.
+  - Support Global vs Local (1-hop neighbor) graph toggle, folder/category filter pills, node search, zoom/reset controls, hover/tap neighborhood highlighting, bottom preview bar (`Read Page →`), and double-click to open.
+- [x] **6 Lazy-Loaded Wiki Theme Shells & On-Demand PWA Caching (`frontend/src/components/wiki/themes/`, `frontend/vite.config.ts`):**
+  - Implement 6 `React.lazy` shells (`WikiDefaultShell`, `HallOfEchoesShell`, `WhiteTowerShell`, `ChanisGateShell`, `BacklundScriptoriumShell`, `MindIslandShell`) with per-theme CSS files (`wiki-theme-*.css`), explicit base ink colors on every surface, and offline error-boundary fallback to `WikiDefaultShell`.
+  - Exclude optional LOTM wiki theme chunks (`**/wiki-theme-*.{js,css}`) and `**/wiki-graph-*.{js,css}` from Workbox `globPatterns` via `globIgnores`, covering them with `CacheFirst` `runtimeCaching` and pruning stale unused wiki theme chunks on switch (matching Phase 10.5).
+
+### 16B.4 Phase 16B Verification & Doc Sync
+- [x] Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero TypeScript or Vite errors; verify Workbox precache excludes `wiki-theme-*` and `wiki-graph-*` chunks, verify all 6 themes (Light/Dark where applicable), clickable `[[wikilinks]]` + `[[YYYY-MM-DD]]` jump to Journal, Backlinks, Back/Forward history, Global/Local Graph View, custom `vault.json` archetype rendering, and Hebrew+English BiDi.
+- [x] Update `AGENTS.md`, `VISION.md`, and check off Phase 16B in `IMPROVEMENT_PLAN.md` per Rule #7.
+
+### 16B.5 Phase 16B Review Fixes
+- [x] **Fix React 19 impure nested `setState` in `frontend/src/components/WikiPanel.tsx`:**
+  - Combine `history` and `historyIdx` into a single atomic `nav` state (`{ history: string[]; index: number }`) so `seed`, `navigateToPage`, `handleGoBack`, `handleGoForward`, and `handleOpenLocalGraph` perform pure single-state transitions with zero nested `setState` calls inside updater functions.
+- [x] **Normalize `wiki/vault.json` colors to valid 6-digit hex (`frontend/src/lib/wikiGraph.ts`):**
+  - Add a `normalizeHexColor(raw: string | undefined, fallback: string): string` helper that expands 3-digit `#rgb` → `#rrggbb`, validates `/^#[0-9a-fA-F]{6}$/`, and falls back to a valid 6-digit hex color before assigning `page.color` / `folder.color` so `CanvasGradient.addColorStop` (`${color}88`) in `wikiGraphSymbols.ts` can never throw `SyntaxError` on custom `vault.json` colors.
+  - Remove the unused `customSvg` field if not rendered (keeping `wikiGraph.ts` lean).
+- [x] **Make `.font-reading-sans` / `.font-reading-serif` available in Wiki without visiting Journal (`frontend/src/styles/wiki-base.css` or `frontend/src/index.css`):**
+  - Define `.font-reading-sans` and `.font-reading-serif` in `index.css` (or `wiki-base.css`) so toggling Sans ↔ Serif in `WikiAppearanceSheet` works immediately even if `JournalPanel` / `journal-base.css` has not loaded yet.
+- [x] **Guard `decodeURIComponent`, clear stale cache on empty repo, and deduplicate H1 titles (`JournalMarkdownPreviewImpl.tsx`, `githubWiki.ts`, `WikiReaderView.tsx`):**
+  - Wrap `decodeURIComponent(href.slice(6))` in `JournalMarkdownPreviewImpl.tsx` in `try/catch` so malformed `%` sequences in `#wiki:` links never throw `URIError`.
+  - In `githubWiki.ts`, call `await clearUserWikiData(userId)` before `saveCachedWikiMeta(...)` on HTTP `404`/`409` (empty repo/branch) so deleted cached files do not reappear on reload.
+  - In `WikiReaderView.tsx`, strip a redundant leading `# <title>` line from `activePage.body` when it matches `activePage.title` (case-insensitively) so standard Obsidian pages don't show the title twice.
+- [x] **Small performance trims (`frontend/src/lib/wikiDb.ts`, `frontend/src/components/WikiPanel.tsx`):**
+  - Replace `Promise.all(matching.map((k) => get(k)))` in `wikiDb.ts` (`listCachedWikiFiles`) with a single batched `getMany<CachedWikiFile | undefined>(matching)` call.
+  - Replace `formatDistanceToNow` from `date-fns` in `WikiPanel.tsx` with a tiny native `Intl.RelativeTimeFormat` helper to drop the extra `en-US` locale chunk from `WikiPanel`.
+- [x] Run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors and check off 16B.5.
+
+### 16B.6 Graph View Camera Polish (`frontend/src/components/wiki/WikiGraphView.tsx`)
+- [x] **Eliminate two-step zoom bounce on small graphs:**
+  - In `fitGraphSafely`, compute the bounding box via `fg.getGraphBbox()` (when available and finite) and transition directly to `centerAt((x[0] + x[1]) / 2, (y[0] + y[1]) / 2, durationMs)` + `zoom(Math.min(1.2, Math.max(0.35, targetZoom)), durationMs)` using the padded viewport dimensions `(width - 136, height - 136)` — falling back to `zoomToFit(durationMs, 68)` only if `getGraphBbox()` returns `null`. This removes the delayed `fitClampTimerRef` timeout and the visible zoom-in-then-bounce-out animation on small graphs / Local view.
+- [x] **Avoid overlapping fit animations on `Reset camera`:**
+  - In the `Reset camera` button handler, check whether `folderFilter !== "all" || searchQuery.trim().length > 0`. If filters were active, reset them and let `handleEngineStop` auto-fit the newly unfiltered graph (avoiding a competing `fitGraphSafely(320)` call on the stale filtered graph); otherwise call `fitGraphSafely(320)` directly.
+- [x] Run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors and check off 16B.6.
+
+---
+
+## Phase 17: Codebase Consolidation, Deduplication & Frontend Unit Test Suite
+
+> **Goal:** Eliminate ~1,000+ lines of frontend duplication across Journal and Wiki, break up oversized orchestrator components (`JournalPanel`, `IntegrationsCard`, `JournalMarkdownPreviewImpl`), shrink the on-demand syntax-highlighting chunk from `175 KB` → ~`50 KB`, polish minor backend consistency, and bring frontend test coverage up to production standard with `vitest` — with zero feature or visual changes.
+
+### 17.1 Consolidate Duplicated Frontend Infrastructure
+- [x] **Shared `ChunkErrorBoundary` & `createRetryableLazy` (`frontend/src/components/ui/ChunkErrorBoundary.tsx`, `frontend/src/lib/lazyRetry.ts`):**
+  - Replace the 3 duplicated error-boundary classes (`PreviewChunkErrorBoundary` in `JournalMarkdownPreview.tsx`, `ThemeChunkErrorBoundary` in `JournalPanel.tsx`, `ChunkErrorBoundary` in `WikiPanel.tsx`) and duplicated `createRetryableLazy` / `createRetryableShell` helpers with one shared `ChunkErrorBoundary` and `createRetryableLazy`.
+- [x] **Unified YAML frontmatter & GitHub helper utilities (`frontend/src/lib/frontmatter.ts`, `frontend/src/lib/wikiGraph.ts`, `frontend/src/lib/githubCommon.ts`, `githubJournal.ts`, `githubWiki.ts`):**
+  - Extend `frontmatter.ts` (`parseYamlFrontmatter` / `parseInlineYamlArray`) to also parse `type`, `aliases`, `sources`, and `updated` (supporting both inline arrays and block lists), then remove the duplicated `parseInlineList` & `parseWikiFrontmatter` implementation from `wikiGraph.ts` so there is one single frontmatter parser across the frontend.
+  - Extract shared `encodeUtf8Base64`, `decodeUtf8Base64`, and `buildGitHubHeaders` into `frontend/src/lib/githubCommon.ts` and reuse in both `githubJournal.ts` and `githubWiki.ts`.
+- [x] **Generic hybrid preference hook (`frontend/src/hooks/useSyncedPreferences.ts`, `useJournalPreferences.ts`, `useWikiPreferences.ts`):**
+  - Extract the shared `localStorage` + Cache Storage theme pruning + optimistic TanStack Query + background `PATCH` reconciliation engine into one generic `useSyncedPreferences<T, TPatch>(...)` hook, reducing `useJournalPreferences.ts` and `useWikiPreferences.ts` to thin typed wrappers (~40–50 lines each).
+- [x] **Shared `<AppearanceSheet />` component (`frontend/src/components/ui/AppearanceSheet.tsx`, `JournalAppearanceSheet.tsx`, `WikiAppearanceSheet.tsx`):**
+  - Extract the identical modal backdrop, Escape handler, theme swatch grid, Light/Dark toggle, Font toggle, and Size toggle into one shared `<AppearanceSheet />` driven by a `swatches` config array so `JournalAppearanceSheet` and `WikiAppearanceSheet` become thin config wrappers.
+
+### 17.2 Modularize Oversized Components & Shrink Highlight Chunk
+- [x] **Split `JournalPanel.tsx` (1,133 lines) into focused hooks (`frontend/src/hooks/useJournalSync.ts` or similar, `JournalPanel.tsx`):**
+  - Extract the Drive/GitHub sync mutation, OAuth/PAT connect mutations, auto-pull/refocus effects, and selective sync picker trigger logic out of `JournalPanel.tsx` so `JournalPanel.tsx` focuses on layout, draft editing, and shell wiring (~500–600 lines max).
+- [x] **Extract pure Markdown preprocessing from `JournalMarkdownPreviewImpl.tsx` (`frontend/src/lib/markdownPreprocess.ts`):**
+  - Move `hasMathDelimiters`, `hasFencedCodeBlocks`, `normalizeLatexMath`, `extractHeadings`, `splitSpecialBlocks`, and `remarkDefinitionLists` out of `JournalMarkdownPreviewImpl.tsx` into `frontend/src/lib/markdownPreprocess.ts` so they are clean, decoupled, and directly unit-testable.
+- [x] **Deduplicate `IntegrationsCard.tsx` (744 lines) & 6 Wiki shell headers:**
+  - Extract a small reusable `<IntegrationRowCard />` inside `frontend/src/components/account/` to eliminate the 4x repeated status-badge/action-button/card wrapper boilerplate in `IntegrationsCard.tsx`.
+  - Extract shared `WikiHeaderActions` (or `WikiViewToggle`) across the 6 wiki shells so the `Reader | Graph View` toggle, sync button, and `Aa / Style` button aren't copy-pasted 6 times while preserving every theme's exact styling and lazy chunks.
+- [x] **Replace `rehype-highlight` with direct curated `lowlight` (`frontend/src/components/journal/markdownHighlightPlugins.ts`, `frontend/package.json`):**
+  - Replace `rehype-highlight` (which statically pulls all 37 `lowlight/common` languages internally, bloating `journal-markdown-highlight-*.js` to `174.6 KB`) with a tiny ~25-line custom rehype plugin calling `createLowlight(CURATED_LANGUAGES)` directly (and remove `rehype-highlight` from `package.json`, adding `lowlight` explicitly if needed), shrinking `journal-markdown-highlight-*.js` to ~`50–70 KB` while preserving identical syntax highlighting and `.hljs` classes.
+
+### 17.3 Backend Consistency & Hardening
+- [x] **Add `Cache-Control: no-store` to Calendar OAuth redirects (`backend/app/routers/calendar.py`):**
+  - Set `Cache-Control: no-store` and `Pragma: no-cache` on `/api/calendar/auth/start` and `/api/calendar/auth/callback` (matching `routers/journal.py` and `routers/wiki.py`).
+- [x] **Align GitHub PAT service location (`backend/app/services/github_pat.py`, `backend/app/github_journal.py`):**
+  - Move the shared GitHub PAT logic (now serving both Journal `github` and Wiki `github_wiki`) into `backend/app/services/github_pat.py` (matching `services/google_oauth.py` and `services/todo_service.py`), updating router and test imports cleanly (remove the misleading `github_journal.py` filename).
+
+### 17.4 Frontend Unit Test Suite (`vitest`)
+- [x] **Add `vitest` (`frontend/package.json`) and unit tests for pure frontend engines (`frontend/src/lib/__tests__/`):**
+  - Install `vitest` as a devDependency and add `"test": "vitest run"` to `frontend/package.json`.
+  - Write fast, focused unit tests covering:
+    - `frontmatter.ts`: quoted/unquoted values, inline JSON arrays with commas, block lists, `logged_activity`, `aliases`, `sources`, `type`.
+    - `journalActivityLog.ts`: `extractActivityLog` (fence-awareness, stopping on headings & `---` conflict copies), `appendDiaryBlockBeforeActivityLog`, `appendLinesToActivityLog`, `formatTaskActivityLine`, `isCalendarEventEnded`.
+    - `wikiGraph.ts`: `normalizeHexColor` (`#rgb`, `#rrggbb`, invalid CSS names), `extractWikiLinks` (aliases, `#heading`, fenced code ignored, `[[TOC]]` ignored), `buildWikiVaultGraph` (backlinks, `[[YYYY-MM-DD]]` journal nodes, custom `vault.json` archetypes, case-insensitive alias resolution).
+    - `markdownPreprocess.ts`: `hasMathDelimiters` (ignoring code blocks & single `$50`), `normalizeLatexMath`, `splitSpecialBlocks` (`[[TOC]]`, `<details>`).
+    - `themes/types.ts`: `splitEntrySections` (`isActivityLog: true` at bottom), `countDiaryNotes` (excludes Activity Log), `buildEntrySnippet` (prefers diary prose over activity bullets).
+
+### 17.5 Phase 17 Verification
+- [x] Backend: run `pytest -v` — all 34+ tests pass (including Calendar `no-store` assertion).
+- [x] Frontend: run `npm --prefix frontend run test` (`vitest run`) — all unit tests pass; run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors and report updated chunk sizes (confirming `journal-markdown-highlight-*.js` dropped significantly) and total LOC trimmed.
+- [x] Update `AGENTS.md` (reflecting `services/github_pat.py` and `vitest` test command) and check off Phase 17 in `IMPROVEMENT_PLAN.md` per Rule #7.
+
+### 17.6 Phase 17 Review Polish
+- [x] **Stabilize sync listener dependencies (`frontend/src/hooks/useJournalSync.ts`):**
+  - Destructure `const { mutate: runSync, isPending: isSyncPending } = syncMutation` and mirror `isSyncPending` in a ref (`isSyncPendingRef`) for the `focus`/`visibilitychange` listener, so the event-listener `useEffect` depends only on `[isStorageConnected, runSync]` instead of re-attaching listeners on every `syncMutation` state transition, and update the remaining effects/callbacks to reference `runSync` / `isSyncPending` instead of the full `syncMutation` object.
+- [x] **Avoid false-positive auto-highlighting on explicit unknown or `nohighlight` code fences (`frontend/src/components/journal/markdownHighlightPlugins.ts`):**
+  - Lowercase `lang` before calling `lowlight.registered(lang)`.
+  - Skip highlighting when `classes` contains `nohighlight`/`no-highlight` or `lang` is `"nohighlight"`/`"no-highlight"`.
+  - When an explicit `lang` is specified (`lang !== null`) and not registered in the curated `lowlight` set, leave the block unhighlighted (plain code with `.hljs` styling) instead of running `lowlight.highlightAuto(rawCode)`; only call `lowlight.highlightAuto(rawCode)` for unlabeled fenced blocks (`lang === null`).
+- [x] Run `npm --prefix frontend run test` and `npm --prefix frontend run build` with zero errors, and check off 17.6 in `IMPROVEMENT_PLAN.md`.
+
+### 17.7 Bounded Scroll All Review Fixes (`JournalStreamList.tsx` & `QuillNotebookShell.tsx`)
+- [x] **Fix `useAutoScrollStreamBottom` StrictMode / pre-frame cancellation bug (`frontend/src/components/journal/shared/JournalStreamList.tsx`):**
+  - Move `hasScrolledRef.current = true` and `lastCountRef.current = entryCount` *inside* the `requestAnimationFrame` callback (right after `el.scrollTop = el.scrollHeight` runs when `el` is present), so React `<StrictMode>` double-invocation or a pre-frame re-render cancelling `rafId` does not permanently suppress the initial scroll-to-bottom.
+- [x] **Keep initial bottom scroll pinned during lazy Markdown chunk expansion (`frontend/src/components/journal/shared/JournalStreamList.tsx`):**
+  - When the initial auto-scroll runs, attach a short-lived `ResizeObserver` on the scroll container's child content wrapper (or observe `el` + its first element child) that re-applies `el.scrollTop = el.scrollHeight` as lazy `JournalMarkdownPreviewImpl` content finishes rendering, disconnecting automatically after ~500ms or immediately on any user scroll/interaction (`wheel`, `touchstart`, `pointerdown`, `keydown`) and on effect cleanup.
+- [x] **Add keyboard accessibility to bounded Scroll All containers (`JournalStreamList.tsx` & `QuillNotebookShell.tsx`):**
+  - Add `tabIndex={0}` and `aria-label` (`aria-label={heading}` in `JournalStreamList.tsx`, `aria-label="All Notebook Pages"` in `QuillNotebookShell.tsx`) to the `overflow-y-auto` scroll container so keyboard users can focus and scroll the stream with Arrow/Page keys.
+- [x] Run `npm --prefix frontend run test` and `npm --prefix frontend run build` with zero errors, and check off 17.7 in `IMPROVEMENT_PLAN.md`.
+
+### Future Polish Backlog
+- [ ] **Iterative Journal Design Improvements:** Ongoing visual refinement of all 5 journal styles (material realism, mobile touch ergonomics, animation polish, contrast tuning, and potential future themes) as daily usage highlights improvements.

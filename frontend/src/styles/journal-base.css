@@ -1,0 +1,104 @@
+/* ==========================================================================
+   Endeavor Journal — Shared Reading Fonts, Animations, Shell Base & Ribbons
+   ========================================================================== */
+
+.font-reading-sans {
+  font-family: "Plus Jakarta Sans", "Heebo", system-ui, -apple-system, sans-serif;
+}
+
+.font-reading-serif {
+  font-family: "Palatino Linotype", "Book Antiqua", Georgia, "Heebo", "Times New Roman", serif;
+}
+
+.font-typewriter {
+  font-family: "Courier New", Courier, ui-monospace, monospace;
+}
+
+@keyframes journal-stamp-slam {
+  0% {
+    transform: scale(1.42) rotate(-14deg);
+    opacity: 0.15;
+  }
+  70% {
+    transform: scale(0.95) rotate(-7deg);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1) rotate(-7deg);
+    opacity: 1;
+  }
+}
+
+@keyframes journal-ink-settle {
+  0% {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.journal-stamp-anim {
+  animation: journal-stamp-slam 200ms cubic-bezier(0.2, 0.9, 0.3, 1.15);
+}
+
+.journal-ink-settle {
+  animation: journal-ink-settle 220ms ease-out;
+}
+
+/* Explicit base ink on every theme shell */
+.journal-shell {
+  color: var(--j-ink);
+}
+
+/* Shared Silk Bookmark Ribbon & Tarot Deck Cards */
+.journal-silk-ribbon {
+  position: absolute;
+  top: -1px;
+  inset-inline-end: 24px;
+  width: 24px;
+  transition: height 220ms cubic-bezier(0.2, 0.9, 0.3, 1.2);
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 78%, 0 100%);
+  cursor: pointer;
+  z-index: 30;
+}
+
+.journal-tarot-dark {
+  background: linear-gradient(180deg, #13182b 0%, #0b0e1a 100%);
+  color: #ece7dc;
+  border: 1.5px solid rgba(200, 169, 110, 0.58);
+  box-shadow:
+    0 12px 26px rgba(0, 0, 0, 0.48),
+    inset 0 0 0 4px #0c101d,
+    inset 0 0 0 5px rgba(200, 169, 110, 0.22);
+  transition: transform 200ms ease, border-color 200ms ease;
+}
+
+.journal-tarot-dark:hover {
+  transform: translateY(-3px);
+  border-color: rgba(200, 169, 110, 0.95);
+}
+
+.journal-tarot-light {
+  background: linear-gradient(180deg, #f8efd9 0%, #e5d2ab 100%);
+  color: #281b11;
+  border: 1.5px solid #9f7c42;
+  box-shadow:
+    0 10px 22px rgba(0, 0, 0, 0.22),
+    inset 0 0 0 4px #efe3c6,
+    inset 0 0 0 5px rgba(159, 124, 66, 0.35);
+  transition: transform 200ms ease;
+}
+
+.journal-tarot-light:hover {
+  transform: translateY(-3px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .journal-stamp-anim,
+  .journal-ink-settle {
+    animation: none;
+  }
+}
