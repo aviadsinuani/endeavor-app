@@ -982,5 +982,14 @@ Goal: Strip remaining dead code, reduce bundle bloat, and replace hand-rolled ut
   - When an explicit `lang` is specified (`lang !== null`) and not registered in the curated `lowlight` set, leave the block unhighlighted (plain code with `.hljs` styling) instead of running `lowlight.highlightAuto(rawCode)`; only call `lowlight.highlightAuto(rawCode)` for unlabeled fenced blocks (`lang === null`).
 - [x] Run `npm --prefix frontend run test` and `npm --prefix frontend run build` with zero errors, and check off 17.6 in `IMPROVEMENT_PLAN.md`.
 
+### 17.7 Bounded Scroll All Review Fixes (`JournalStreamList.tsx` & `QuillNotebookShell.tsx`)
+- [x] **Fix `useAutoScrollStreamBottom` StrictMode / pre-frame cancellation bug (`frontend/src/components/journal/shared/JournalStreamList.tsx`):**
+  - Move `hasScrolledRef.current = true` and `lastCountRef.current = entryCount` *inside* the `requestAnimationFrame` callback (right after `el.scrollTop = el.scrollHeight` runs when `el` is present), so React `<StrictMode>` double-invocation or a pre-frame re-render cancelling `rafId` does not permanently suppress the initial scroll-to-bottom.
+- [x] **Keep initial bottom scroll pinned during lazy Markdown chunk expansion (`frontend/src/components/journal/shared/JournalStreamList.tsx`):**
+  - When the initial auto-scroll runs, attach a short-lived `ResizeObserver` on the scroll container's child content wrapper (or observe `el` + its first element child) that re-applies `el.scrollTop = el.scrollHeight` as lazy `JournalMarkdownPreviewImpl` content finishes rendering, disconnecting automatically after ~500ms or immediately on any user scroll/interaction (`wheel`, `touchstart`, `pointerdown`, `keydown`) and on effect cleanup.
+- [x] **Add keyboard accessibility to bounded Scroll All containers (`JournalStreamList.tsx` & `QuillNotebookShell.tsx`):**
+  - Add `tabIndex={0}` and `aria-label` (`aria-label={heading}` in `JournalStreamList.tsx`, `aria-label="All Notebook Pages"` in `QuillNotebookShell.tsx`) to the `overflow-y-auto` scroll container so keyboard users can focus and scroll the stream with Arrow/Page keys.
+- [x] Run `npm --prefix frontend run test` and `npm --prefix frontend run build` with zero errors, and check off 17.7 in `IMPROVEMENT_PLAN.md`.
+
 ### Future Polish Backlog
 - [ ] **Iterative Journal Design Improvements:** Ongoing visual refinement of all 5 journal styles (material realism, mobile touch ergonomics, animation polish, contrast tuning, and potential future themes) as daily usage highlights improvements.
