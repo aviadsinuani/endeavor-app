@@ -16,7 +16,7 @@ from ..auth import (
     verify_password,
 )
 from ..database import get_session
-from ..github_journal import disconnect_github
+from ..services.github_pat import GITHUB_WIKI_PROVIDER_KEY, disconnect_github
 from ..google_calendar import disconnect_calendar
 from ..google_drive import disconnect_drive
 from ..models import OAuthToken, TodoNode, User
@@ -28,7 +28,10 @@ from ..schemas import (
     JournalPreferences,
     JournalPreferencesUpdate,
     UserRead,
+    WikiPreferences,
+    WikiPreferencesUpdate,
     resolve_journal_prefs,
+    resolve_wiki_prefs,
 )
 from ..services.todo_service import build_export_tree, load_user_nodes
 
@@ -69,6 +72,27 @@ def update_preferences(
     updates = payload.model_dump(exclude_unset=True, exclude_none=True)
     merged = JournalPreferences.model_validate({**current_prefs, **updates})
     current_user.journal_prefs = merged.model_dump_json()
+
+    session.add(current_user)
+    session.commit()
+    session.refresh(current_user)
+    return current_user
+
+
+@router.patch("/wiki-preferences", response_model=UserRead)
+def update_wiki_preferences(
+    payload: WikiPreferencesUpdate,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> User:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
+    current_prefs = resolve_wiki_prefs(current_user.wiki_prefs).model_dump()
+    updates = payload.model_dump(exclude_unset=True, exclude_none=True)
+    merged = WikiPreferences.model_validate({**current_prefs, **updates})
+    current_user.wiki_prefs = merged.model_dump_json()
 
     session.add(current_user)
     session.commit()
@@ -138,6 +162,7 @@ def export_account_data(
             "journal_prefs": resolve_journal_prefs(
                 current_user.journal_prefs
             ).model_dump(),
+            "wiki_prefs": resolve_wiki_prefs(current_user.wiki_prefs).model_dump(),
         },
         "lists": build_export_tree(nodes),
     }
@@ -170,6 +195,7 @@ def delete_account(
     disconnect_calendar(session, user_id)
     disconnect_drive(session, user_id)
     disconnect_github(session, user_id)
+    disconnect_github(session, user_id, provider_key=GITHUB_WIKI_PROVIDER_KEY)
 
     # Remove any remaining tokens & break self-referencing links before bulk-deleting todos
     session.exec(delete(OAuthToken).where(OAuthToken.user_id == user_id))  # type: ignore[arg-type]

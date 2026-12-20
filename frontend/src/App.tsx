@@ -6,6 +6,7 @@ import {
   BookOpen,
   CalendarDays,
   Columns2,
+  Library,
   ListTree,
   LogOut,
   UserRound,
@@ -31,6 +32,9 @@ const CalendarPanel = lazy(() =>
 const JournalPanel = lazy(() =>
   import("./components/JournalPanel").then((m) => ({ default: m.JournalPanel }))
 );
+const WikiPanel = lazy(() =>
+  import("./components/WikiPanel").then((m) => ({ default: m.WikiPanel }))
+);
 const AccountPanel = lazy(() =>
   import("./components/AccountPanel").then((m) => ({ default: m.AccountPanel }))
 );
@@ -38,8 +42,14 @@ const LoginScreen = lazy(() =>
   import("./components/LoginScreen").then((m) => ({ default: m.LoginScreen }))
 );
 
-type AppTab = "lists" | "calendar" | "journal" | "account";
-type DesktopLayout = "split" | "lists" | "calendar" | "journal" | "account";
+type AppTab = "lists" | "calendar" | "journal" | "wiki" | "account";
+type DesktopLayout =
+  | "split"
+  | "lists"
+  | "calendar"
+  | "journal"
+  | "wiki"
+  | "account";
 
 const CALENDAR_OAUTH_ERROR_MESSAGES: Record<string, string> = {
   access_denied: "Google Calendar access was cancelled.",
@@ -63,12 +73,17 @@ const JOURNAL_OAUTH_ERROR_MESSAGES: Record<string, string> = {
     "Please sign in to Endeavor before connecting Google Drive.",
 };
 
-function parseNavParams(search: string): { tab: AppTab; listId: number | null } {
+function parseNavParams(search: string): {
+  tab: AppTab;
+  listId: number | null;
+  journalDate: string | null;
+} {
   const params = new URLSearchParams(search);
   const rawTab = params.get("tab");
   const tab: AppTab =
     rawTab === "calendar" ||
     rawTab === "journal" ||
+    rawTab === "wiki" ||
     rawTab === "account" ||
     rawTab === "lists"
       ? rawTab
@@ -76,7 +91,10 @@ function parseNavParams(search: string): { tab: AppTab; listId: number | null } 
   const rawList = params.get("list");
   const parsed = rawList ? Number.parseInt(rawList, 10) : NaN;
   const listId = Number.isInteger(parsed) && parsed > 0 ? parsed : null;
-  return { tab, listId };
+  const rawDate = params.get("date");
+  const journalDate =
+    rawDate && /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : null;
+  return { tab, listId, journalDate };
 }
 
 export default function App() {
@@ -86,26 +104,36 @@ export default function App() {
   const search = useSearch();
   const [desktopLayout, setDesktopLayout] = useState<DesktopLayout>(() => {
     const initialTab = parseNavParams(window.location.search).tab;
-    if (initialTab === "journal" || initialTab === "account") {
+    if (
+      initialTab === "journal" ||
+      initialTab === "wiki" ||
+      initialTab === "account"
+    ) {
       return initialTab;
     }
     return "split";
   });
   const [journalAutoSyncToken, setJournalAutoSyncToken] = useState(0);
 
-  const { tab, listId } = parseNavParams(search);
+  const { tab, listId, journalDate } = parseNavParams(search);
 
   const navigateParams = useCallback(
     (
-      next: { tab?: AppTab; listId?: number | null },
+      next: { tab?: AppTab; listId?: number | null; journalDate?: string | null },
       options?: { replace?: boolean }
     ) => {
       const current = parseNavParams(window.location.search);
       const targetTab = next.tab ?? current.tab;
       const targetListId =
         next.listId !== undefined ? next.listId : current.listId;
+      const targetDate =
+        next.journalDate !== undefined ? next.journalDate : current.journalDate;
 
-      if (targetTab === current.tab && targetListId === current.listId) {
+      if (
+        targetTab === current.tab &&
+        targetListId === current.listId &&
+        targetDate === current.journalDate
+      ) {
         return;
       }
 
@@ -115,6 +143,11 @@ export default function App() {
         params.set("list", String(targetListId));
       } else {
         params.delete("list");
+      }
+      if (targetDate !== null && targetTab === "journal") {
+        params.set("date", targetDate);
+      } else {
+        params.delete("date");
       }
 
       const query = params.toString();
@@ -139,6 +172,18 @@ export default function App() {
     },
     [navigateParams]
   );
+
+  const openJournalDate = useCallback(
+    (dateStr: string) => {
+      setDesktopLayout("journal");
+      navigateParams({ tab: "journal", journalDate: dateStr });
+    },
+    [navigateParams]
+  );
+
+  const clearJournalDateParam = useCallback(() => {
+    navigateParams({ journalDate: null }, { replace: true });
+  }, [navigateParams]);
 
   // Parse and strip OAuth redirect params (?calendar=... / ?journal=...) once at top level
   useEffect(() => {
@@ -267,6 +312,7 @@ export default function App() {
       next === "lists" ||
       next === "calendar" ||
       next === "journal" ||
+      next === "wiki" ||
       next === "account"
     ) {
       setTab(next);
@@ -283,6 +329,7 @@ export default function App() {
   const showJournal = isDesktop
     ? desktopLayout === "journal"
     : tab === "journal";
+  const showWiki = isDesktop ? desktopLayout === "wiki" : tab === "wiki";
   const showAccount = isDesktop
     ? desktopLayout === "account"
     : tab === "account";
@@ -404,6 +451,18 @@ export default function App() {
                     </button>
                     <button
                       type="button"
+                      onClick={() => selectDesktopLayout("wiki")}
+                      className={`inline-flex min-h-10 items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs transition ${
+                        desktopLayout === "wiki"
+                          ? "crimson-pill-active"
+                          : "crimson-pill"
+                      }`}
+                    >
+                      <Library className="h-3.5 w-3.5" />
+                      Library
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => selectDesktopLayout("account")}
                       className={`inline-flex min-h-10 items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs transition ${
                         desktopLayout === "account"
@@ -451,7 +510,9 @@ export default function App() {
                     isDesktop
                       ? desktopLayout === "split"
                         ? "grid grid-cols-12 gap-6"
-                        : "mx-auto grid max-w-3xl grid-cols-1 gap-6"
+                        : desktopLayout === "wiki"
+                          ? "mx-auto grid max-w-5xl grid-cols-1 gap-6"
+                          : "mx-auto grid max-w-3xl grid-cols-1 gap-6"
                       : "block"
                   }
                 >
@@ -489,6 +550,17 @@ export default function App() {
                       timezone={auth.user.timezone || "UTC"}
                       serverJournalPrefs={auth.user.journal_prefs}
                       autoSyncToken={journalAutoSyncToken}
+                      requestedDate={journalDate}
+                      onConsumeRequestedDate={clearJournalDateParam}
+                      onOpenAccount={openAccountView}
+                    />
+                  )}
+
+                  {showWiki && (
+                    <WikiPanel
+                      userId={auth.user.id}
+                      serverWikiPrefs={auth.user.wiki_prefs}
+                      onOpenJournalDate={openJournalDate}
                       onOpenAccount={openAccountView}
                     />
                   )}
@@ -512,11 +584,11 @@ export default function App() {
               aria-label="Primary navigation"
               className="fixed inset-x-0 bottom-0 z-20 border-t border-ink-silver/15 bg-fog-abyss/90 px-2.5 pt-2 pb-[calc(0.6rem+env(safe-area-inset-bottom))] backdrop-blur-xl"
             >
-              <div className="mx-auto grid max-w-md grid-cols-4 gap-1.5">
+              <div className="mx-auto grid max-w-md grid-cols-5 gap-1">
                 <button
                   type="button"
                   onClick={() => setTab("lists")}
-                  className={`flex min-h-12 flex-col items-center justify-center gap-0.5 rounded-2xl px-1 py-1.5 text-[11px] transition sm:flex-row sm:gap-1.5 sm:text-xs ${
+                  className={`flex min-h-12 flex-col items-center justify-center gap-0.5 rounded-2xl px-1 py-1.5 text-[10px] transition sm:text-xs ${
                     tab === "lists" ? "crimson-pill-active" : "crimson-pill"
                   }`}
                 >
@@ -526,7 +598,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setTab("calendar")}
-                  className={`flex min-h-12 flex-col items-center justify-center gap-0.5 rounded-2xl px-1 py-1.5 text-[11px] transition sm:flex-row sm:gap-1.5 sm:text-xs ${
+                  className={`flex min-h-12 flex-col items-center justify-center gap-0.5 rounded-2xl px-1 py-1.5 text-[10px] transition sm:text-xs ${
                     tab === "calendar" ? "crimson-pill-active" : "crimson-pill"
                   }`}
                 >
@@ -536,7 +608,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setTab("journal")}
-                  className={`flex min-h-12 flex-col items-center justify-center gap-0.5 rounded-2xl px-1 py-1.5 text-[11px] transition sm:flex-row sm:gap-1.5 sm:text-xs ${
+                  className={`flex min-h-12 flex-col items-center justify-center gap-0.5 rounded-2xl px-1 py-1.5 text-[10px] transition sm:text-xs ${
                     tab === "journal" ? "crimson-pill-active" : "crimson-pill"
                   }`}
                 >
@@ -545,8 +617,18 @@ export default function App() {
                 </button>
                 <button
                   type="button"
+                  onClick={() => setTab("wiki")}
+                  className={`flex min-h-12 flex-col items-center justify-center gap-0.5 rounded-2xl px-1 py-1.5 text-[10px] transition sm:text-xs ${
+                    tab === "wiki" ? "crimson-pill-active" : "crimson-pill"
+                  }`}
+                >
+                  <Library className="h-4 w-4" />
+                  <span>Library</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setTab("account")}
-                  className={`flex min-h-12 flex-col items-center justify-center gap-0.5 rounded-2xl px-1 py-1.5 text-[11px] transition sm:flex-row sm:gap-1.5 sm:text-xs ${
+                  className={`flex min-h-12 flex-col items-center justify-center gap-0.5 rounded-2xl px-1 py-1.5 text-[10px] transition sm:text-xs ${
                     tab === "account" ? "crimson-pill-active" : "crimson-pill"
                   }`}
                 >

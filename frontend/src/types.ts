@@ -124,12 +124,33 @@ export interface JournalPreferences {
 
 export type JournalPreferencesUpdate = Partial<JournalPreferences>;
 
+export type WikiTheme =
+  | "default"
+  | "echoes"
+  | "tower"
+  | "chanis"
+  | "scriptorium"
+  | "mindisland";
+export type WikiMode = "light" | "dark";
+export type WikiFont = "sans" | "serif";
+export type WikiSize = "sm" | "md" | "lg";
+
+export interface WikiPreferences {
+  theme: WikiTheme;
+  mode: WikiMode;
+  font: WikiFont;
+  size: WikiSize;
+}
+
+export type WikiPreferencesUpdate = Partial<WikiPreferences>;
+
 export interface User {
   id: number;
   email: string;
   display_name: string;
   timezone: string;
   journal_prefs?: JournalPreferences;
+  wiki_prefs?: WikiPreferences;
   created_at: string;
 }
 

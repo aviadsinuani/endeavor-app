@@ -1,67 +1,20 @@
-import {
-  Component,
-  Suspense,
-  lazy,
-  type ComponentType,
-  type LazyExoticComponent,
-  type ReactNode,
-} from "react";
+import { Suspense } from "react";
+import { createRetryableLazy } from "../../lib/lazyRetry";
+import { ChunkErrorBoundary } from "../ui/ChunkErrorBoundary";
 
 export interface JournalMarkdownPreviewProps {
   content: string;
   emptyPlaceholder?: string;
   className?: string;
+  hideFrontmatter?: boolean;
+  onWikiLinkClick?: (target: string) => void;
+  wikiLinkClassName?: string;
+  journalLinkClassName?: string;
 }
 
-type PreviewComponent = LazyExoticComponent<
-  ComponentType<JournalMarkdownPreviewProps>
->;
-
-let lazyPreview: PreviewComponent = lazy(
+const lazyPreview = createRetryableLazy<JournalMarkdownPreviewProps>(
   () => import("./JournalMarkdownPreviewImpl")
 );
-
-function resetLazyPreview(): void {
-  lazyPreview = lazy(() => import("./JournalMarkdownPreviewImpl"));
-}
-
-interface PreviewErrorBoundaryProps {
-  resetKey: string;
-  fallback: ReactNode;
-  children: ReactNode;
-}
-
-interface PreviewErrorBoundaryState {
-  hasError: boolean;
-}
-
-class PreviewChunkErrorBoundary extends Component<
-  PreviewErrorBoundaryProps,
-  PreviewErrorBoundaryState
-> {
-  state: PreviewErrorBoundaryState = { hasError: false };
-
-  static getDerivedStateFromError(): PreviewErrorBoundaryState {
-    return { hasError: true };
-  }
-
-  componentDidUpdate(prevProps: PreviewErrorBoundaryProps): void {
-    if (prevProps.resetKey !== this.props.resetKey && this.state.hasError) {
-      this.setState({ hasError: false });
-    }
-  }
-
-  componentDidCatch(): void {
-    resetLazyPreview();
-  }
-
-  render(): ReactNode {
-    if (this.state.hasError) {
-      return this.props.fallback;
-    }
-    return this.props.children;
-  }
-}
 
 /**
  * Lightweight lazy wrapper around the full Markdown + KaTeX + Highlight engine.
@@ -84,7 +37,7 @@ export function JournalMarkdownPreview(props: JournalMarkdownPreviewProps) {
     );
   }
 
-  const ActivePreview = lazyPreview;
+  const ActivePreview = lazyPreview.get();
 
   const offlineFallback = (
     <div className="space-y-2">
@@ -101,7 +54,11 @@ export function JournalMarkdownPreview(props: JournalMarkdownPreviewProps) {
   );
 
   return (
-    <PreviewChunkErrorBoundary resetKey={content} fallback={offlineFallback}>
+    <ChunkErrorBoundary
+      resetKey={content}
+      onError={() => lazyPreview.reset()}
+      fallback={offlineFallback}
+    >
       <Suspense
         fallback={
           <div
@@ -114,6 +71,6 @@ export function JournalMarkdownPreview(props: JournalMarkdownPreviewProps) {
       >
         <ActivePreview {...props} />
       </Suspense>
-    </PreviewChunkErrorBoundary>
+    </ChunkErrorBoundary>
   );
 }

@@ -12,6 +12,7 @@ import type {
   TodoNode,
   TodoViewResponse,
   User,
+  WikiPreferencesUpdate,
 } from "./types";
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "";
@@ -120,6 +121,13 @@ export const accountApi = {
 
   updatePreferences(payload: JournalPreferencesUpdate): Promise<User> {
     return request<User>("/api/account/preferences", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateWikiPreferences(payload: WikiPreferencesUpdate): Promise<User> {
+    return request<User>("/api/account/wiki-preferences", {
       method: "PATCH",
       body: JSON.stringify(payload),
     });
@@ -329,6 +337,36 @@ export const journalApi = {
 
   mintGitHubToken(): Promise<GitHubToken> {
     return request<GitHubToken>("/api/journal/github/token", {
+      method: "POST",
+    });
+  },
+};
+
+export const wikiApi = {
+  getGitHubStatus(signal?: AbortSignal): Promise<GitHubStatus> {
+    return request<GitHubStatus>("/api/wiki/github/status", { signal });
+  },
+
+  connectGitHub(payload: {
+    token: string;
+    owner?: string;
+    repo?: string;
+    branch?: string;
+  }): Promise<GitHubStatus> {
+    return request<GitHubStatus>("/api/wiki/github/connect", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  disconnectGitHub(): Promise<GitHubStatus> {
+    return request<GitHubStatus>("/api/wiki/github/auth", {
+      method: "DELETE",
+    });
+  },
+
+  mintGitHubToken(): Promise<GitHubToken> {
+    return request<GitHubToken>("/api/wiki/github/token", {
       method: "POST",
     });
   },

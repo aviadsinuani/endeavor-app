@@ -11,7 +11,7 @@ from slowapi.errors import RateLimitExceeded
 
 from .auth import clear_crypto_caches
 from .config import get_session_secret, settings
-from .github_journal import (
+from .services.github_pat import (
     GitHubJournalNotAuthenticatedError,
     GitHubJournalValidationError,
 )
@@ -25,7 +25,7 @@ from .google_drive import (
 )
 from .migrations import run_migrations
 from .rate_limit import limiter
-from .routers import account, auth, calendar, journal, todos
+from .routers import account, auth, calendar, journal, todos, wiki
 
 logger = logging.getLogger("endeavor.main")
 
@@ -142,6 +142,7 @@ app.include_router(account.router)
 app.include_router(todos.router)
 app.include_router(calendar.router)
 app.include_router(journal.router)
+app.include_router(wiki.router)
 
 
 @app.get("/api/health")

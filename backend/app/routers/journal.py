@@ -18,7 +18,7 @@ from ..auth import (
 )
 from ..config import settings
 from ..database import get_session
-from ..github_journal import (
+from ..services.github_pat import (
     connect_github_pat,
     disconnect_github,
     get_github_status,

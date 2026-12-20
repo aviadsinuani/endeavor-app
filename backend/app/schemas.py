@@ -238,6 +238,12 @@ class GitHubConnectRequest(BaseModel):
     ] = "main"
 
 
+class GitHubWikiConnectRequest(GitHubConnectRequest):
+    repo: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)
+    ] = "endeavor-wiki"
+
+
 class GitHubTokenResponse(BaseModel):
     access_token: str
     owner: str
@@ -291,6 +297,46 @@ def resolve_journal_prefs(raw: Any) -> JournalPreferences:
         return JournalPreferences()
 
 
+WikiTheme = Literal["default", "echoes", "tower", "chanis", "scriptorium", "mindisland"]
+WikiMode = Literal["light", "dark"]
+WikiFont = Literal["sans", "serif"]
+WikiSize = Literal["sm", "md", "lg"]
+
+
+class WikiPreferences(BaseModel):
+    theme: WikiTheme = "default"
+    mode: WikiMode = "light"
+    font: WikiFont = "sans"
+    size: WikiSize = "md"
+
+
+class WikiPreferencesUpdate(BaseModel):
+    theme: Optional[WikiTheme] = None
+    mode: Optional[WikiMode] = None
+    font: Optional[WikiFont] = None
+    size: Optional[WikiSize] = None
+
+
+def resolve_wiki_prefs(raw: Any) -> WikiPreferences:
+    """Resolve stored JSON string (or None / dict) into validated WikiPreferences."""
+    if isinstance(raw, WikiPreferences):
+        return raw
+    if not raw:
+        return WikiPreferences()
+    data: Any = raw
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            return WikiPreferences()
+    if not isinstance(data, dict):
+        return WikiPreferences()
+    try:
+        return WikiPreferences.model_validate(data)
+    except ValidationError:
+        return WikiPreferences()
+
+
 class UserRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -299,12 +345,18 @@ class UserRead(BaseModel):
     display_name: str
     timezone: str
     journal_prefs: JournalPreferences = Field(default_factory=JournalPreferences)
+    wiki_prefs: WikiPreferences = Field(default_factory=WikiPreferences)
     created_at: datetime
 
     @field_validator("journal_prefs", mode="before")
     @classmethod
     def _parse_journal_prefs(cls, value: Any) -> JournalPreferences:
         return resolve_journal_prefs(value)
+
+    @field_validator("wiki_prefs", mode="before")
+    @classmethod
+    def _parse_wiki_prefs(cls, value: Any) -> WikiPreferences:
+        return resolve_wiki_prefs(value)
 
 
 class AuthMeResponse(BaseModel):

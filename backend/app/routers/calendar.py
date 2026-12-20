@@ -4,7 +4,7 @@ import logging
 from typing import Any, Optional
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import RedirectResponse
 from sqlmodel import Session
 
@@ -50,6 +50,11 @@ def _frontend_redirect(params: dict[str, str]) -> str:
     sep = "&" if "?" in base else "?"
     target = base if base else "/"
     return f"{target}{sep}{urlencode(params)}"
+
+
+def _set_no_store(response: Response) -> None:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
 
 
 @router.get("/status", response_model=CalendarStatusResponse)
@@ -98,6 +103,7 @@ def calendar_auth_start(
     )
 
     response = RedirectResponse(url=authorization_url, status_code=status.HTTP_302_FOUND)
+    _set_no_store(response)
     set_oauth_state_cookie(
         response,
         request,
@@ -123,6 +129,7 @@ def calendar_auth_callback(
             url=_frontend_redirect({"calendar_error": "session_required"}),
             status_code=status.HTTP_302_FOUND,
         )
+        _set_no_store(response)
         clear_oauth_state_cookie(response, request)
         return response
 
@@ -135,6 +142,7 @@ def calendar_auth_callback(
             url=_frontend_redirect({"calendar_error": safe_code}),
             status_code=status.HTTP_302_FOUND,
         )
+        _set_no_store(response)
         clear_oauth_state_cookie(response, request)
         return response
 
@@ -150,6 +158,7 @@ def calendar_auth_callback(
             url=_frontend_redirect({"calendar_error": "invalid_oauth_state"}),
             status_code=status.HTTP_302_FOUND,
         )
+        _set_no_store(response)
         clear_oauth_state_cookie(response, request)
         return response
 
@@ -166,6 +175,7 @@ def calendar_auth_callback(
             url=_frontend_redirect({"calendar_error": "token_exchange_failed"}),
             status_code=status.HTTP_302_FOUND,
         )
+        _set_no_store(response)
         clear_oauth_state_cookie(response, request)
         return response
 
@@ -173,6 +183,7 @@ def calendar_auth_callback(
         url=_frontend_redirect({"calendar": "connected"}),
         status_code=status.HTTP_302_FOUND,
     )
+    _set_no_store(response)
     clear_oauth_state_cookie(response, request)
     return response
 

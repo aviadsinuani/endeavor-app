@@ -1,0 +1,43 @@
+/* ==========================================================================
+   Shared Library / Wiki Base Rules (imported by WikiPanel)
+   ========================================================================== */
+
+.font-reading-sans {
+  font-family: "Plus Jakarta Sans", "Heebo", system-ui, -apple-system, sans-serif;
+}
+
+.font-reading-serif {
+  font-family: "Palatino Linotype", "Book Antiqua", Georgia, "Heebo", "Times New Roman", serif;
+}
+
+.wiki-shell {
+  color: var(--j-ink);
+}
+
+.wikilink-btn {
+  display: inline;
+  padding: 0.05rem 0.36rem;
+  border-radius: 0.36rem;
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-underline-offset: 3px;
+  cursor: pointer;
+  transition: filter 140ms ease;
+}
+
+.wikilink-btn:hover {
+  filter: brightness(1.16);
+}
+
+.wl-journal-dark {
+  color: #e8c67d;
+  background: rgba(200, 169, 110, 0.15);
+  border: 1px solid rgba(200, 169, 110, 0.34);
+}
+
+.wl-journal-light {
+  color: #7c4d12;
+  background: rgba(180, 128, 48, 0.12);
+  border: 1px solid rgba(180, 128, 48, 0.3);
+}

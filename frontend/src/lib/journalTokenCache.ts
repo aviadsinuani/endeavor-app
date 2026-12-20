@@ -1,9 +1,9 @@
 /**
- * Tiny decoupled registry for clearing RAM-only journal storage tokens
- * (Google Drive & GitHub) without statically pulling sync engines into
- * App.tsx or AccountPanel chunks.
+ * Tiny decoupled registry for clearing RAM-only external storage tokens
+ * (Google Drive, Journal GitHub, and Wiki GitHub) without statically pulling
+ * sync engines into App.tsx or AccountPanel chunks.
  */
-type JournalTokenProvider = "google_drive" | "github";
+type JournalTokenProvider = "google_drive" | "github" | "github_wiki";
 
 const clearers = new Map<JournalTokenProvider, () => void>();
 

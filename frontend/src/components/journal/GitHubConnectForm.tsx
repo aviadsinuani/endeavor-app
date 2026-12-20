@@ -1,12 +1,14 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
 interface GitHubConnectFormProps {
   initialOwner?: string | null;
   initialRepo?: string | null;
   initialBranch?: string | null;
+  defaultRepo?: string;
   submitting: boolean;
   submitLabel?: string;
   showHelpText?: boolean;
+  helpText?: ReactNode;
   onSubmit: (payload: {
     token: string;
     owner?: string;
@@ -19,21 +21,23 @@ export function GitHubConnectForm({
   initialOwner,
   initialRepo,
   initialBranch,
+  defaultRepo = "endeavor-journal",
   submitting,
   submitLabel = "Verify & Save",
   showHelpText = false,
+  helpText,
   onSubmit,
 }: GitHubConnectFormProps) {
   const [token, setToken] = useState("");
   const [owner, setOwner] = useState(initialOwner ?? "");
-  const [repo, setRepo] = useState(initialRepo || "endeavor-journal");
+  const [repo, setRepo] = useState(initialRepo || defaultRepo);
   const [branch, setBranch] = useState(initialBranch || "main");
 
   useEffect(() => {
     setOwner(initialOwner ?? "");
-    setRepo(initialRepo || "endeavor-journal");
+    setRepo(initialRepo || defaultRepo);
     setBranch(initialBranch || "main");
-  }, [initialOwner, initialRepo, initialBranch]);
+  }, [initialOwner, initialRepo, initialBranch, defaultRepo]);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -43,7 +47,7 @@ export function GitHubConnectForm({
       await onSubmit({
         token: cleanedToken,
         owner: owner.trim() || undefined,
-        repo: repo.trim() || "endeavor-journal",
+        repo: repo.trim() || defaultRepo,
         branch: branch.trim() || "main",
       });
       setToken("");
@@ -58,18 +62,19 @@ export function GitHubConnectForm({
       autoComplete="off"
       className="flex flex-col gap-2.5 border-t border-ink-silver/15 pt-3"
     >
-      {showHelpText && (
-        <p className="text-[11px] leading-relaxed text-ink-ash">
-          Create a private GitHub repo (e.g.{" "}
-          <code className="text-ink-silver">endeavor-journal</code>), then
-          generate a{" "}
-          <strong className="text-ink-silver">
-            Fine-Grained Personal Access Token
-          </strong>{" "}
-          scoped only to that repo with{" "}
-          <code className="text-ink-silver">Contents: Read and write</code>.
-        </p>
-      )}
+      {showHelpText &&
+        (helpText ?? (
+          <p className="text-[11px] leading-relaxed text-ink-ash">
+            Create a private GitHub repo (e.g.{" "}
+            <code className="text-ink-silver">{defaultRepo}</code>), then
+            generate a{" "}
+            <strong className="text-ink-silver">
+              Fine-Grained Personal Access Token
+            </strong>{" "}
+            scoped only to that repo with{" "}
+            <code className="text-ink-silver">Contents: Read and write</code>.
+          </p>
+        ))}
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
         <input
           type="password"
@@ -91,7 +96,7 @@ export function GitHubConnectForm({
           spellCheck={false}
           value={repo}
           onChange={(e) => setRepo(e.target.value)}
-          placeholder="Repo name (endeavor-journal)"
+          placeholder={`Repo name (${defaultRepo})`}
           className="crimson-input min-h-11 rounded-xl px-3 py-2 text-base sm:col-span-3 sm:text-xs"
         />
         <input

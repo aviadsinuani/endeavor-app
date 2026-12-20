@@ -798,5 +798,198 @@ Goal: Strip remaining dead code, reduce bundle bloat, and replace hand-rolled ut
   - In `Append` mode across `DefaultShell`, `RoselleShell`, `SefirahShell`, `QuillNotebookShell`, and `NighthawkShell`, render non-activity diary sections (`!sec.isActivityLog`) above `<JournalEditorPane />`, and render the `isActivityLog` section cleanly **below** `<JournalEditorPane />` (right alongside collapsed `{dayActivitySlot}`), so the user always writes directly beneath their last diary note while keeping `## Activity Log` pinned at the very bottom of the Day Page, `Scroll All`, and the saved `.md` file.
 - [x] Run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors and check off 15.5.
 
+---
+
+## Phase 16A: Independent GitHub Wiki Vault, Versatile BYOK AI Librarian & Backend Wiki Broker
+
+> **Goal:** Build the standalone, Obsidian-compatible GitHub Wiki Vault template powered by a versatile BYOK nightly AI Librarian (`litellm` + Pydantic + modular `SCHEMA.md` & `wiki/skills/`), plus the decoupled backend storage broker (`github_wiki`) and per-user `User.wiki_prefs` preferences (zero wiki content on Neon or Render).
+
+### 16A.1 Standalone GitHub Wiki Vault Template & Versatile Nightly AI Librarian (`wiki-vault-template/`, `SETUP_WIKI.md`)
+- [x] **Create ready-to-use Vault starter kit (`wiki-vault-template/`):**
+  - `wiki/SCHEMA.md`: Vault constitution covering folder conventions, YAML frontmatter (`type`, `tags`, `aliases`, `sources`, `updated`), the 6 built-in archetypes (`hub`, `project`, `person`, `concept`, `chronicle`, `reference`), custom `wiki/vault.json` archetypes, bilingual Hebrew + English preservation (do not forcibly translate Hebrew terms/names), and strict `#no-wiki` opt-out rules.
+  - `wiki/vault.json`: Starter data-driven archetype & folder symbol/color registry (demonstrating custom archetypes with built-in glyph names, colors, and folder mappings).
+  - `wiki/index.md` and `wiki/log.md`: Starter master catalog and standardized append-only audit log (`## [YYYY-MM-DD] <mode> | ...`).
+  - **Modular Librarian Skills (`wiki/skills/`):**
+    - `wiki/skills/ingest.md`: Nightly ingest procedure (read `index.md` & `vault.json` first to prevent duplicate entities, strictly read-only source files, skip `#no-wiki`, update/create interlinked pages with `[[wikilinks]]` and `[[YYYY-MM-DD]]` date citations, flag contradictions rather than silently overwriting, update `index.md` and `log.md`).
+    - `wiki/skills/lint.md`: Health-check procedure (detect orphan pages, broken `[[wikilinks]]`, duplicate entities across Hebrew/English aliases, contradictory claims, and missing frontmatter `type:`).
+    - `wiki/skills/synthesize.md`: Weekly/monthly rollup synthesis (`wiki/summaries/YYYY-MM.md`).
+  - **Provider-Agnostic Compiler Script (`scripts/compile_wiki.py`, `scripts/requirements.txt`):**
+    - Built on `litellm`, `pydantic`, and `python-frontmatter` so any user can bring their own AI via env vars: `AI_MODEL` (default `gemini/gemini-2.5-flash`), `AI_API_KEY` (or provider-native `GEMINI_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY`), and optional `AI_API_BASE` (custom/local OpenAI-compatible endpoints).
+    - Supports `--mode ingest | lint | synthesize` and `--source-dir <path>` (reading from a checked-out separate Journal repository or local `raw/` directory).
+    - Tracks the last ingested source commit SHA (in `wiki/.state.json`) so each nightly run catches **every** journal file modified since the previous run (`git diff --name-only <last_sha> HEAD -- journal/`), filters out `#no-wiki` sections/files before sending anything to the LLM, enforces strict Pydantic structured JSON output with safe path validation (only allowing writes inside `wiki/`), and updates `index.md` & `log.md`.
+  - **GitHub Actions Cron Workflow (`.github/workflows/nightly-wiki.yml`):**
+    - Scheduled nightly (`cron: '55 21 * * *'` UTC = `23:55 UTC+2`, easily adjustable) + manual `workflow_dispatch` with mode picker (`ingest` | `lint` | `synthesize`).
+    - Supports checking out a separate private Journal repo via optional `JOURNAL_REPO` + `JOURNAL_READ_TOKEN` secrets (decoupled storage!), runs `scripts/compile_wiki.py`, and commits updates back to the Wiki repo with `[skip ci]`.
+  - **Setup Guide (`SETUP_WIKI.md`):** Clear step-by-step instructions to create the private `endeavor-wiki` repo, copy `wiki-vault-template/`, add `AI_API_KEY` + `AI_MODEL` + optional `JOURNAL_REPO`/`JOURNAL_READ_TOKEN` GitHub Secrets, and connect it in Endeavor.
+
+### 16A.2 Backend: Independent Wiki Storage Broker & Per-User Wiki Preferences
+- [x] **Database & Migration (`backend/app/models.py`, `backend/app/schemas.py`, `backend/alembic/versions/0007_user_wiki_prefs.py`):**
+  - Add nullable `wiki_prefs: Optional[str] = Field(default=None, sa_column=Column(Text, nullable=True))` on `User` + batch-safe Alembic migration `0007_user_wiki_prefs.py` (works on SQLite & PostgreSQL).
+  - Add strict Pydantic schemas `WikiPreferences` (`theme: Literal["default", "echoes", "tower", "chanis", "scriptorium", "mindisland"] = "default"`, `mode: Literal["light", "dark"] = "light"`, `font: Literal["sans", "serif"] = "sans"`, `size: Literal["sm", "md", "lg"] = "md"`) and `WikiPreferencesUpdate`.
+  - Include resolved `wiki_prefs` in `UserRead` (`GET /api/auth/me`) and `GET /api/account/export`, and add `PATCH /api/account/wiki-preferences` (`Depends(get_current_user)`, `Cache-Control: no-store`) returning updated `UserRead`.
+- [x] **Independent GitHub Wiki Credential Broker (`backend/app/github_journal.py`, `backend/app/routers/wiki.py`, `backend/app/routers/account.py`, `backend/app/main.py`):**
+  - Generalize `backend/app/github_journal.py` (or extract a shared `github_pat_store.py`) by `provider_key` so Journal uses `provider = "github"` and Wiki uses an entirely independent `provider = "github_wiki"` (default repo `endeavor-wiki`, branch `main`) in `oauthtoken` — disconnecting or changing one never affects the other.
+  - Ensure `DELETE /api/account` also disconnects/deletes `github_wiki`.
+  - Register `/api/wiki` router with `GET /api/wiki/github/status`, `POST /api/wiki/github/connect` (validates PAT + repo access via GitHub API before Fernet-encrypting), `DELETE /api/wiki/github/auth`, and rate-limited `POST /api/wiki/github/token` (`Cache-Control: no-store`, returns RAM-only `{ access_token, owner, repo, branch, account_login }`, `401` without `X-App-Auth-Required: 1` when disconnected).
+
+### 16A.3 Phase 16A Verification
+- [x] Backend: add `backend/tests/test_wiki_backend.py` testing `github_wiki` isolation from Journal's `github` token, connect/token/disconnect/account-delete cleanup, `wiki_prefs` defaults/PATCH/422 validation, migration `0007`, and `compile_wiki.py` unit tests (Pydantic validation, `#no-wiki` stripping, path traversal guard inside `wiki/`). Run `pytest -v`.
+- [x] Update `AGENTS.md` and check off Phase 16A in `IMPROVEMENT_PLAN.md` per Rule #7.
+
+### 16A.4 Phase 16A Review Fixes (`nightly-wiki.yml`, `compile_wiki.py`, `SETUP_WIKI.md`, `.gitignore`)
+- [x] **Fix invalid GitHub Actions `secrets.*` inside `if:` & harden workflow (`wiki-vault-template/.github/workflows/nightly-wiki.yml`, `SETUP_WIKI.md`):**
+  - Remove `secrets.JOURNAL_REPO` from the step-level `if:` expression (GitHub Actions rejects `secrets.*` inside `if:` with `Unrecognized named-value: 'secrets'`); use `vars.JOURNAL_REPO` cleanly (and update `SETUP_WIKI.md` to specify `JOURNAL_REPO` as a Repository Variable).
+  - Add top-level `concurrency: { group: wiki-librarian, cancel-in-progress: false }` so overlapping cron/manual runs cannot race on `git push`.
+  - Pass `LIBRARIAN_MODE: ${{ inputs.mode || 'ingest' }}` via step `env:` instead of interpolating `${{ ... }}` directly inside `run:` shell commands.
+- [x] **Close `#no-wiki` privacy bypass in frontmatter fallback (`wiki-vault-template/scripts/compile_wiki.py`):**
+  - Extend `_parse_frontmatter`'s regex fallback to parse YAML block-list items (`- no-wiki`) under `tags:`.
+  - Fail closed in `strip_no_wiki`: if `python-frontmatter` fails to parse YAML frontmatter and the raw frontmatter header mentions `no-wiki` or `no_wiki`, skip the entire file (`return None`).
+- [x] **Protect append-only `wiki/log.md` & validate `wiki/vault.json` JSON (`wiki-vault-template/scripts/compile_wiki.py`):**
+  - Add `"wiki/log.md"` to `_PROTECTED_WIKI_PATHS` (and update the system prompt to instruct the LLM to emit `"log_entry"` only, never overwrite `wiki/log.md`) so the 60-line truncated `log.md` context can never clobber historical audit logs.
+  - When an LLM update targets `wiki/vault.json`, validate `json.loads(content)` parses to a `dict` (and `archetypes`/`folders`, if present, are dicts) during upfront validation in `apply_updates` before writing any files.
+- [x] **Improve BYOK model compatibility, Unicode git diff & context cap (`wiki-vault-template/scripts/compile_wiki.py`):**
+  - Pass `drop_params=True` to `litellm.completion(**kwargs)` so Anthropic Claude and other models that don't accept OpenAI's `response_format={"type": "json_object"}` work cleanly instead of raising `UnsupportedParamsError`.
+  - Pass `-c core.quotepath=false` in `discover_source_files`'s `git diff --name-only` call so Hebrew/non-ASCII `.md` filenames are never octal-escaped and skipped.
+  - Add a configurable `AI_MAX_CONTEXT_CHARS` budget (e.g., default `120_000`) in `_load_existing_wiki_context` that always preserves `wiki/index.md`, `wiki/vault.json`, and recent `wiki/log.md` while prioritizing newest pages when a vault grows large.
+- [x] **Hygiene & tests (`.gitignore`, `backend/tests/test_wiki_backend.py`):**
+  - Replace hardcoded `backend/.../__pycache__/` lines in root `.gitignore` with a global `__pycache__/` rule.
+  - Add unit tests in `backend/tests/test_wiki_backend.py` covering YAML block-list `tags:\n  - no-wiki` (including malformed YAML frontmatter fail-closed), `wiki/log.md` direct-overwrite rejection, `wiki/vault.json` invalid-JSON rejection, and `core.quotepath=false` non-ASCII diff handling. Run `pytest -v` and check off 16A.4.
+
+---
+
+## Phase 16B: Independent `Library / Wiki` Tab — 6 Per-User Themes, Obsidian Reader & Interactive Graph View
+
+> **Goal:** Add a dedicated top-level `Library / Wiki` tab in Endeavor connected to the user's independent GitHub Wiki Vault, featuring an Obsidian-style Reading Room (`remark-wiki-link` + Backlinks + History), an interactive force-directed Graph View (`react-force-graph-2d` with custom LOTM symbols + extensible `wiki/vault.json` medallions), and all 6 per-user selectable styles (lazy-loaded & excluded from upfront PWA precache).
+
+### 16B.1 Navigation, Account Integrations & Hybrid Wiki Preferences
+- [x] **Top-Level `Library / Wiki` Tab (`frontend/src/App.tsx`, `frontend/src/api.ts`, `frontend/src/types.ts`):**
+  - Add `"wiki"` to `AppTab` (`?tab=wiki`, plus optional `?tab=journal&date=YYYY-MM-DD` support so clicking a `[[2026-12-14]]` journal link in the Wiki jumps straight to that day in the Journal tab!).
+  - Add the 5th tab (`Library` / `Wiki`) to both desktop navigation and mobile bottom nav (keeping 44px+ touch targets), lazy-loading `WikiPanel.tsx` and clearing RAM wiki GitHub tokens on logout / `AUTH_REQUIRED_EVENT`.
+  - Add an independent **Wiki Vault (GitHub)** connection card inside `Account -> Integrations` (`IntegrationsCard.tsx`), clearly separate from Journal storage.
+- [x] **Hybrid Wiki Preference Store & Appearance Sheet (`frontend/src/hooks/useWikiPreferences.ts`, `frontend/src/components/wiki/WikiAppearanceSheet.tsx`):**
+  - Mirror `useJournalPreferences`: read `localStorage` (`endeavor:wiki_prefs:${userId}`) synchronously on mount, reconcile with `user.wiki_prefs`, optimistically update UI + `localStorage` + TanStack Query cache, and persist via `PATCH /api/account/wiki-preferences`.
+  - Default new users to `{ theme: "default", mode: "light", font: "sans", size: "md" }`.
+  - Unified `Aa / Style` button opening a clean bottom sheet (mobile) / popover (desktop) with 6 visual swatch cards (`Default (Clean)`, `Hall of Echoes`, `White Tower Athenaeum`, `Chanis Gate Archive`, `Backlund Scriptorium`, `Mind Island Sanctuary`), Light/Dark toggle (for `default` & `scriptorium`), Font (`Sans` / `Serif`), and Size (`S` / `M` / `L`).
+
+### 16B.2 Fast Incremental GitHub Vault Sync, IndexedDB Cache & Graph Builder
+- [x] **Storage Adapter & Offline Cache (`frontend/src/lib/githubWiki.ts`, `frontend/src/lib/wikiDb.ts`, `frontend/src/lib/wikiGraph.ts`):**
+  - Define a clean `WikiStorageAdapter` interface (GitHub implemented now; ready for Google Drive / in-app BYOK later).
+  - Fetch the entire vault structure in **1 GitHub Git Trees API call** (`GET /repos/{owner}/{repo}/git/trees/{branch}?recursive=1`), cache pages (`wiki/**/*.md`) + `wiki/vault.json` in IndexedDB (`endeavor:wiki:v1:{userId}:...`) keyed by file `sha`, and only download files whose `sha` changed (plus remove deleted paths cleanly and purge on account deletion in `DangerZoneCard.tsx`).
+  - Parse YAML frontmatter (`type`, `tags`, `aliases`, `updated`) and extract `[[wikilinks]]` (ignoring fenced code blocks) to build normalized `{ nodes, links, backlinks, folders, vaultConfig }` in memory.
+  - Resolve node symbols via the **open-ended 4-level pipeline**:
+    1. Built-in 6 archetypes (`hub`, `project`, `person`, `concept`, `chronicle`, `reference`)
+    2. Custom archetypes defined in `wiki/vault.json` (`glyph` from ~20 reusable vector icons, or `icon`/`emoji`/`svg` + `color`, rendered inside each theme's signature medallion frame!)
+    3. Folder-name heuristics & deterministic folder color hashing
+    4. Graceful fallback to `concept` / framed monogram badge so unknown types never break.
+
+### 16B.3 Obsidian-Style Reader (`remark-wiki-link`) & Interactive Graph View (`react-force-graph-2d`)
+- [x] **NO Split View — Clean 2-Mode Toggle (`Graph View` ↔ `Reader`):**
+  - Match the approved V2 visual prototype (`C:\Users\aviad\.gemini\antigravity\brain\5ab400aa-388c-498d-acde-49efb858dfd1\scratch\lotm-wiki-library-themes-v2-browser.html`): spacious full-canvas **Graph View** and clean **Reader** (no crowded 3-column split).
+- [x] **Obsidian-Style Reading Room (`frontend/src/components/wiki/WikiReaderView.tsx`):**
+  - Install `remark-wiki-link` and integrate clickable `[[Page]]`, `[[Page|Alias]]`, and `[[YYYY-MM-DD]]` links cleanly into `JournalMarkdownPreview` (via an optional `onWikiLinkClick` prop — strictly NO `rehype-raw` / raw HTML!).
+  - Collapsible folder file tree (`Index & Log`, `Projects`, `People`, `Topics`, `Summaries`, plus any custom folders) with live search, Back / Forward navigation history, frontmatter metadata bar (archetype badge, `#tags`, last updated), **`◎ View Local Graph`** button, **Backlinks** section at the bottom, and full Hebrew + English BiDi.
+- [x] **Obsidian-Style Interactive Graph View (`frontend/src/components/wiki/WikiGraphView.tsx`, `wikiGraphSymbols.ts`):**
+  - Install `react-force-graph-2d` (lazy-loaded via `React.lazy` in its own chunk `wiki-graph-*`, excluded from upfront Workbox precache and cached on demand via `CacheFirst`).
+  - Render custom on-theme vector symbols via `nodeCanvasObject` and themed edges (e.g., pulsing Spirit Threads in Hall of Echoes, rotating Astral Orrery rings in White Tower, Vault Grid in Chanis Gate, Banker's Lamp glow in Scriptorium, Memory Island halos in Mind Island, clean minimal circles in Default) + Zoom Level-of-Detail (LOD) simplification when zoomed far out on large vaults.
+  - Support Global vs Local (1-hop neighbor) graph toggle, folder/category filter pills, node search, zoom/reset controls, hover/tap neighborhood highlighting, bottom preview bar (`Read Page →`), and double-click to open.
+- [x] **6 Lazy-Loaded Wiki Theme Shells & On-Demand PWA Caching (`frontend/src/components/wiki/themes/`, `frontend/vite.config.ts`):**
+  - Implement 6 `React.lazy` shells (`WikiDefaultShell`, `HallOfEchoesShell`, `WhiteTowerShell`, `ChanisGateShell`, `BacklundScriptoriumShell`, `MindIslandShell`) with per-theme CSS files (`wiki-theme-*.css`), explicit base ink colors on every surface, and offline error-boundary fallback to `WikiDefaultShell`.
+  - Exclude optional LOTM wiki theme chunks (`**/wiki-theme-*.{js,css}`) and `**/wiki-graph-*.{js,css}` from Workbox `globPatterns` via `globIgnores`, covering them with `CacheFirst` `runtimeCaching` and pruning stale unused wiki theme chunks on switch (matching Phase 10.5).
+
+### 16B.4 Phase 16B Verification & Doc Sync
+- [x] Frontend: run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero TypeScript or Vite errors; verify Workbox precache excludes `wiki-theme-*` and `wiki-graph-*` chunks, verify all 6 themes (Light/Dark where applicable), clickable `[[wikilinks]]` + `[[YYYY-MM-DD]]` jump to Journal, Backlinks, Back/Forward history, Global/Local Graph View, custom `vault.json` archetype rendering, and Hebrew+English BiDi.
+- [x] Update `AGENTS.md`, `VISION.md`, and check off Phase 16B in `IMPROVEMENT_PLAN.md` per Rule #7.
+
+### 16B.5 Phase 16B Review Fixes
+- [x] **Fix React 19 impure nested `setState` in `frontend/src/components/WikiPanel.tsx`:**
+  - Combine `history` and `historyIdx` into a single atomic `nav` state (`{ history: string[]; index: number }`) so `seed`, `navigateToPage`, `handleGoBack`, `handleGoForward`, and `handleOpenLocalGraph` perform pure single-state transitions with zero nested `setState` calls inside updater functions.
+- [x] **Normalize `wiki/vault.json` colors to valid 6-digit hex (`frontend/src/lib/wikiGraph.ts`):**
+  - Add a `normalizeHexColor(raw: string | undefined, fallback: string): string` helper that expands 3-digit `#rgb` → `#rrggbb`, validates `/^#[0-9a-fA-F]{6}$/`, and falls back to a valid 6-digit hex color before assigning `page.color` / `folder.color` so `CanvasGradient.addColorStop` (`${color}88`) in `wikiGraphSymbols.ts` can never throw `SyntaxError` on custom `vault.json` colors.
+  - Remove the unused `customSvg` field if not rendered (keeping `wikiGraph.ts` lean).
+- [x] **Make `.font-reading-sans` / `.font-reading-serif` available in Wiki without visiting Journal (`frontend/src/styles/wiki-base.css` or `frontend/src/index.css`):**
+  - Define `.font-reading-sans` and `.font-reading-serif` in `index.css` (or `wiki-base.css`) so toggling Sans ↔ Serif in `WikiAppearanceSheet` works immediately even if `JournalPanel` / `journal-base.css` has not loaded yet.
+- [x] **Guard `decodeURIComponent`, clear stale cache on empty repo, and deduplicate H1 titles (`JournalMarkdownPreviewImpl.tsx`, `githubWiki.ts`, `WikiReaderView.tsx`):**
+  - Wrap `decodeURIComponent(href.slice(6))` in `JournalMarkdownPreviewImpl.tsx` in `try/catch` so malformed `%` sequences in `#wiki:` links never throw `URIError`.
+  - In `githubWiki.ts`, call `await clearUserWikiData(userId)` before `saveCachedWikiMeta(...)` on HTTP `404`/`409` (empty repo/branch) so deleted cached files do not reappear on reload.
+  - In `WikiReaderView.tsx`, strip a redundant leading `# <title>` line from `activePage.body` when it matches `activePage.title` (case-insensitively) so standard Obsidian pages don't show the title twice.
+- [x] **Small performance trims (`frontend/src/lib/wikiDb.ts`, `frontend/src/components/WikiPanel.tsx`):**
+  - Replace `Promise.all(matching.map((k) => get(k)))` in `wikiDb.ts` (`listCachedWikiFiles`) with a single batched `getMany<CachedWikiFile | undefined>(matching)` call.
+  - Replace `formatDistanceToNow` from `date-fns` in `WikiPanel.tsx` with a tiny native `Intl.RelativeTimeFormat` helper to drop the extra `en-US` locale chunk from `WikiPanel`.
+- [x] Run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors and check off 16B.5.
+
+### 16B.6 Graph View Camera Polish (`frontend/src/components/wiki/WikiGraphView.tsx`)
+- [x] **Eliminate two-step zoom bounce on small graphs:**
+  - In `fitGraphSafely`, compute the bounding box via `fg.getGraphBbox()` (when available and finite) and transition directly to `centerAt((x[0] + x[1]) / 2, (y[0] + y[1]) / 2, durationMs)` + `zoom(Math.min(1.2, Math.max(0.35, targetZoom)), durationMs)` using the padded viewport dimensions `(width - 136, height - 136)` — falling back to `zoomToFit(durationMs, 68)` only if `getGraphBbox()` returns `null`. This removes the delayed `fitClampTimerRef` timeout and the visible zoom-in-then-bounce-out animation on small graphs / Local view.
+- [x] **Avoid overlapping fit animations on `Reset camera`:**
+  - In the `Reset camera` button handler, check whether `folderFilter !== "all" || searchQuery.trim().length > 0`. If filters were active, reset them and let `handleEngineStop` auto-fit the newly unfiltered graph (avoiding a competing `fitGraphSafely(320)` call on the stale filtered graph); otherwise call `fitGraphSafely(320)` directly.
+- [x] Run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors and check off 16B.6.
+
+---
+
+## Phase 17: Codebase Consolidation, Deduplication & Frontend Unit Test Suite
+
+> **Goal:** Eliminate ~1,000+ lines of frontend duplication across Journal and Wiki, break up oversized orchestrator components (`JournalPanel`, `IntegrationsCard`, `JournalMarkdownPreviewImpl`), shrink the on-demand syntax-highlighting chunk from `175 KB` → ~`50 KB`, polish minor backend consistency, and bring frontend test coverage up to production standard with `vitest` — with zero feature or visual changes.
+
+### 17.1 Consolidate Duplicated Frontend Infrastructure
+- [x] **Shared `ChunkErrorBoundary` & `createRetryableLazy` (`frontend/src/components/ui/ChunkErrorBoundary.tsx`, `frontend/src/lib/lazyRetry.ts`):**
+  - Replace the 3 duplicated error-boundary classes (`PreviewChunkErrorBoundary` in `JournalMarkdownPreview.tsx`, `ThemeChunkErrorBoundary` in `JournalPanel.tsx`, `ChunkErrorBoundary` in `WikiPanel.tsx`) and duplicated `createRetryableLazy` / `createRetryableShell` helpers with one shared `ChunkErrorBoundary` and `createRetryableLazy`.
+- [x] **Unified YAML frontmatter & GitHub helper utilities (`frontend/src/lib/frontmatter.ts`, `frontend/src/lib/wikiGraph.ts`, `frontend/src/lib/githubCommon.ts`, `githubJournal.ts`, `githubWiki.ts`):**
+  - Extend `frontmatter.ts` (`parseYamlFrontmatter` / `parseInlineYamlArray`) to also parse `type`, `aliases`, `sources`, and `updated` (supporting both inline arrays and block lists), then remove the duplicated `parseInlineList` & `parseWikiFrontmatter` implementation from `wikiGraph.ts` so there is one single frontmatter parser across the frontend.
+  - Extract shared `encodeUtf8Base64`, `decodeUtf8Base64`, and `buildGitHubHeaders` into `frontend/src/lib/githubCommon.ts` and reuse in both `githubJournal.ts` and `githubWiki.ts`.
+- [x] **Generic hybrid preference hook (`frontend/src/hooks/useSyncedPreferences.ts`, `useJournalPreferences.ts`, `useWikiPreferences.ts`):**
+  - Extract the shared `localStorage` + Cache Storage theme pruning + optimistic TanStack Query + background `PATCH` reconciliation engine into one generic `useSyncedPreferences<T, TPatch>(...)` hook, reducing `useJournalPreferences.ts` and `useWikiPreferences.ts` to thin typed wrappers (~40–50 lines each).
+- [x] **Shared `<AppearanceSheet />` component (`frontend/src/components/ui/AppearanceSheet.tsx`, `JournalAppearanceSheet.tsx`, `WikiAppearanceSheet.tsx`):**
+  - Extract the identical modal backdrop, Escape handler, theme swatch grid, Light/Dark toggle, Font toggle, and Size toggle into one shared `<AppearanceSheet />` driven by a `swatches` config array so `JournalAppearanceSheet` and `WikiAppearanceSheet` become thin config wrappers.
+
+### 17.2 Modularize Oversized Components & Shrink Highlight Chunk
+- [x] **Split `JournalPanel.tsx` (1,133 lines) into focused hooks (`frontend/src/hooks/useJournalSync.ts` or similar, `JournalPanel.tsx`):**
+  - Extract the Drive/GitHub sync mutation, OAuth/PAT connect mutations, auto-pull/refocus effects, and selective sync picker trigger logic out of `JournalPanel.tsx` so `JournalPanel.tsx` focuses on layout, draft editing, and shell wiring (~500–600 lines max).
+- [x] **Extract pure Markdown preprocessing from `JournalMarkdownPreviewImpl.tsx` (`frontend/src/lib/markdownPreprocess.ts`):**
+  - Move `hasMathDelimiters`, `hasFencedCodeBlocks`, `normalizeLatexMath`, `extractHeadings`, `splitSpecialBlocks`, and `remarkDefinitionLists` out of `JournalMarkdownPreviewImpl.tsx` into `frontend/src/lib/markdownPreprocess.ts` so they are clean, decoupled, and directly unit-testable.
+- [x] **Deduplicate `IntegrationsCard.tsx` (744 lines) & 6 Wiki shell headers:**
+  - Extract a small reusable `<IntegrationRowCard />` inside `frontend/src/components/account/` to eliminate the 4x repeated status-badge/action-button/card wrapper boilerplate in `IntegrationsCard.tsx`.
+  - Extract shared `WikiHeaderActions` (or `WikiViewToggle`) across the 6 wiki shells so the `Reader | Graph View` toggle, sync button, and `Aa / Style` button aren't copy-pasted 6 times while preserving every theme's exact styling and lazy chunks.
+- [x] **Replace `rehype-highlight` with direct curated `lowlight` (`frontend/src/components/journal/markdownHighlightPlugins.ts`, `frontend/package.json`):**
+  - Replace `rehype-highlight` (which statically pulls all 37 `lowlight/common` languages internally, bloating `journal-markdown-highlight-*.js` to `174.6 KB`) with a tiny ~25-line custom rehype plugin calling `createLowlight(CURATED_LANGUAGES)` directly (and remove `rehype-highlight` from `package.json`, adding `lowlight` explicitly if needed), shrinking `journal-markdown-highlight-*.js` to ~`50–70 KB` while preserving identical syntax highlighting and `.hljs` classes.
+
+### 17.3 Backend Consistency & Hardening
+- [x] **Add `Cache-Control: no-store` to Calendar OAuth redirects (`backend/app/routers/calendar.py`):**
+  - Set `Cache-Control: no-store` and `Pragma: no-cache` on `/api/calendar/auth/start` and `/api/calendar/auth/callback` (matching `routers/journal.py` and `routers/wiki.py`).
+- [x] **Align GitHub PAT service location (`backend/app/services/github_pat.py`, `backend/app/github_journal.py`):**
+  - Move the shared GitHub PAT logic (now serving both Journal `github` and Wiki `github_wiki`) into `backend/app/services/github_pat.py` (matching `services/google_oauth.py` and `services/todo_service.py`), updating router and test imports cleanly (remove the misleading `github_journal.py` filename).
+
+### 17.4 Frontend Unit Test Suite (`vitest`)
+- [x] **Add `vitest` (`frontend/package.json`) and unit tests for pure frontend engines (`frontend/src/lib/__tests__/`):**
+  - Install `vitest` as a devDependency and add `"test": "vitest run"` to `frontend/package.json`.
+  - Write fast, focused unit tests covering:
+    - `frontmatter.ts`: quoted/unquoted values, inline JSON arrays with commas, block lists, `logged_activity`, `aliases`, `sources`, `type`.
+    - `journalActivityLog.ts`: `extractActivityLog` (fence-awareness, stopping on headings & `---` conflict copies), `appendDiaryBlockBeforeActivityLog`, `appendLinesToActivityLog`, `formatTaskActivityLine`, `isCalendarEventEnded`.
+    - `wikiGraph.ts`: `normalizeHexColor` (`#rgb`, `#rrggbb`, invalid CSS names), `extractWikiLinks` (aliases, `#heading`, fenced code ignored, `[[TOC]]` ignored), `buildWikiVaultGraph` (backlinks, `[[YYYY-MM-DD]]` journal nodes, custom `vault.json` archetypes, case-insensitive alias resolution).
+    - `markdownPreprocess.ts`: `hasMathDelimiters` (ignoring code blocks & single `$50`), `normalizeLatexMath`, `splitSpecialBlocks` (`[[TOC]]`, `<details>`).
+    - `themes/types.ts`: `splitEntrySections` (`isActivityLog: true` at bottom), `countDiaryNotes` (excludes Activity Log), `buildEntrySnippet` (prefers diary prose over activity bullets).
+
+### 17.5 Phase 17 Verification
+- [x] Backend: run `pytest -v` — all 34+ tests pass (including Calendar `no-store` assertion).
+- [x] Frontend: run `npm --prefix frontend run test` (`vitest run`) — all unit tests pass; run `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors and report updated chunk sizes (confirming `journal-markdown-highlight-*.js` dropped significantly) and total LOC trimmed.
+- [x] Update `AGENTS.md` (reflecting `services/github_pat.py` and `vitest` test command) and check off Phase 17 in `IMPROVEMENT_PLAN.md` per Rule #7.
+
+### 17.6 Phase 17 Review Polish
+- [x] **Stabilize sync listener dependencies (`frontend/src/hooks/useJournalSync.ts`):**
+  - Destructure `const { mutate: runSync, isPending: isSyncPending } = syncMutation` and mirror `isSyncPending` in a ref (`isSyncPendingRef`) for the `focus`/`visibilitychange` listener, so the event-listener `useEffect` depends only on `[isStorageConnected, runSync]` instead of re-attaching listeners on every `syncMutation` state transition, and update the remaining effects/callbacks to reference `runSync` / `isSyncPending` instead of the full `syncMutation` object.
+- [x] **Avoid false-positive auto-highlighting on explicit unknown or `nohighlight` code fences (`frontend/src/components/journal/markdownHighlightPlugins.ts`):**
+  - Lowercase `lang` before calling `lowlight.registered(lang)`.
+  - Skip highlighting when `classes` contains `nohighlight`/`no-highlight` or `lang` is `"nohighlight"`/`"no-highlight"`.
+  - When an explicit `lang` is specified (`lang !== null`) and not registered in the curated `lowlight` set, leave the block unhighlighted (plain code with `.hljs` styling) instead of running `lowlight.highlightAuto(rawCode)`; only call `lowlight.highlightAuto(rawCode)` for unlabeled fenced blocks (`lang === null`).
+- [x] Run `npm --prefix frontend run test` and `npm --prefix frontend run build` with zero errors, and check off 17.6 in `IMPROVEMENT_PLAN.md`.
+
+### 17.7 Bounded Scroll All Review Fixes (`JournalStreamList.tsx` & `QuillNotebookShell.tsx`)
+- [x] **Fix `useAutoScrollStreamBottom` StrictMode / pre-frame cancellation bug (`frontend/src/components/journal/shared/JournalStreamList.tsx`):**
+  - Move `hasScrolledRef.current = true` and `lastCountRef.current = entryCount` *inside* the `requestAnimationFrame` callback (right after `el.scrollTop = el.scrollHeight` runs when `el` is present), so React `<StrictMode>` double-invocation or a pre-frame re-render cancelling `rafId` does not permanently suppress the initial scroll-to-bottom.
+- [x] **Keep initial bottom scroll pinned during lazy Markdown chunk expansion (`frontend/src/components/journal/shared/JournalStreamList.tsx`):**
+  - When the initial auto-scroll runs, attach a short-lived `ResizeObserver` on the scroll container's child content wrapper (or observe `el` + its first element child) that re-applies `el.scrollTop = el.scrollHeight` as lazy `JournalMarkdownPreviewImpl` content finishes rendering, disconnecting automatically after ~500ms or immediately on any user scroll/interaction (`wheel`, `touchstart`, `pointerdown`, `keydown`) and on effect cleanup.
+- [x] **Add keyboard accessibility to bounded Scroll All containers (`JournalStreamList.tsx` & `QuillNotebookShell.tsx`):**
+  - Add `tabIndex={0}` and `aria-label` (`aria-label={heading}` in `JournalStreamList.tsx`, `aria-label="All Notebook Pages"` in `QuillNotebookShell.tsx`) to the `overflow-y-auto` scroll container so keyboard users can focus and scroll the stream with Arrow/Page keys.
+- [x] Run `npm --prefix frontend run test` and `npm --prefix frontend run build` with zero errors, and check off 17.7 in `IMPROVEMENT_PLAN.md`.
+
 ### Future Polish Backlog
 - [ ] **Iterative Journal Design Improvements:** Ongoing visual refinement of all 5 journal styles (material realism, mobile touch ergonomics, animation polish, contrast tuning, and potential future themes) as daily usage highlights improvements.

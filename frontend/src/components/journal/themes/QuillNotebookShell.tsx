@@ -95,14 +95,14 @@ export default function QuillNotebookShell(props: JournalShellProps) {
   } as CSSProperties;
 
   const indexDays = recentDays.slice().reverse();
-  const streamBottomRef = useRef<HTMLDivElement | null>(null);
+  const streamScrollRef = useRef<HTMLDivElement | null>(null);
   const chronologicalStreamEntries = useMemo(
     () => sortEntriesChronologically(filteredEntries),
     [filteredEntries]
   );
 
   useAutoScrollStreamBottom(
-    streamBottomRef,
+    streamScrollRef,
     viewTab === "stream" ? chronologicalStreamEntries.length : 0,
     streamSearch
   );
@@ -375,63 +375,67 @@ export default function QuillNotebookShell(props: JournalShellProps) {
                 </div>
 
                 <div
-                  className={`${linedCls} ${fontCls} pe-5 ps-[54px]`}
+                  ref={streamScrollRef}
+                  tabIndex={0}
+                  aria-label="All Notebook Pages"
+                  className={`${linedCls} ${fontCls} max-h-[56dvh] overflow-y-auto overscroll-y-auto pe-5 ps-[54px] outline-none focus-visible:ring-2 focus-visible:ring-crimson-flare/60 sm:max-h-[62vh]`}
                   style={linedStyle}
                 >
-                  {chronologicalStreamEntries.length === 0 ? (
-                    <div className={`italic ${txtMuted}`}>No notebook pages yet.</div>
-                  ) : (
-                    chronologicalStreamEntries.map((entry) => (
-                      <article key={entry.date} style={{ marginBottom: `${lh}px` }}>
-                        <div className="flex items-baseline justify-between gap-2">
-                          <div className={`font-mystic font-bold ${txtMain}`}>
-                            {formatDayFull(entry.date)}
-                            {entry.title ? ` — ${entry.title}` : ""}
+                  <div>
+                    {chronologicalStreamEntries.length === 0 ? (
+                      <div className={`italic ${txtMuted}`}>No notebook pages yet.</div>
+                    ) : (
+                      chronologicalStreamEntries.map((entry) => (
+                        <article key={entry.date} style={{ marginBottom: `${lh}px` }}>
+                          <div className="flex items-baseline justify-between gap-2">
+                            <div className={`font-mystic font-bold ${txtMain}`}>
+                              {formatDayFull(entry.date)}
+                              {entry.title ? ` — ${entry.title}` : ""}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onSelectDate(entry.date);
+                                onSelectViewTab("day");
+                              }}
+                              className="shrink-0 text-xs underline"
+                            >
+                              Open
+                            </button>
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onSelectDate(entry.date);
-                              onSelectViewTab("day");
-                            }}
-                            className="shrink-0 text-xs underline"
-                          >
-                            Open
-                          </button>
-                        </div>
-                        {splitEntrySections(entry.content).map((sec, idx) => (
-                          <div key={idx} style={{ marginBottom: `${lh}px` }}>
-                            {sec.time && (
-                              <div className={`font-mono text-xs ${txtMuted}`}>
-                                [{sec.time}]
-                              </div>
-                            )}
-                            <JournalMarkdownPreview content={sec.body} />
-                          </div>
-                        ))}
-                      </article>
-                    ))
-                  )}
+                          {splitEntrySections(entry.content).map((sec, idx) => (
+                            <div key={idx} style={{ marginBottom: `${lh}px` }}>
+                              {sec.time && (
+                                <div className={`font-mono text-xs ${txtMuted}`}>
+                                  [{sec.time}]
+                                </div>
+                              )}
+                              <JournalMarkdownPreview content={sec.body} />
+                            </div>
+                          ))}
+                        </article>
+                      ))
+                    )}
+                  </div>
+                </div>
 
-                  <div
-                    ref={streamBottomRef}
-                    className={`flex justify-end border-t pt-4 ${
-                      light ? "border-[#d6cebe]" : "border-white/10"
+                <div
+                  className={`flex justify-end border-t px-5 py-3.5 ${
+                    light ? "border-[#d6cebe]" : "border-white/10"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={onWriteToday}
+                    className={`inline-flex min-h-11 items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold shadow transition ${
+                      light
+                        ? "bg-[#1b1918] text-[#fbf7ee] hover:bg-[#302c2a]"
+                        : "bg-[#f3ede2] text-[#101014] hover:bg-white"
                     }`}
                   >
-                    <button
-                      type="button"
-                      onClick={onWriteToday}
-                      className={`inline-flex min-h-11 items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold shadow transition ${
-                        light
-                          ? "bg-[#1b1918] text-[#fbf7ee] hover:bg-[#302c2a]"
-                          : "bg-[#f3ede2] text-[#101014] hover:bg-white"
-                      }`}
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      <span>Write Today</span>
-                    </button>
-                  </div>
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>Write Today</span>
+                  </button>
                 </div>
               </div>
             ) : viewTab === "deck" ? (
