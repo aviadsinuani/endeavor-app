@@ -1,0 +1,64 @@
+/* ==========================================================================
+   Wiki Theme 2: Hall of Echoes (Sefirah Castle / Historical Void)
+   ========================================================================== */
+
+[data-wiki-theme="echoes"] {
+  --j-ink: #ece7dc;
+  --j-muted: #9aa4b8;
+  --j-accent: #f2d59b;
+  --j-accent-contrast: #12151e;
+  --j-border: rgba(200, 169, 110, 0.28);
+  --j-surface: #0e121e;
+  --j-md-heading: #f5e6c4;
+  --j-md-h3: #f2d59b;
+  --j-md-h-border: rgba(200, 169, 110, 0.28);
+  --j-md-quote-border: #e63946;
+  --j-md-quote-bg: rgba(185, 28, 43, 0.1);
+  --j-md-quote-ink: #e5d8c3;
+  --j-md-quote-style: italic;
+  --j-md-inline-bg: rgba(230, 57, 70, 0.14);
+  --j-md-inline-ink: #ff9aa2;
+  --j-md-inline-border: rgba(230, 57, 70, 0.3);
+  --j-md-code-bg: #080a11;
+  --j-md-code-head-bg: rgba(200, 169, 110, 0.1);
+  --j-md-code-head-ink: #c8a96e;
+  --j-md-code-border: rgba(200, 169, 110, 0.24);
+  --j-md-code-ink: #e8e2d5;
+  --j-md-box-bg: rgba(12, 16, 26, 0.85);
+  --j-md-box-border: rgba(200, 169, 110, 0.24);
+  --j-md-thead-bg: rgba(200, 169, 110, 0.12);
+  --j-md-thead-ink: #f2d59b;
+  --j-md-cell-border: rgba(200, 169, 110, 0.16);
+  --j-md-heading-font: var(--font-mystic);
+  --j-hljs-kw: #ff7b89;
+  --j-hljs-str: #9ad1b3;
+  --j-hljs-com: #7f8ca3;
+  --j-hljs-num: #f2d59b;
+  --j-hljs-fn: #a7ccff;
+  color: #ece7dc;
+}
+
+.wiki-echoes-shell {
+  position: relative;
+  background:
+    radial-gradient(ellipse 70% 25% at 50% 0%, rgba(200, 169, 110, 0.15), transparent 65%),
+    radial-gradient(ellipse 55% 45% at 85% 95%, rgba(185, 28, 43, 0.14), transparent 65%),
+    linear-gradient(165deg, rgba(20, 25, 38, 0.94) 0%, rgba(9, 11, 18, 0.98) 100%);
+  color: #ece7dc;
+  border: 1.5px solid rgba(200, 169, 110, 0.42);
+  box-shadow:
+    0 28px 64px rgba(0, 0, 0, 0.82),
+    inset 0 1px 0 rgba(236, 210, 160, 0.32),
+    inset 0 0 44px rgba(0, 0, 0, 0.45);
+}
+
+.wiki-echoes-pane {
+  background: linear-gradient(180deg, rgba(14, 18, 29, 0.84), rgba(8, 10, 16, 0.92));
+  color: #ece7dc;
+}
+
+.wl-echoes {
+  color: #f2d59b;
+  background: rgba(230, 57, 70, 0.16);
+  border: 1px solid rgba(230, 57, 70, 0.34);
+}

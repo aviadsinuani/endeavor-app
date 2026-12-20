@@ -453,8 +453,17 @@ def test_calendar_oauth_start_disables_incremental_scopes(test_env):
     with patch("app.routers.calendar.create_web_oauth_flow", return_value=fake_flow):
         resp = client.get("/api/calendar/auth/start", follow_redirects=False)
         assert resp.status_code == 302
+        assert "no-store" in resp.headers.get("cache-control", "")
+        assert resp.headers.get("pragma") == "no-cache"
         fake_flow.authorization_url.assert_called_once_with(
             access_type="offline",
             include_granted_scopes="false",
             prompt="consent",
         )
+
+    cb_resp = client.get(
+        "/api/calendar/auth/callback?error=access_denied", follow_redirects=False
+    )
+    assert cb_resp.status_code == 302
+    assert "no-store" in cb_resp.headers.get("cache-control", "")
+    assert cb_resp.headers.get("pragma") == "no-cache"

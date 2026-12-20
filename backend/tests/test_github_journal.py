@@ -8,7 +8,7 @@ from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, select
 
 from app.database import get_session
-from app.github_journal import GITHUB_PROVIDER_KEY
+from app.services.github_pat import GITHUB_PROVIDER_KEY
 from app.main import app
 from app.models import OAuthToken
 from app.rate_limit import limiter
@@ -100,7 +100,7 @@ def test_github_connect_token_isolation_and_disconnect(test_env):
 
     # Invalid token returns 400
     with patch(
-        "app.github_journal.http_requests.get",
+        "app.services.github_pat.http_requests.get",
         return_value=_mock_response(401, {"message": "Bad credentials"}),
     ):
         bad = client_a.post(
@@ -111,7 +111,7 @@ def test_github_connect_token_isolation_and_disconnect(test_env):
 
     # Valid PAT + repo with push permissions connects cleanly
     with patch(
-        "app.github_journal.http_requests.get",
+        "app.services.github_pat.http_requests.get",
         side_effect=[
             _mock_response(200, {"login": "alice-dev"}),
             _mock_response(200, {"full_name": "alice-dev/endeavor-journal", "permissions": {"push": True}}),

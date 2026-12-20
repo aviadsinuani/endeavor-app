@@ -5,6 +5,7 @@ import { Download, ShieldAlert, Trash2 } from "lucide-react";
 import { accountApi } from "../../api";
 import { clearAllJournalTokens } from "../../lib/journalTokenCache";
 import { clearUserJournalData } from "../../lib/journalDb";
+import { clearUserWikiData } from "../../lib/wikiDb";
 
 interface DangerZoneCardProps {
   userId: number;
@@ -31,9 +32,11 @@ export function DangerZoneCard({
       clearAllJournalTokens();
       try {
         await clearUserJournalData(userId);
+        await clearUserWikiData(userId);
         window.localStorage.removeItem(`endeavor:journal_prefs:${userId}`);
+        window.localStorage.removeItem(`endeavor:wiki_prefs:${userId}`);
       } catch {
-        // Best-effort cleanup of local diary & prefs on this device
+        // Best-effort cleanup of local diary, wiki cache & prefs on this device
       }
       toast.success("Account deleted.");
       onAccountDeleted();

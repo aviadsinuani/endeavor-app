@@ -1,0 +1,101 @@
+/* ==========================================================================
+   Wiki Theme 1: Default (Clean) — Soft Light & Soft Dark
+   ========================================================================== */
+
+[data-wiki-theme="default"][data-wiki-mode="light"] {
+  --j-ink: #20242a;
+  --j-muted: #5b6472;
+  --j-accent: #2563eb;
+  --j-accent-contrast: #ffffff;
+  --j-border: #e2e5e9;
+  --j-surface: #f7f7f5;
+  --j-md-heading: #111827;
+  --j-md-h3: #374151;
+  --j-md-h-border: #e5e7eb;
+  --j-md-quote-border: #94a3b8;
+  --j-md-quote-bg: #eff1f3;
+  --j-md-quote-ink: #475569;
+  --j-md-quote-style: normal;
+  --j-md-inline-bg: #eceef1;
+  --j-md-inline-ink: #b42318;
+  --j-md-inline-border: #e2e5e9;
+  --j-md-code-bg: #f1f3f5;
+  --j-md-code-head-bg: #e8ebef;
+  --j-md-code-head-ink: #4b5563;
+  --j-md-code-border: #dde1e6;
+  --j-md-code-ink: #1f2937;
+  --j-md-box-bg: #ffffff;
+  --j-md-box-border: #e5e7eb;
+  --j-md-thead-bg: #f3f4f6;
+  --j-md-thead-ink: #374151;
+  --j-md-cell-border: #eceef1;
+  --j-md-heading-font: var(--font-sans);
+  --j-hljs-kw: #8f141e;
+  --j-hljs-str: #1f6b47;
+  --j-hljs-com: #64748b;
+  --j-hljs-num: #9c5812;
+  --j-hljs-fn: #1d4ed8;
+  color: #20242a;
+}
+
+[data-wiki-theme="default"][data-wiki-mode="dark"] {
+  --j-ink: #dce2ec;
+  --j-muted: #94a3b8;
+  --j-accent: #60a5fa;
+  --j-accent-contrast: #ffffff;
+  --j-border: rgba(255, 255, 255, 0.1);
+  --j-surface: #171a21;
+  --j-md-heading: #f1f5f9;
+  --j-md-h3: #cbd5e1;
+  --j-md-h-border: rgba(255, 255, 255, 0.1);
+  --j-md-quote-border: #60a5fa;
+  --j-md-quote-bg: rgba(255, 255, 255, 0.04);
+  --j-md-quote-ink: #b8c2d1;
+  --j-md-quote-style: normal;
+  --j-md-inline-bg: rgba(255, 255, 255, 0.08);
+  --j-md-inline-ink: #93c5fd;
+  --j-md-inline-border: rgba(255, 255, 255, 0.08);
+  --j-md-code-bg: #101318;
+  --j-md-code-head-bg: rgba(255, 255, 255, 0.05);
+  --j-md-code-head-ink: #94a3b8;
+  --j-md-code-border: rgba(255, 255, 255, 0.1);
+  --j-md-code-ink: #e2e8f0;
+  --j-md-box-bg: #1d212a;
+  --j-md-box-border: rgba(255, 255, 255, 0.09);
+  --j-md-thead-bg: rgba(255, 255, 255, 0.05);
+  --j-md-thead-ink: #e2e8f0;
+  --j-md-cell-border: rgba(255, 255, 255, 0.07);
+  --j-md-heading-font: var(--font-sans);
+  --j-hljs-kw: #ff7b89;
+  --j-hljs-str: #9ad1b3;
+  --j-hljs-com: #7e889c;
+  --j-hljs-num: #e8c77b;
+  --j-hljs-fn: #93c5fd;
+  color: #dce2ec;
+}
+
+.wiki-default-light-shell {
+  background: #f7f7f5;
+  color: #20242a;
+  border: 1px solid #e2e4e8;
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.3);
+}
+
+.wiki-default-dark-shell {
+  background: #171a21;
+  color: #dce2ec;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow: 0 20px 46px rgba(0, 0, 0, 0.5);
+}
+
+.wl-default-light {
+  color: #1d4ed8;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+}
+
+.wl-default-dark {
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.15);
+  border: 1px solid rgba(96, 165, 250, 0.3);
+}

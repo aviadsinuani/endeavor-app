@@ -1,0 +1,76 @@
+/* ==========================================================================
+   Wiki Theme 4: Behind the Chanis Gate (Sealed Archive Vault)
+   ========================================================================== */
+
+[data-wiki-theme="chanis"] {
+  --j-ink: #e6e2d8;
+  --j-muted: #93a0b4;
+  --j-accent: #8ad0ae;
+  --j-accent-contrast: #0c1017;
+  --j-border: #333e50;
+  --j-surface: #0c1017;
+  --j-md-heading: #f0ece2;
+  --j-md-h3: #8ad0ae;
+  --j-md-h-border: #333e50;
+  --j-md-quote-border: #6ea88b;
+  --j-md-quote-bg: rgba(110, 168, 139, 0.1);
+  --j-md-quote-ink: #d4ddd7;
+  --j-md-quote-style: normal;
+  --j-md-inline-bg: rgba(110, 168, 139, 0.14);
+  --j-md-inline-ink: #8ad0ae;
+  --j-md-inline-border: rgba(110, 168, 139, 0.34);
+  --j-md-code-bg: #080b10;
+  --j-md-code-head-bg: #171d28;
+  --j-md-code-head-ink: #8ad0ae;
+  --j-md-code-border: #303a4b;
+  --j-md-code-ink: #e6e2d8;
+  --j-md-box-bg: #10151f;
+  --j-md-box-border: #303a4b;
+  --j-md-thead-bg: #171d28;
+  --j-md-thead-ink: #8ad0ae;
+  --j-md-cell-border: #252e3d;
+  --j-md-heading-font: ui-monospace, "Courier New", monospace;
+  --j-hljs-kw: #ff8c96;
+  --j-hljs-str: #8ad0ae;
+  --j-hljs-com: #76849c;
+  --j-hljs-num: #e8b260;
+  --j-hljs-fn: #93c5fd;
+  color: #e6e2d8;
+}
+
+.wiki-chanis-shell {
+  position: relative;
+  background:
+    radial-gradient(ellipse 55% 22% at 50% 0%, rgba(232, 178, 96, 0.12), transparent 70%),
+    linear-gradient(90deg, #252c3a 0%, #171c26 4%, #11151e 50%, #171c26 96%, #252c3a 100%);
+  color: #e6e2d8;
+  border: 2.5px solid #455066;
+  box-shadow:
+    0 30px 68px rgba(0, 0, 0, 0.88),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    inset 0 0 36px rgba(0, 0, 0, 0.6);
+}
+
+.wiki-chanis-pane {
+  background: #0c1017;
+  color: #e6e2d8;
+}
+
+.wiki-chanis-plate {
+  background: linear-gradient(180deg, #333c4e 0%, #1e2431 100%);
+  border: 1px solid #596782;
+}
+
+.wiki-chanis-rivet {
+  width: 8px;
+  height: 8px;
+  border-radius: 9999px;
+  background: radial-gradient(circle at 35% 30%, #93a0b8, #2b3344 70%);
+  border: 1px solid #10141c;
+}
+
+.wl-chanis {
+  color: #8ad0ae;
+  background: rgba(110, 168, 139, 0.16);
+  border: 1px solid rgba(110, 168, 139, 0.36);
+}

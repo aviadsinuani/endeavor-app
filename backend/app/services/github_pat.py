@@ -7,20 +7,21 @@ from typing import Any, Optional
 import requests as http_requests
 from sqlmodel import Session
 
-from .auth import decrypt_secret, encrypt_secret
-from .models import OAuthToken
-from .services.google_oauth import get_oauth_token_record
+from ..auth import decrypt_secret, encrypt_secret
+from ..models import OAuthToken
+from .google_oauth import get_oauth_token_record
 
-logger = logging.getLogger("endeavor.github_journal")
+logger = logging.getLogger("endeavor.services.github_pat")
 
 GITHUB_PROVIDER_KEY = "github"
+GITHUB_WIKI_PROVIDER_KEY = "github_wiki"
 GITHUB_API_BASE = "https://api.github.com"
 _REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 
 
 class GitHubJournalNotAuthenticatedError(RuntimeError):
-    """Raised when the user's GitHub journal storage is not connected or revoked."""
+    """Raised when the user's GitHub storage is not connected or revoked."""
 
 
 class GitHubJournalValidationError(RuntimeError):
@@ -42,7 +43,11 @@ def _parse_stored_payload(record: OAuthToken) -> Optional[dict[str, Any]]:
         data = json.loads(raw)
         return data if isinstance(data, dict) else None
     except Exception as exc:
-        logger.warning("Could not decrypt stored GitHub token for user %s: %s", record.user_id, exc)
+        logger.warning(
+            "Could not decrypt stored GitHub token for user %s: %s",
+            record.user_id,
+            exc,
+        )
         return None
 
 
@@ -54,11 +59,19 @@ def connect_github_pat(
     owner: Optional[str],
     repo: str,
     branch: str = "main",
+    provider_key: str = GITHUB_PROVIDER_KEY,
+    require_push: bool = True,
 ) -> dict[str, Any]:
     clean_token = token.strip()
     clean_repo = repo.strip()
     clean_branch = branch.strip() or "main"
     clean_owner = owner.strip() if owner else None
+    resource_label = "wiki" if provider_key == GITHUB_WIKI_PROVIDER_KEY else "journal"
+    perm_hint = (
+        "Contents (Read & Write)"
+        if require_push
+        else "Contents (Read-only or Read & Write)"
+    )
 
     if not _REPO_SEGMENT_RE.match(clean_repo):
         raise GitHubJournalValidationError("Invalid GitHub repository name.")
@@ -81,7 +94,7 @@ def connect_github_pat(
 
     if user_res.status_code == 401:
         raise GitHubJournalValidationError(
-            "GitHub token is invalid or expired. Generate a Fine-Grained Personal Access Token with Contents (Read & Write) on your journal repo."
+            f"GitHub token is invalid or expired. Generate a Fine-Grained Personal Access Token with {perm_hint} on your {resource_label} repo."
         )
     if not user_res.ok:
         raise GitHubJournalValidationError(
@@ -110,7 +123,7 @@ def connect_github_pat(
 
     if repo_res.status_code == 404:
         raise GitHubJournalValidationError(
-            f"Repository '{resolved_owner}/{clean_repo}' was not found or token lacks access to it. Create the private repo on GitHub first and grant Contents (Read & Write)."
+            f"Repository '{resolved_owner}/{clean_repo}' was not found or token lacks access to it. Create the private repo on GitHub first and grant {perm_hint}."
         )
     if repo_res.status_code in (401, 403):
         raise GitHubJournalValidationError(
@@ -123,7 +136,7 @@ def connect_github_pat(
 
     repo_data = repo_res.json() if repo_res.content else {}
     perms = repo_data.get("permissions")
-    if isinstance(perms, dict) and perms.get("push") is False:
+    if require_push and isinstance(perms, dict) and perms.get("push") is False:
         raise GitHubJournalValidationError(
             f"Token has read-only access to '{resolved_owner}/{clean_repo}'. Grant Contents: Read and write."
         )
@@ -139,7 +152,7 @@ def connect_github_pat(
     now = datetime.now(timezone.utc)
 
     existing = get_oauth_token_record(
-        session, user_id, GITHUB_PROVIDER_KEY, for_update=True
+        session, user_id, provider_key, for_update=True
     )
     if existing:
         existing.token_json = encrypted
@@ -150,19 +163,21 @@ def connect_github_pat(
         session.add(
             OAuthToken(
                 user_id=user_id,
-                provider=GITHUB_PROVIDER_KEY,
+                provider=provider_key,
                 account_email=account_login,
                 token_json=encrypted,
                 updated_at=now,
             )
         )
     session.commit()
-    return get_github_status(session, user_id)
+    return get_github_status(session, user_id, provider_key=provider_key)
 
 
-def disconnect_github(session: Session, user_id: int) -> None:
+def disconnect_github(
+    session: Session, user_id: int, *, provider_key: str = GITHUB_PROVIDER_KEY
+) -> None:
     existing = get_oauth_token_record(
-        session, user_id, GITHUB_PROVIDER_KEY, for_update=True
+        session, user_id, provider_key, for_update=True
     )
     if existing is None:
         return
@@ -170,8 +185,10 @@ def disconnect_github(session: Session, user_id: int) -> None:
     session.commit()
 
 
-def get_github_status(session: Session, user_id: int) -> dict[str, Any]:
-    record = get_oauth_token_record(session, user_id, GITHUB_PROVIDER_KEY)
+def get_github_status(
+    session: Session, user_id: int, *, provider_key: str = GITHUB_PROVIDER_KEY
+) -> dict[str, Any]:
+    record = get_oauth_token_record(session, user_id, provider_key)
     if record is None:
         return {
             "configured": True,
@@ -184,7 +201,12 @@ def get_github_status(session: Session, user_id: int) -> dict[str, Any]:
         }
 
     data = _parse_stored_payload(record)
-    if not data or not data.get("token") or not data.get("owner") or not data.get("repo"):
+    if (
+        not data
+        or not data.get("token")
+        or not data.get("owner")
+        or not data.get("repo")
+    ):
         return {
             "configured": True,
             "authenticated": False,
@@ -210,19 +232,27 @@ def get_github_status(session: Session, user_id: int) -> dict[str, Any]:
     }
 
 
-def mint_github_token(session: Session, user_id: int) -> dict[str, Any]:
+def mint_github_token(
+    session: Session, user_id: int, *, provider_key: str = GITHUB_PROVIDER_KEY
+) -> dict[str, Any]:
     """Return RAM-only GitHub token + repo metadata for direct browser <-> GitHub sync.
 
-    Never touches or logs journal content.
+    Never touches or logs journal or wiki content.
     """
-    record = get_oauth_token_record(session, user_id, GITHUB_PROVIDER_KEY)
+    resource_label = "wiki" if provider_key == GITHUB_WIKI_PROVIDER_KEY else "journal"
+    record = get_oauth_token_record(session, user_id, provider_key)
     if record is None:
         raise GitHubJournalNotAuthenticatedError(
-            "GitHub journal storage is not connected. Connect a repository in Account -> Integrations."
+            f"GitHub {resource_label} storage is not connected. Connect a repository in Account -> Integrations."
         )
 
     data = _parse_stored_payload(record)
-    if not data or not data.get("token") or not data.get("owner") or not data.get("repo"):
+    if (
+        not data
+        or not data.get("token")
+        or not data.get("owner")
+        or not data.get("repo")
+    ):
         raise GitHubJournalNotAuthenticatedError(
             "Stored GitHub credentials need reconnection."
         )
@@ -232,5 +262,6 @@ def mint_github_token(session: Session, user_id: int) -> dict[str, Any]:
         "owner": str(data["owner"]),
         "repo": str(data["repo"]),
         "branch": str(data.get("branch") or "main"),
-        "account_login": str(data.get("account_login") or record.account_email or "") or None,
+        "account_login": str(data.get("account_login") or record.account_email or "")
+        or None,
     }

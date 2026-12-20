@@ -31,7 +31,7 @@ description: Comprehensive architecture, design philosophy, data model, security
 
 ### Minimal Dependency Stack
 - **Backend (`/backend` — Python 3.12+):** `fastapi`, `uvicorn[standard]`, `sqlmodel`, `alembic`, `psycopg[binary]`, `pydantic-settings`, `pydantic[email]`, `slowapi`, `itsdangerous`, `pwdlib[argon2]`, `cryptography`, `requests`, `tzdata`, `google-api-python-client`, `google-auth-oauthlib`.
-- **Frontend (`/frontend` — Node.js / TypeScript):** `react` 19, `react-dom`, `vite` 6, `typescript`, `tailwindcss` v4 + `@tailwindcss/vite`, `vite-plugin-pwa`, `@tanstack/react-query` v5, `wouter`, `sonner`, `lucide-react`, `@dnd-kit/core` + `@dnd-kit/sortable` + `@dnd-kit/utilities`, `react-day-picker` v9, `date-fns` v4 + `@date-fns/tz`, `idb-keyval`, `react-markdown`, `remark-gfm`, `remark-math`, `rehype-katex`, `katex`, `rehype-highlight`, `rehype-slug`, `github-slugger`.
+- **Frontend (`/frontend` — Node.js / TypeScript):** `react` 19, `react-dom`, `vite` 6, `typescript`, `tailwindcss` v4 + `@tailwindcss/vite`, `vite-plugin-pwa`, `@tanstack/react-query` v5, `wouter`, `sonner`, `lucide-react`, `@dnd-kit/core` + `@dnd-kit/sortable` + `@dnd-kit/utilities`, `react-day-picker` v9, `date-fns` v4 + `@date-fns/tz`, `idb-keyval`, `react-markdown`, `remark-gfm`, `remark-wiki-link`, `remark-math`, `rehype-katex`, `katex`, `lowlight` (curated 12-language subset), `rehype-slug`, `github-slugger`, `react-force-graph-2d`, `vitest` (dev).
 - **Root Dev Runner (`/package.json`):** `concurrently` + `scripts/run-backend.mjs`.
 
 ### Repository Structure
@@ -41,6 +41,8 @@ endeavor-app/
 ├── VISION.md                        # Human-facing product vision, capabilities & roadmap (don't read unless updating)
 ├── README.md                        # Setup, local dev, cloud/Tailscale deployment & backups
 ├── SETUP_GOOGLE.md                  # Multi-user Google Cloud OAuth setup (local & cloud)
+├── SETUP_WIKI.md                    # Standalone private GitHub Wiki Vault & BYOK AI Librarian setup
+├── wiki-vault-template/             # Starter Obsidian-compatible vault + BYOK compile_wiki.py + nightly workflow
 ├── Dockerfile                       # Multi-stage build (Node frontend build -> Python runtime)
 ├── .dockerignore / .gitignore       # Keeps secrets, DBs, venvs, .neon, .env.local, and builds out of git/Docker
 ├── package.json                     # Root scripts: dev, dev:backend, dev:frontend, build, start
@@ -58,7 +60,8 @@ endeavor-app/
 │   │       ├── 0003_multi_user_accounts.py
 │   │       ├── 0004_session_version_and_tz_timestamps.py
 │   │       ├── 0005_user_journal_prefs.py
-│   │       └── 0006_todo_activity_and_long_titles.py
+│   │       ├── 0006_todo_activity_and_long_titles.py
+│   │       └── 0007_user_wiki_prefs.py
 │   └── app/
 │       ├── main.py                  # FastAPI app, lifespan migrations, rate limiter, CORS, routers, SPA serving
 │       ├── config.py                # pydantic-settings config, Postgres URL normalization, secrets, Fernet key
@@ -66,21 +69,22 @@ endeavor-app/
 │       ├── migrations.py            # Safe startup/CLI Alembic runner + legacy DB auto-stamp
 │       ├── claim_legacy.py          # Legacy single-user node claiming helper
 │       ├── rate_limit.py            # slowapi rate limiter
-│       ├── models.py                # SQLModel tables (User + journal_prefs, TodoNode + timestamps, OAuthToken)
+│       ├── models.py                # SQLModel tables (User + journal_prefs/wiki_prefs, TodoNode, OAuthToken)
 │       ├── schemas.py               # Pydantic request/response schemas & validators
 │       ├── auth.py                  # Argon2id hashing, signed cookies (remember_me + sliding renewal), Fernet crypto
 │       ├── google_calendar.py       # App-level client config + per-user encrypted OAuth & API client
 │       ├── google_drive.py          # Per-user encrypted Google Drive (drive.file) OAuth & token broker
-│       ├── github_journal.py        # Per-user encrypted GitHub PAT journal credential broker
 │       ├── services/
+│       │   ├── github_pat.py        # Parameterized per-user encrypted GitHub PAT broker ("github" & "github_wiki")
 │       │   ├── todo_service.py      # Recursive todo tree, auto-sorting, local day bounds & export builders
 │       │   └── google_oauth.py      # Shared Google OAuth broker (locks, refresh, shared-client-safe revoke)
 │       └── routers/
 │           ├── auth.py              # /api/auth/{me,register,login,logout}
-│           ├── account.py           # /api/account/{profile,preferences,password,logout-all,export,""}
+│           ├── account.py           # /api/account/{profile,preferences,wiki-preferences,password,logout-all,export,""}
 │           ├── todos.py             # /api/todos recursive CRUD, /reorder, and /activity?date=
 │           ├── calendar.py          # /api/calendar/{status,auth,auth/start,auth/callback,events}
-│           └── journal.py           # /api/journal/{status,auth,token,github/*} (zero diary text)
+│           ├── journal.py           # /api/journal/{status,auth,token,github/*} (zero diary text)
+│           └── wiki.py              # /api/wiki/github/{status,connect,auth,token} (independent Wiki Vault broker)
 └── frontend/
     ├── index.html                   # PWA meta tags, Google Fonts (Cinzel, Plus Jakarta Sans, Heebo), manifest link
     ├── vite.config.ts               # Tailwind v4 + VitePWA (autoUpdate Workbox) + /api proxy to 127.0.0.1:8000
@@ -91,20 +95,21 @@ endeavor-app/
     └── src/
         ├── main.tsx                 # React mount, QueryClientProvider, virtual:pwa-register
         ├── index.css                # Tailwind v4, Gray Fog keyframes, Crimson Star, BiDi & DayPicker styles
-        ├── styles/                  # Split journal-base.css, journal-markdown.css & 5 per-theme CSS files
+        ├── styles/                  # Split journal-base/markdown + 5 journal themes & wiki-base + 6 wiki theme CSS files
         ├── types.ts                 # TypeScript interfaces matching FastAPI schemas
         ├── api.ts                   # Fetch wrapper (credentials: include, 401 session event handling)
-        ├── App.tsx                  # Auth gate, lazy-loaded panels, wouter nav params, 4-tab mobile nav
-        ├── hooks/                   # useMediaQuery, useJournalPreferences (hybrid localStorage + PATCH sync)
-        ├── lib/                     # frontmatter.ts, journalTokenCache.ts, journalDb.ts, googleDriveJournal.ts, githubJournal.ts, journalActivityLog.ts
+        ├── App.tsx                  # Auth gate, lazy-loaded panels, wouter nav params (?tab=wiki, ?tab=journal&date=), 5-tab mobile nav
+        ├── hooks/                   # useMediaQuery, useSyncedPreferences, useJournalPreferences, useWikiPreferences, useJournalSync
+        ├── lib/                     # frontmatter.ts, lazyRetry.ts, githubCommon.ts, markdownPreprocess.ts, journalTokenCache.ts, journalDb.ts, googleDriveJournal.ts, githubJournal.ts, journalActivityLog.ts, wikiDb.ts, githubWiki.ts, wikiGraph.ts, __tests__/
         └── components/
             ├── GrayFogBackground.tsx
             ├── LoginScreen.tsx      # Sign In / Create Account tabs, Stay signed in toggle, optional invite code
             ├── TodoPanel.tsx        # Nested todo view + subcomponents in components/todos/
             ├── CalendarPanel.tsx    # react-day-picker v9 + Google Calendar CRUD in components/calendar/
             ├── JournalPanel.tsx     # Shared journal engine + 5 React.lazy theme shells in components/journal/themes/
-            ├── AccountPanel.tsx     # Profile, Integrations, Security, Export & Delete in components/account/
-            └── ui/                  # ConfirmDialog, CrimsonStar
+            ├── WikiPanel.tsx        # Shared Library/Wiki engine + Reader, lazy Graph View & 6 lazy theme shells in components/wiki/
+            ├── AccountPanel.tsx     # Profile, Integrations (Calendar, Drive, Journal GitHub, Wiki GitHub), Security, Export & Delete in components/account/
+            └── ui/                  # AppearanceSheet, ChunkErrorBoundary, ConfirmDialog, CrimsonStar
 ```
 
 ---
@@ -113,9 +118,9 @@ endeavor-app/
 
 ### A. Database & Alembic Migrations (`backend/app/models.py`, `backend/app/migrations.py`)
 Three SQLModel tables power Endeavor:
-1. **`users`**: `id`, `email` (unique, indexed), `display_name`, `password_hash` (Argon2id), `timezone` (default `"UTC"`), `token_version`, `journal_prefs` (nullable JSON string storing only `{ theme, mode, font, size, storage_provider }` — zero diary text), `created_at`.
+1. **`users`**: `id`, `email` (unique, indexed), `display_name`, `password_hash` (Argon2id), `timezone` (default `"UTC"`), `token_version`, `journal_prefs` (nullable JSON string storing only `{ theme, mode, font, size, storage_provider }` — zero diary text), `wiki_prefs` (nullable JSON string storing only `{ theme, mode, font, size }` — zero wiki text), `created_at`.
 2. **`todonode`**: `id`, `user_id` (FK -> `users.id` `ON DELETE CASCADE`, indexed), `parent_id` (self-referencing FK -> `todonode.id` `ON DELETE CASCADE`, indexed), `title` (up to 1000 chars), `is_list`, `is_completed`, `due_date`, `position`, `created_at` (tz-aware UTC), `completed_at` (tz-aware UTC, nullable).
-3. **`oauthtoken`**: `id`, `user_id` (FK -> `users.id` `ON DELETE CASCADE`, indexed), `provider` (e.g., `"google_calendar"`, `"google_drive"`, `"github"`), `account_email`, `token_json` (Fernet-encrypted ciphertext), `updated_at`, with unique constraint `(user_id, provider)`.
+3. **`oauthtoken`**: `id`, `user_id` (FK -> `users.id` `ON DELETE CASCADE`, indexed), `provider` (e.g., `"google_calendar"`, `"google_drive"`, `"github"`, `"github_wiki"`), `account_email`, `token_json` (Fernet-encrypted ciphertext), `updated_at`, with unique constraint `(user_id, provider)`.
 
 **Migration safety design:**
 - `app/config.py` normalizes cloud `postgres://` and `postgresql://` URLs to `postgresql+psycopg://` automatically.
@@ -149,16 +154,21 @@ Three SQLModel tables power Endeavor:
 - **Disconnect:** `DELETE /api/calendar/auth` deletes the user's `OAuthToken` row and performs best-effort token revocation with Google.
 - **Events CRUD:** `GET/POST/PATCH/DELETE /api/calendar/events` reads/mutates the user's `primary` Google Calendar directly (`singleEvents=True`, `orderBy="startTime"`, supporting both timed ISO datetimes and all-day dates).
 
-### E. Private Journal — "Diary Above the Fog" (`google_drive.py`, `github_journal.py`, `routers/journal.py`, `journalDb.ts`, `googleDriveJournal.ts`, `githubJournal.ts`, `journalActivityLog.ts`, `JournalPanel.tsx`)
+### E. Private Journal — "Diary Above the Fog" (`google_drive.py`, `services/github_pat.py`, `routers/journal.py`, `journalDb.ts`, `googleDriveJournal.ts`, `githubJournal.ts`, `journalActivityLog.ts`, `useJournalSync.ts`, `JournalPanel.tsx`)
 - **Zero Server/DB Diary Storage (Google Drive or GitHub):** Reuses `oauthtoken` with `provider = "google_drive"` (`drive.file` scope) or `provider = "github"` (Fernet-encrypted Fine-Grained PAT + `owner/repo/branch`). No journal table exists in Neon/SQLite and no diary text ever passes through FastAPI.
 - **Credential Brokers (`POST /api/journal/token`, `POST /api/journal/github/token`):** Rate-limited (`30/minute`), `Cache-Control: no-store`. Unconnected/expired errors return `401` **without** `X-App-Auth-Required: 1` so storage expiry never signs the user out of Endeavor.
 - **RAM-Only Frontend Tokens, Pull-Only Background Sync & Selective Manual Upload:** `googleDriveJournal.ts` and `githubJournal.ts` hold tokens strictly in JS memory (cleared via `journalTokenCache.ts` on logout/401/disconnect/delete) and sync `.md` files (`Endeavor Journal/YYYY-MM-DD.md` or `journal/YYYY-MM-DD.md`) directly from the browser with conflict-copy preservation. `JournalPanel` opens on chronological `Scroll All` (oldest → newest, auto-scrolled to bottom with `+ Write Today`), runs **pull-only** background refreshes on mount/refocus (`uploadDates: "none"`), and opens `JournalSyncPickerModal` on manual Sync whenever unsynced local days exist so users explicitly choose which days to upload (leaving unchecked days `dirty: true` locally).
 - **Connected Tasks & Calendar Context:** For each Journal day, `JournalDayActivity.tsx` renders a collapsed-by-default live strip below the editor showing **still-pending** tasks created that day and upcoming calendar events (`GET /api/todos/activity?date=` & `GET /api/calendar/events?date=`), while finished tasks and ended calendar events are automatically appended once under `## Activity Log` inside that day's `.md` entry (deduplicated via `logged_activity` YAML frontmatter) so they remain permanent even if deleted later.
 - **Per-User Styles, Shared Engine & Rich Markdown:** `JournalPanel.tsx` owns all state and lazily loads 5 visual shells (`DefaultShell`, `RoselleShell`, `SefirahShell`, `QuillNotebookShell`, `NighthawkShell`) backed by shared UI subcomponents (`components/journal/shared/`) and split CSS files (`styles/journal-base.css`, `styles/journal-markdown.css`, `styles/theme-*.css`), synced via `useJournalPreferences.ts` (`localStorage` + `PATCH /api/account/preferences`, defaulting to `default`/`light`/`sans`/`md`/`google_drive`). The 4 optional LOTM shells (`journal-theme-*.{js,css}`), the lazy `JournalMarkdownPreviewImpl` (`journal-markdown-preview-*.{js,css}`), conditional KaTeX (`journal-markdown-math-*.{js,css}`), conditional curated syntax highlighting (`journal-markdown-highlight-*.{js,css}`), and KaTeX fonts are excluded from upfront Workbox precaching and cached on demand (`CacheFirst`), with stale-theme cache pruning on switch and offline Error Boundary fallbacks. `JournalMarkdownPreview` renders GFM tables/task-lists/footnotes, KaTeX math, YAML frontmatter cards (via shared `lib/frontmatter.ts`), `[[TOC]]`, syntax-highlighted code blocks, definition lists, and safe `<details>` disclosures with **no `rehype-raw`** and **no Roman numerals**.
 
-### F. Frontend PWA & Single-Server Serving (`main.py`, `App.tsx`)
+### F. Independent Library / Wiki Vault & BYOK AI Librarian (`routers/wiki.py`, `WikiPanel.tsx`, `wiki-vault-template/`, `SETUP_WIKI.md`)
+- **Decoupled Storage & Zero Server Wiki Content:** Reuses `services/github_pat.py` parameterized by `provider_key = "github_wiki"` (default repo `endeavor-wiki`, branch `main`, allowing read-only or read-write PATs) completely isolated from Journal's `provider = "github"` token and cleaned up on `DELETE /api/account`. Exposes `GET /api/wiki/github/status`, `POST /api/wiki/github/connect`, `DELETE /api/wiki/github/auth`, and rate-limited `POST /api/wiki/github/token` (`Cache-Control: no-store`, `401` without `X-App-Auth-Required: 1` when disconnected). Per-user appearance preferences (`theme`, `mode`, `font`, `size`) persist on `User.wiki_prefs` via `PATCH /api/account/wiki-preferences` and appear in `/api/auth/me` and `/api/account/export`.
+- **Fast Incremental Browser Sync, Obsidian Reader & Interactive Graph (`githubWiki.ts`, `wikiDb.ts`, `wikiGraph.ts`, `WikiPanel.tsx`):** Fetches the vault tree in 1 Git Trees API call (`?recursive=1`), caches `wiki/**/*.md` + `wiki/vault.json` in IndexedDB (`endeavor:wiki:v1:{userId}:...`) keyed by blob `sha` (purged on disconnect or account deletion), and clears RAM-only tokens via `journalTokenCache.ts`. Switches cleanly between full-canvas **Graph View** (`react-force-graph-2d` with Global/Local modes, custom per-theme LOTM symbols, open-ended 4-level `wiki/vault.json` medallion resolver, and Zoom LOD) and spacious **Reader** (`remark-wiki-link` clickable `[[wikilinks]]`, `[[YYYY-MM-DD]]` jumping to `?tab=journal&date=YYYY-MM-DD`, Backlinks, Back/Forward history, collapsible folder explorer, and Hebrew+English BiDi). Lazily loads 6 theme shells (`WikiDefaultShell`, `HallOfEchoesShell`, `WhiteTowerShell`, `ChanisGateShell`, `BacklundScriptoriumShell`, `MindIslandShell`) synced via `useWikiPreferences.ts`; excludes `wiki-theme-*.{js,css}` and `wiki-graph-*.{js,css}` from upfront Workbox precache (`CacheFirst` on demand + stale-theme cache pruning).
+- **Standalone Obsidian Vault Starter (`wiki-vault-template/`):** Ships `wiki/SCHEMA.md`, `wiki/vault.json`, `wiki/index.md`, `wiki/log.md`, modular `wiki/skills/{ingest,lint,synthesize}.md`, a BYOK compiler (`scripts/compile_wiki.py` using `litellm`, `pydantic`, `python-frontmatter` with incremental `wiki/.state.json` git diff tracking, pre-LLM `#no-wiki` stripping, and strict `wiki/` path-traversal guards), and `.github/workflows/nightly-wiki.yml`.
+
+### G. Frontend PWA & Single-Server Serving (`main.py`, `App.tsx`)
 - In `backend/app/main.py`, all `/api/*` routers are registered first. When `frontend/dist/index.html` exists, FastAPI mounts `/assets` and serves root static PWA files (`/manifest.json`, `/sw.js`, `/icon.svg` with `Cache-Control: no-cache` on `sw.js`, `manifest.json`, and `index.html`), falling back to `index.html` for client routes while ensuring unknown `/api/*` paths always return JSON `404`.
-- **Responsive Navigation:** Mobile (`< lg`) uses a fixed 4-tab bottom bar (`Lists` | `Calendar` | `Journal` | `Account`) with iOS safe-area inset padding; desktop (`>= lg`) defaults to a 12-column **Split** view (`Lists` 7 cols + `Calendar` 5 cols) with header pills to switch between `Split`, `Lists`, `Calendar`, `Journal`, and `Account`.
+- **Responsive Navigation:** Mobile (`< lg`) uses a fixed 5-tab bottom bar (`Lists` | `Calendar` | `Journal` | `Library` | `Account`) with iOS safe-area inset padding; desktop (`>= lg`) defaults to a 12-column **Split** view (`Lists` 7 cols + `Calendar` 5 cols) with header pills to switch between `Split`, `Lists`, `Calendar`, `Journal`, `Library`, and `Account`.
 
 ---
 
@@ -167,6 +177,9 @@ Three SQLModel tables power Endeavor:
 - **Local Dev (single command, from `endeavor-app/`):**
   - `npm run dev` (or `npm.cmd run dev` on Windows PowerShell if `.ps1` scripts are blocked).
   - Launches FastAPI (`127.0.0.1:8000` with `--reload`) and Vite (`localhost:5173`, proxying `/api/*`).
+- **Testing:**
+  - Backend: `cd backend && pytest -v` (or `.\.venv\Scripts\python.exe -m pytest -v` on Windows).
+  - Frontend unit tests: `npm --prefix frontend run test` (`vitest run`).
 - **Production Build & Single-Server Start:**
   - `npm run build` (`tsc -b && vite build` -> `frontend/dist`)
   - `npm start` (runs Uvicorn on `0.0.0.0:${PORT:-8000}` with `--proxy-headers --forwarded-allow-ips=*`).

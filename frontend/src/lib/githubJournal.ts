@@ -1,4 +1,10 @@
 import { ApiError, journalApi } from "../api";
+import {
+  GITHUB_API_BASE,
+  buildGitHubHeaders,
+  decodeUtf8Base64,
+  encodeUtf8Base64,
+} from "./githubCommon";
 import { registerJournalTokenClearer } from "./journalTokenCache";
 import type { GitHubToken } from "../types";
 import type {
@@ -13,7 +19,6 @@ import {
   type JournalEntry,
 } from "./journalDb";
 
-const GITHUB_API_BASE = "https://api.github.com";
 const JOURNAL_DIR = "journal";
 const JOURNAL_TREE_PATH_PATTERN = /^journal\/(\d{4}-\d{2}-\d{2})\.md$/;
 const SHA_CONFLICT_PATTERN = /\bsha\b|already exists|does not match/i;
@@ -44,26 +49,6 @@ export function clearGitHubAccessToken(): void {
 }
 
 registerJournalTokenClearer("github", clearGitHubAccessToken);
-
-function encodeUtf8Base64(text: string): string {
-  const bytes = new TextEncoder().encode(text);
-  let binary = "";
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
-}
-
-function decodeUtf8Base64(base64: string): string {
-  const clean = base64.replace(/\s+/g, "");
-  const binary = atob(clean);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return new TextDecoder().decode(bytes);
-}
 
 async function getGitHubToken(forceRefresh = false): Promise<GitHubToken> {
   if (!forceRefresh && cachedGitHubToken) {
@@ -100,10 +85,7 @@ async function githubFetch(
   init: RequestInit = {}
 ): Promise<{ response: Response; token: GitHubToken }> {
   const perform = async (token: GitHubToken): Promise<Response> => {
-    const headers = new Headers(init.headers);
-    headers.set("Authorization", `Bearer ${token.access_token}`);
-    headers.set("Accept", "application/vnd.github+json");
-    headers.set("X-GitHub-Api-Version", "2022-11-28");
+    const headers = buildGitHubHeaders(token.access_token, init.headers);
     return fetch(`${GITHUB_API_BASE}${path}`, { ...init, headers });
   };
 

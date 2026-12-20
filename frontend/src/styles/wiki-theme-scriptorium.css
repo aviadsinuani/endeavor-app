@@ -1,0 +1,125 @@
+/* ==========================================================================
+   Wiki Theme 5: Backlund Royal Scriptorium (Study Dark & Warm Folio Light)
+   ========================================================================== */
+
+[data-wiki-theme="scriptorium"][data-wiki-mode="dark"] {
+  --j-ink: #f0e6d2;
+  --j-muted: #b8a68a;
+  --j-accent: #8fd4b0;
+  --j-accent-contrast: #140e0a;
+  --j-border: rgba(200, 169, 110, 0.34);
+  --j-surface: #140e0a;
+  --j-md-heading: #f6e7c8;
+  --j-md-h3: #c8a96e;
+  --j-md-h-border: rgba(200, 169, 110, 0.3);
+  --j-md-quote-border: #6ea88b;
+  --j-md-quote-bg: rgba(78, 156, 116, 0.12);
+  --j-md-quote-ink: #e5d8bf;
+  --j-md-quote-style: italic;
+  --j-md-inline-bg: rgba(200, 169, 110, 0.14);
+  --j-md-inline-ink: #8fd4b0;
+  --j-md-inline-border: rgba(200, 169, 110, 0.28);
+  --j-md-code-bg: #0e0906;
+  --j-md-code-head-bg: rgba(200, 169, 110, 0.12);
+  --j-md-code-head-ink: #d4b372;
+  --j-md-code-border: rgba(200, 169, 110, 0.26);
+  --j-md-code-ink: #f0e6d2;
+  --j-md-box-bg: rgba(20, 14, 10, 0.9);
+  --j-md-box-border: rgba(200, 169, 110, 0.28);
+  --j-md-thead-bg: rgba(200, 169, 110, 0.14);
+  --j-md-thead-ink: #f6e7c8;
+  --j-md-cell-border: rgba(200, 169, 110, 0.18);
+  --j-md-heading-font: var(--font-mystic);
+  --j-hljs-kw: #f09595;
+  --j-hljs-str: #8fd4b0;
+  --j-hljs-com: #9c8a6e;
+  --j-hljs-num: #f0cf88;
+  --j-hljs-fn: #a8d2ff;
+  color: #f0e6d2;
+}
+
+[data-wiki-theme="scriptorium"][data-wiki-mode="light"] {
+  --j-ink: #241b13;
+  --j-muted: #6e573a;
+  --j-accent: #1a583b;
+  --j-accent-contrast: #faf3e4;
+  --j-border: #bfa77c;
+  --j-surface: #f7eedb;
+  --j-md-heading: #1f140b;
+  --j-md-h3: #6c3318;
+  --j-md-h-border: rgba(155, 122, 66, 0.45);
+  --j-md-quote-border: #1a583b;
+  --j-md-quote-bg: rgba(36, 108, 74, 0.08);
+  --j-md-quote-ink: #3d2e1e;
+  --j-md-quote-style: italic;
+  --j-md-inline-bg: rgba(120, 86, 42, 0.12);
+  --j-md-inline-ink: #7d1c14;
+  --j-md-inline-border: rgba(155, 122, 66, 0.35);
+  --j-md-code-bg: #efe3c8;
+  --j-md-code-head-bg: #e4d4b0;
+  --j-md-code-head-ink: #5a422a;
+  --j-md-code-border: #bfa77c;
+  --j-md-code-ink: #241b13;
+  --j-md-box-bg: #fbf5e7;
+  --j-md-box-border: #cbb48a;
+  --j-md-thead-bg: #eadbbf;
+  --j-md-thead-ink: #2a1d11;
+  --j-md-cell-border: #d8c6a3;
+  --j-md-heading-font: var(--font-mystic);
+  --j-hljs-kw: #8f141e;
+  --j-hljs-str: #1a583b;
+  --j-hljs-com: #7d684c;
+  --j-hljs-num: #8f5011;
+  --j-hljs-fn: #1d4ed8;
+  color: #241b13;
+}
+
+.wiki-scriptorium-dark-shell {
+  background:
+    radial-gradient(ellipse 65% 32% at 50% -5%, rgba(92, 174, 132, 0.2), transparent 65%),
+    linear-gradient(180deg, #211812 0%, #140e0a 100%);
+  color: #f0e6d2;
+  border: 3px solid #5a422a;
+  box-shadow:
+    0 28px 64px rgba(0, 0, 0, 0.85),
+    inset 0 0 0 1px rgba(200, 169, 110, 0.35);
+}
+
+.wiki-scriptorium-folio-shell {
+  background:
+    radial-gradient(ellipse 65% 30% at 50% -5%, rgba(92, 174, 132, 0.2), transparent 65%),
+    linear-gradient(180deg, #2b1f16 0%, #1c130d 100%);
+  color: #f0e6d2;
+  border: 3px solid #664c31;
+  box-shadow:
+    0 28px 64px rgba(0, 0, 0, 0.85),
+    inset 0 0 0 1px rgba(212, 179, 114, 0.4);
+}
+
+.wiki-scriptorium-dark-pane {
+  background: rgba(16, 11, 8, 0.84);
+  color: #f0e6d2;
+}
+
+.wiki-scriptorium-folio-pane {
+  background: radial-gradient(ellipse 85% 85% at 50% 50%, #faf3e4 55%, #ecdec0 100%);
+  color: #241b13;
+}
+
+.wiki-banker-lamp {
+  background: linear-gradient(180deg, #1b6b48 0%, #2c8f62 65%, #8fe3b8 100%);
+  border: 1px solid #c8a96e;
+  box-shadow: 0 8px 22px rgba(72, 176, 126, 0.4);
+}
+
+.wl-scriptorium-dark {
+  color: #8fd4b0;
+  background: rgba(110, 168, 139, 0.16);
+  border: 1px solid rgba(200, 169, 110, 0.32);
+}
+
+.wl-scriptorium-folio {
+  color: #1a583b;
+  background: rgba(36, 108, 74, 0.12);
+  border: 1px solid rgba(36, 108, 74, 0.28);
+}

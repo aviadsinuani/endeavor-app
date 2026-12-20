@@ -1,0 +1,602 @@
+import importlib.util
+import json
+from pathlib import Path
+import sys
+from unittest.mock import MagicMock, patch
+
+from alembic import command
+from alembic.config import Config as AlembicConfig
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+import pytest
+from sqlalchemy import create_engine, event, inspect
+from sqlalchemy.pool import StaticPool
+from sqlmodel import Session, SQLModel, select
+
+from app.database import get_session
+from app.services.github_pat import GITHUB_PROVIDER_KEY, GITHUB_WIKI_PROVIDER_KEY
+from app.main import app
+from app.models import OAuthToken
+from app.rate_limit import limiter
+
+
+def _load_compile_wiki_module():
+    script_path = (
+        Path(__file__).resolve().parents[2]
+        / "wiki-vault-template"
+        / "scripts"
+        / "compile_wiki.py"
+    )
+    spec = importlib.util.spec_from_file_location("compile_wiki_under_test", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture()
+def test_env():
+    test_engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+
+    @event.listens_for(test_engine, "connect")
+    def _enable_fk(dbapi_connection, _record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    SQLModel.metadata.create_all(test_engine)
+
+    def _override_session():
+        with Session(test_engine) as session:
+            yield session
+
+    app.dependency_overrides[get_session] = _override_session
+    limiter.reset()
+
+    clients: list[TestClient] = []
+
+    def _make_client() -> TestClient:
+        c = TestClient(app)
+        clients.append(c)
+        return c
+
+    try:
+        yield _make_client, test_engine
+    finally:
+        for c in clients:
+            c.close()
+        app.dependency_overrides.clear()
+        test_engine.dispose()
+
+
+def _register(client: TestClient, email: str) -> dict:
+    resp = client.post(
+        "/api/auth/register",
+        json={
+            "email": email,
+            "display_name": "Librarian",
+            "password": "password123",
+        },
+    )
+    assert resp.status_code == 201
+    return resp.json()
+
+
+def _mock_response(status_code: int, payload: dict):
+    res = MagicMock()
+    res.status_code = status_code
+    res.ok = 200 <= status_code < 300
+    res.content = json.dumps(payload).encode("utf-8")
+    res.json.return_value = payload
+    return res
+
+
+def test_wiki_github_isolation_from_journal_and_account_delete(test_env):
+    make_client, engine = test_env
+    client_a = make_client()
+    client_b = make_client()
+    user_a = _register(client_a, "wiki.alice@example.com")["user"]["id"]
+    _register(client_b, "wiki.bob@example.com")
+
+    # Unconnected status & 401 without X-App-Auth-Required
+    st = client_a.get("/api/wiki/github/status")
+    assert st.status_code == 200
+    assert "no-store" in st.headers.get("cache-control", "")
+    assert st.json()["authenticated"] is False
+
+    tok_unconn = client_a.post("/api/wiki/github/token")
+    assert tok_unconn.status_code == 401
+    assert "no-store" in tok_unconn.headers.get("cache-control", "")
+    assert tok_unconn.headers.get("X-App-Auth-Required") is None
+
+    # Invalid PAT fails cleanly with 400
+    with patch(
+        "app.services.github_pat.http_requests.get",
+        return_value=_mock_response(401, {"message": "Bad credentials"}),
+    ):
+        bad = client_a.post(
+            "/api/wiki/github/connect",
+            json={"token": "github_pat_invalid_wiki_12345"},
+        )
+        assert bad.status_code == 400
+
+    # Connect Journal GitHub repo (endeavor-journal)
+    with patch(
+        "app.services.github_pat.http_requests.get",
+        side_effect=[
+            _mock_response(200, {"login": "alice-dev"}),
+            _mock_response(
+                200,
+                {
+                    "full_name": "alice-dev/endeavor-journal",
+                    "permissions": {"push": True},
+                },
+            ),
+        ],
+    ):
+        j_conn = client_a.post(
+            "/api/journal/github/connect",
+            json={"token": "github_pat_journal_secret_111"},
+        )
+        assert j_conn.status_code == 200
+        assert j_conn.json()["repo"] == "endeavor-journal"
+
+    # Connect Wiki GitHub repo (defaults to endeavor-wiki, allows read-only PAT)
+    with patch(
+        "app.services.github_pat.http_requests.get",
+        side_effect=[
+            _mock_response(200, {"login": "alice-dev"}),
+            _mock_response(
+                200,
+                {
+                    "full_name": "alice-dev/endeavor-wiki",
+                    "permissions": {"push": False, "pull": True},
+                },
+            ),
+        ],
+    ):
+        w_conn = client_a.post(
+            "/api/wiki/github/connect",
+            json={"token": "github_pat_wiki_secret_222"},
+        )
+        assert w_conn.status_code == 200
+        assert "no-store" in w_conn.headers.get("cache-control", "")
+        w_data = w_conn.json()
+        assert w_data["authenticated"] is True
+        assert w_data["owner"] == "alice-dev"
+        assert w_data["repo"] == "endeavor-wiki"
+        assert w_data["branch"] == "main"
+
+    # Verify both tokens are stored independently & Fernet-encrypted
+    with Session(engine) as session:
+        journal_row = session.exec(
+            select(OAuthToken).where(
+                OAuthToken.user_id == user_a,
+                OAuthToken.provider == GITHUB_PROVIDER_KEY,
+            )
+        ).first()
+        wiki_row = session.exec(
+            select(OAuthToken).where(
+                OAuthToken.user_id == user_a,
+                OAuthToken.provider == GITHUB_WIKI_PROVIDER_KEY,
+            )
+        ).first()
+        assert journal_row is not None
+        assert wiki_row is not None
+        assert "github_pat_journal_secret_111" not in journal_row.token_json
+        assert "github_pat_wiki_secret_222" not in wiki_row.token_json
+
+    # User A mints wiki token; User B is isolated (401 without app logout)
+    w_tok = client_a.post("/api/wiki/github/token")
+    assert w_tok.status_code == 200
+    assert "no-store" in w_tok.headers.get("cache-control", "")
+    assert w_tok.json() == {
+        "access_token": "github_pat_wiki_secret_222",
+        "owner": "alice-dev",
+        "repo": "endeavor-wiki",
+        "branch": "main",
+        "account_login": "alice-dev",
+    }
+
+    b_tok = client_b.post("/api/wiki/github/token")
+    assert b_tok.status_code == 401
+    assert b_tok.headers.get("X-App-Auth-Required") is None
+
+    # Disconnecting Wiki leaves Journal completely untouched
+    disc_w = client_a.delete("/api/wiki/github/auth")
+    assert disc_w.status_code == 200
+    assert disc_w.json()["authenticated"] is False
+    assert client_a.post("/api/wiki/github/token").status_code == 401
+
+    j_tok = client_a.post("/api/journal/github/token")
+    assert j_tok.status_code == 200
+    assert j_tok.json()["repo"] == "endeavor-journal"
+
+    # Reconnect Wiki, disconnect Journal -> Wiki stays untouched
+    with patch(
+        "app.services.github_pat.http_requests.get",
+        side_effect=[
+            _mock_response(200, {"login": "alice-dev"}),
+            _mock_response(200, {"full_name": "alice-dev/endeavor-wiki"}),
+        ],
+    ):
+        assert (
+            client_a.post(
+                "/api/wiki/github/connect",
+                json={"token": "github_pat_wiki_secret_333"},
+            ).status_code
+            == 200
+        )
+
+    assert client_a.delete("/api/journal/github/auth").status_code == 200
+    assert client_a.post("/api/journal/github/token").status_code == 401
+    assert client_a.post("/api/wiki/github/token").status_code == 200
+
+    # Account deletion removes github_wiki token cleanly
+    del_resp = client_a.request(
+        "DELETE", "/api/account", json={"password": "password123"}
+    )
+    assert del_resp.status_code == 204
+    with Session(engine) as session:
+        remaining = session.exec(
+            select(OAuthToken).where(OAuthToken.user_id == user_a)
+        ).all()
+        assert remaining == []
+
+
+def test_wiki_prefs_defaults_patch_export_and_422(test_env):
+    make_client, _ = test_env
+    client_a = make_client()
+    client_b = make_client()
+    reg_a = _register(client_a, "wprefs.alice@example.com")
+    _register(client_b, "wprefs.bob@example.com")
+
+    expected_default = {
+        "theme": "default",
+        "mode": "light",
+        "font": "sans",
+        "size": "md",
+    }
+    assert reg_a["user"]["wiki_prefs"] == expected_default
+    assert client_a.get("/api/auth/me").json()["user"]["wiki_prefs"] == expected_default
+
+    # Requires auth
+    anon = make_client()
+    unauth = anon.patch("/api/account/wiki-preferences", json={"theme": "echoes"})
+    assert unauth.status_code == 401
+    assert unauth.headers.get("X-App-Auth-Required") == "1"
+
+    # Partial update merges cleanly & sets Cache-Control: no-store
+    r1 = client_a.patch(
+        "/api/account/wiki-preferences",
+        json={"theme": "echoes", "mode": "dark"},
+    )
+    assert r1.status_code == 200
+    assert "no-store" in r1.headers.get("cache-control", "")
+    assert r1.json()["wiki_prefs"] == {
+        "theme": "echoes",
+        "mode": "dark",
+        "font": "sans",
+        "size": "md",
+    }
+
+    r2 = client_a.patch(
+        "/api/account/wiki-preferences",
+        json={"theme": "mindisland", "font": "serif", "size": "lg"},
+    )
+    assert r2.status_code == 200
+    expected_merged = {
+        "theme": "mindisland",
+        "mode": "dark",
+        "font": "serif",
+        "size": "lg",
+    }
+    assert r2.json()["wiki_prefs"] == expected_merged
+    assert client_a.get("/api/auth/me").json()["user"]["wiki_prefs"] == expected_merged
+
+    exp = client_a.get("/api/account/export")
+    assert exp.status_code == 200
+    assert exp.json()["account"]["wiki_prefs"] == expected_merged
+
+    # User B remains untouched
+    assert client_b.get("/api/auth/me").json()["user"]["wiki_prefs"] == expected_default
+
+    # Invalid enums return 422
+    for bad_payload in (
+        {"theme": "roselle"},
+        {"mode": "sepia"},
+        {"font": "mono"},
+        {"size": "xl"},
+    ):
+        resp = client_a.patch("/api/account/wiki-preferences", json=bad_payload)
+        assert resp.status_code == 422
+
+
+def test_alembic_migration_0007_wiki_prefs(tmp_path, monkeypatch):
+    db_path = tmp_path / "mig0007.db"
+    db_url = f"sqlite:///{db_path.as_posix()}"
+    monkeypatch.setenv("DATABASE_URL", db_url)
+
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "database_url", db_url)
+    alembic_ini = Path(__file__).resolve().parents[1] / "alembic.ini"
+    cfg = AlembicConfig(str(alembic_ini))
+    cfg.set_main_option(
+        "script_location",
+        str(Path(__file__).resolve().parents[1] / "alembic"),
+    )
+
+    command.upgrade(cfg, "head")
+    eng = create_engine(db_url)
+    try:
+        cols = {c["name"] for c in inspect(eng).get_columns("users")}
+        assert "wiki_prefs" in cols
+    finally:
+        eng.dispose()
+
+    command.downgrade(cfg, "0006_todo_activity_long_titles")
+    eng = create_engine(db_url)
+    try:
+        cols = {c["name"] for c in inspect(eng).get_columns("users")}
+        assert "wiki_prefs" not in cols
+    finally:
+        eng.dispose()
+
+    command.upgrade(cfg, "head")
+    eng = create_engine(db_url)
+    try:
+        cols = {c["name"] for c in inspect(eng).get_columns("users")}
+        assert "wiki_prefs" in cols
+    finally:
+        eng.dispose()
+
+
+def test_compile_wiki_no_wiki_stripping():
+    cw = _load_compile_wiki_module()
+
+    # 1. Frontmatter opt-out skips whole file
+    fm_skip = "---\ntitle: Private\ntags: [personal, no-wiki]\n---\n\nSecret note"
+    assert cw.strip_no_wiki(fm_skip) is None
+
+    fm_flag_skip = "---\nno_wiki: true\n---\n\nAnother secret"
+    assert cw.strip_no_wiki(fm_flag_skip) is None
+
+    # 2. Preamble #no-wiki skips whole file
+    top_skip = "#no-wiki\n\n### 09:00\nShould not be sent to LLM."
+    assert cw.strip_no_wiki(top_skip) is None
+
+    # 3. Section-level #no-wiki strips only that section, preserves Hebrew & fenced examples
+    mixed = (
+        "### 09:00\n"
+        "עבדתי על פרויקט Endeavor והוספתי Wiki.\n\n"
+        "### 12:30\n"
+        "שיחה אישית #no-wiki — לא לשלוח ל-AI.\n\n"
+        "### 18:00\n"
+        "Documented how `#no-wiki` works:\n"
+        "```markdown\n"
+        "#no-wiki inside a code fence should stay intact\n"
+        "```\n"
+    )
+    cleaned = cw.strip_no_wiki(mixed)
+    assert cleaned is not None
+    assert "עבדתי על פרויקט Endeavor" in cleaned
+    assert "שיחה אישית" not in cleaned
+    assert "לא לשלוח" not in cleaned
+    assert "#no-wiki inside a code fence should stay intact" in cleaned
+
+
+def test_compile_wiki_path_traversal_and_pydantic_validation(tmp_path):
+    cw = _load_compile_wiki_module()
+    (tmp_path / "wiki").mkdir()
+
+    # Allowed paths
+    ok_md = cw.validate_wiki_output_path(tmp_path, "wiki/projects/endeavor.md")
+    assert ok_md == (tmp_path / "wiki" / "projects" / "endeavor.md").resolve()
+    ok_json = cw.validate_wiki_output_path(tmp_path, "wiki/vault.json")
+    assert ok_json == (tmp_path / "wiki" / "vault.json").resolve()
+
+    # Disallowed / traversal / protected paths (including append-only wiki/log.md)
+    forbidden = [
+        "../README.md",
+        "wiki/../../etc/passwd",
+        "/etc/passwd",
+        "C:/Windows/win.ini",
+        "journal/2026-12-20.md",
+        ".github/workflows/nightly-wiki.yml",
+        "wiki/SCHEMA.md",
+        "wiki/log.md",
+        "wiki/skills/ingest.md",
+        "wiki/.state.json",
+        "wiki/evil.py",
+        "wiki/\x00bad.md",
+    ]
+    for bad_path in forbidden:
+        with pytest.raises(cw.UnsafeWikiPathError):
+            cw.validate_wiki_output_path(tmp_path, bad_path)
+        with pytest.raises(ValidationError):
+            cw.WikiFileUpdate(path=bad_path, content="x")
+
+    # Structured output parsing & apply_updates writes inside wiki/ and appends log.md
+    raw_json = (
+        "```json\n"
+        + json.dumps(
+            {
+                "updates": [
+                    {
+                        "path": "wiki/projects/endeavor.md",
+                        "content": "---\ntype: project\n---\n\n# Endeavor\n",
+                        "summary": "Created Endeavor project page",
+                    }
+                ],
+                "log_entry": "Ingested 2026-12-20",
+            }
+        )
+        + "\n```"
+    )
+    parsed = cw.parse_llm_output(raw_json)
+    written = cw.apply_updates(tmp_path, parsed, mode="ingest")
+    assert "wiki/projects/endeavor.md" in written
+    assert "wiki/log.md" in written
+    assert (tmp_path / "wiki" / "projects" / "endeavor.md").is_file()
+    log_text = (tmp_path / "wiki" / "log.md").read_text(encoding="utf-8")
+    assert "] ingest | Ingested 2026-12-20" in log_text
+
+
+def test_compile_wiki_ai_config_resolution():
+    cw = _load_compile_wiki_module()
+
+    default_cfg = cw.resolve_ai_config({"GEMINI_API_KEY": "gem-123"})
+    assert default_cfg["model"] == "gemini/gemini-2.5-flash"
+    assert default_cfg["api_key"] == "gem-123"
+    assert default_cfg["api_base"] is None
+
+    custom_cfg = cw.resolve_ai_config(
+        {
+            "AI_MODEL": "openai/gpt-4o-mini",
+            "AI_API_KEY": "custom-key",
+            "AI_API_BASE": "https://proxy.example.com/v1",
+            "GEMINI_API_KEY": "gem-ignored",
+        }
+    )
+    assert custom_cfg == {
+        "model": "openai/gpt-4o-mini",
+        "api_key": "custom-key",
+        "api_base": "https://proxy.example.com/v1",
+    }
+
+
+def test_compile_wiki_block_list_and_malformed_frontmatter_fail_closed():
+    cw = _load_compile_wiki_module()
+
+    # YAML block-list tags under regex fallback (and frontmatter lib)
+    block_list = (
+        "---\n"
+        "title: Private Entry\n"
+        "tags:\n"
+        "  - personal\n"
+        "  - no-wiki\n"
+        "---\n\n"
+        "Private thoughts that must be skipped."
+    )
+    assert cw.strip_no_wiki(block_list) is None
+
+    # Malformed YAML frontmatter mentioning no-wiki / no_wiki fails closed
+    malformed_inline = (
+        "---\n"
+        "tags: [personal, no-wiki\n"
+        "broken_line_without_colon\n"
+        "---\n\n"
+        "Do not send to AI."
+    )
+    assert cw.strip_no_wiki(malformed_inline) is None
+
+    # Also verify fail-closed when python-frontmatter raises a parse error
+    broken_fm_lib = MagicMock()
+    broken_fm_lib.loads.side_effect = ValueError("YAML syntax error")
+    with patch.object(cw, "fm_lib", broken_fm_lib):
+        assert (
+            cw.strip_no_wiki("---\nno_wiki: : true\n---\n\nSecret body") is None
+        )
+
+
+def test_compile_wiki_vault_json_validation_is_all_or_nothing(tmp_path):
+    cw = _load_compile_wiki_module()
+    (tmp_path / "wiki").mkdir()
+
+    # Invalid JSON or invalid structure in wiki/vault.json aborts BEFORE any writes
+    for bad_vault_json in (
+        "{not valid json",
+        '["not", "an", "object"]',
+        '{"archetypes": ["not-a-dict"]}',
+        '{"folders": "not-a-dict"}',
+    ):
+        bad_output = cw.WikiCompileOutput(
+            updates=[
+                cw.WikiFileUpdate(
+                    path="wiki/projects/should-not-exist.md",
+                    content="# Should not be written",
+                ),
+                cw.WikiFileUpdate(
+                    path="wiki/vault.json",
+                    content=bad_vault_json,
+                ),
+            ],
+            log_entry="Should fail upfront",
+        )
+        with pytest.raises(ValueError):
+            cw.apply_updates(tmp_path, bad_output, mode="ingest")
+        assert not (tmp_path / "wiki" / "projects" / "should-not-exist.md").exists()
+        assert not (tmp_path / "wiki" / "vault.json").exists()
+
+    # Valid vault.json succeeds
+    good_output = cw.WikiCompileOutput(
+        updates=[
+            cw.WikiFileUpdate(
+                path="wiki/vault.json",
+                content=json.dumps(
+                    {"version": 1, "archetypes": {"book": {"label": "Book"}}, "folders": {}}
+                ),
+            )
+        ],
+        log_entry="Added book archetype",
+    )
+    written = cw.apply_updates(tmp_path, good_output, mode="ingest")
+    assert "wiki/vault.json" in written
+    assert "wiki/log.md" in written
+
+
+def test_compile_wiki_git_diff_uses_quotepath_false_for_hebrew_filenames(tmp_path):
+    cw = _load_compile_wiki_module()
+    journal_dir = tmp_path / "journal"
+    journal_dir.mkdir()
+    hebrew_file = journal_dir / "יומן-2026-12-20.md"
+    hebrew_file.write_text("# Hebrew entry\n", encoding="utf-8")
+
+    captured_calls: list[list[str]] = []
+
+    def _fake_run_git(_repo_dir: Path, args: list[str]):
+        captured_calls.append(args)
+        if args == ["rev-parse", "--show-toplevel"]:
+            return str(tmp_path)
+        if args == ["rev-parse", "HEAD"]:
+            return "sha_head_222"
+        if args[:2] == ["cat-file", "-e"]:
+            return ""
+        if "diff" in args:
+            return "journal/יומן-2026-12-20.md\n"
+        return None
+
+    with patch.object(cw, "_run_git", side_effect=_fake_run_git):
+        files, head = cw.discover_source_files(tmp_path, "sha_prev_111")
+
+    assert head == "sha_head_222"
+    assert files == [hebrew_file.resolve()]
+    diff_calls = [c for c in captured_calls if "diff" in c]
+    assert len(diff_calls) == 1
+    assert diff_calls[0][:2] == ["-c", "core.quotepath=false"]
+
+
+def test_compile_wiki_context_cap_preserves_priority_files(tmp_path):
+    cw = _load_compile_wiki_module()
+    wiki_dir = tmp_path / "wiki"
+    topics_dir = wiki_dir / "topics"
+    topics_dir.mkdir(parents=True)
+
+    (wiki_dir / "index.md").write_text("# Index\n", encoding="utf-8")
+    (wiki_dir / "vault.json").write_text('{"version":1}\n', encoding="utf-8")
+    (wiki_dir / "log.md").write_text("# Log\n", encoding="utf-8")
+    (topics_dir / "small.md").write_text("Small topic", encoding="utf-8")
+    (topics_dir / "huge.md").write_text("X" * 5000, encoding="utf-8")
+
+    ctx = cw._load_existing_wiki_context(tmp_path, "ingest", max_chars=200)
+    assert "wiki/index.md" in ctx
+    assert "wiki/vault.json" in ctx
+    assert "wiki/log.md" in ctx
+    assert "wiki/topics/small.md" in ctx
+    assert "wiki/topics/huge.md" not in ctx

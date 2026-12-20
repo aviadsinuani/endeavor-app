@@ -1,0 +1,82 @@
+{
+  "version": 1,
+  "title": "Personal Knowledge Vault",
+  "description": "Data-driven archetype and folder registry read by Endeavor's Library/Wiki Graph View and the AI Librarian.",
+  "archetypes": {
+    "hub": {
+      "label": "Hub",
+      "folder": "wiki",
+      "glyph": "compass",
+      "color": "#c8a96e"
+    },
+    "project": {
+      "label": "Project",
+      "folder": "wiki/projects",
+      "glyph": "rocket",
+      "color": "#e63946"
+    },
+    "person": {
+      "label": "Person",
+      "folder": "wiki/people",
+      "glyph": "user",
+      "color": "#6ea88b"
+    },
+    "concept": {
+      "label": "Concept",
+      "folder": "wiki/topics",
+      "glyph": "sparkles",
+      "color": "#7c9cff"
+    },
+    "chronicle": {
+      "label": "Chronicle",
+      "folder": "wiki/summaries",
+      "glyph": "calendar",
+      "color": "#d4a373"
+    },
+    "reference": {
+      "label": "Reference",
+      "folder": "wiki/references",
+      "glyph": "book",
+      "color": "#a78bfa"
+    },
+    "book": {
+      "label": "Book",
+      "folder": "wiki/references",
+      "glyph": "book-open",
+      "color": "#f59e0b"
+    },
+    "decision": {
+      "label": "Decision",
+      "folder": "wiki/topics",
+      "glyph": "scale",
+      "color": "#38bdf8"
+    }
+  },
+  "folders": {
+    "wiki/projects": {
+      "label": "Projects",
+      "defaultType": "project",
+      "color": "#e63946"
+    },
+    "wiki/people": {
+      "label": "People",
+      "defaultType": "person",
+      "color": "#6ea88b"
+    },
+    "wiki/topics": {
+      "label": "Topics",
+      "defaultType": "concept",
+      "color": "#7c9cff"
+    },
+    "wiki/references": {
+      "label": "References",
+      "defaultType": "reference",
+      "color": "#a78bfa"
+    },
+    "wiki/summaries": {
+      "label": "Summaries",
+      "defaultType": "chronicle",
+      "color": "#d4a373"
+    }
+  }
+}

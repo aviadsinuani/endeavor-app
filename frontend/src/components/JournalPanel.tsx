@@ -1,17 +1,12 @@
 import {
-  Component,
   Suspense,
-  lazy,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
-  type ComponentType,
-  type LazyExoticComponent,
-  type ReactNode,
 } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { TZDate } from "@date-fns/tz";
 import { DayPicker } from "react-day-picker";
 import "react-day-picker/style.css";
@@ -19,8 +14,9 @@ import "../styles/journal-base.css";
 import { addDays, format, parseISO, subDays } from "date-fns";
 import { toast } from "sonner";
 import { X } from "lucide-react";
-import { calendarApi, journalApi, todosApi } from "../api";
+import { calendarApi, todosApi } from "../api";
 import { useJournalPreferences } from "../hooks/useJournalPreferences";
+import { useJournalSync } from "../hooks/useJournalSync";
 import {
   downloadEntryAsMarkdown,
   listLocalEntries,
@@ -28,26 +24,18 @@ import {
   type JournalEntry,
 } from "../lib/journalDb";
 import {
-  DriveReconnectRequiredError,
-  syncJournalWithDrive,
-  type JournalSyncOptions,
-} from "../lib/googleDriveJournal";
-import {
-  GitHubReconnectRequiredError,
-  clearGitHubAccessToken,
-  syncJournalWithGitHub,
-} from "../lib/githubJournal";
-import {
   JOURNAL_LOCAL_UPDATED_EVENT,
   appendDiaryBlockBeforeActivityLog,
   isCalendarEventEnded,
   syncFinishedActivityToDayEntry,
 } from "../lib/journalActivityLog";
+import { createRetryableLazy, type RetryableLazy } from "../lib/lazyRetry";
 import type {
   JournalPreferences,
   JournalStorageProvider,
   JournalTheme,
 } from "../types";
+import { ChunkErrorBoundary } from "./ui/ChunkErrorBoundary";
 import { ConfirmDialog } from "./ui/ConfirmDialog";
 import { CrimsonStar } from "./ui/CrimsonStar";
 import { JournalAppearanceSheet } from "./journal/JournalAppearanceSheet";
@@ -67,77 +55,31 @@ import {
   type JournalWriteMode,
 } from "./journal/themes/types";
 
-type ShellComponent = LazyExoticComponent<ComponentType<JournalShellProps>>;
-
-const REFOCUS_SYNC_COOLDOWN_MS = 2 * 60 * 1000;
-
-function createRetryableShell(
-  loader: () => Promise<{ default: ComponentType<JournalShellProps> }>
-): { get: () => ShellComponent; reset: () => void } {
-  let current = lazy(loader);
-  return {
-    get: () => current,
-    reset: () => {
-      current = lazy(loader);
-    },
-  };
-}
-
-const THEME_SHELLS: Record<
-  JournalTheme,
-  { get: () => ShellComponent; reset: () => void }
-> = {
-  default: createRetryableShell(() => import("./journal/themes/DefaultShell")),
-  roselle: createRetryableShell(() => import("./journal/themes/RoselleShell")),
-  sefirah: createRetryableShell(() => import("./journal/themes/SefirahShell")),
-  quill: createRetryableShell(() => import("./journal/themes/QuillNotebookShell")),
-  nighthawk: createRetryableShell(() => import("./journal/themes/NighthawkShell")),
+const THEME_SHELLS: Record<JournalTheme, RetryableLazy<JournalShellProps>> = {
+  default: createRetryableLazy<JournalShellProps>(
+    () => import("./journal/themes/DefaultShell")
+  ),
+  roselle: createRetryableLazy<JournalShellProps>(
+    () => import("./journal/themes/RoselleShell")
+  ),
+  sefirah: createRetryableLazy<JournalShellProps>(
+    () => import("./journal/themes/SefirahShell")
+  ),
+  quill: createRetryableLazy<JournalShellProps>(
+    () => import("./journal/themes/QuillNotebookShell")
+  ),
+  nighthawk: createRetryableLazy<JournalShellProps>(
+    () => import("./journal/themes/NighthawkShell")
+  ),
 };
-
-interface ThemeChunkErrorBoundaryProps {
-  theme: JournalTheme;
-  fallback: ReactNode;
-  onChunkError: (theme: JournalTheme) => void;
-  children: ReactNode;
-}
-
-interface ThemeChunkErrorBoundaryState {
-  hasError: boolean;
-}
-
-class ThemeChunkErrorBoundary extends Component<
-  ThemeChunkErrorBoundaryProps,
-  ThemeChunkErrorBoundaryState
-> {
-  state: ThemeChunkErrorBoundaryState = { hasError: false };
-
-  static getDerivedStateFromError(): ThemeChunkErrorBoundaryState {
-    return { hasError: true };
-  }
-
-  componentDidUpdate(prevProps: ThemeChunkErrorBoundaryProps): void {
-    if (prevProps.theme !== this.props.theme && this.state.hasError) {
-      this.setState({ hasError: false });
-    }
-  }
-
-  componentDidCatch(): void {
-    this.props.onChunkError(this.props.theme);
-  }
-
-  render(): ReactNode {
-    if (this.state.hasError) {
-      return this.props.fallback;
-    }
-    return this.props.children;
-  }
-}
 
 interface JournalPanelProps {
   userId: number;
   timezone: string;
   serverJournalPrefs?: JournalPreferences;
   autoSyncToken?: number;
+  requestedDate?: string | null;
+  onConsumeRequestedDate?: () => void;
   onOpenAccount?: () => void;
 }
 
@@ -173,9 +115,10 @@ export function JournalPanel({
   timezone,
   serverJournalPrefs,
   autoSyncToken = 0,
+  requestedDate = null,
+  onConsumeRequestedDate,
   onOpenAccount,
 }: JournalPanelProps) {
-  const queryClient = useQueryClient();
   const [todayDate, setTodayDate] = useState<string>(() =>
     formatTodayInTimezone(timezone)
   );
@@ -204,15 +147,30 @@ export function JournalPanel({
     };
   }, [timezone]);
 
-  const [selectedDate, setSelectedDate] = useState<string>(todayDate);
+  const [selectedDate, setSelectedDate] = useState<string>(
+    requestedDate && /^\d{4}-\d{2}-\d{2}$/.test(requestedDate)
+      ? requestedDate
+      : todayDate
+  );
   const [entries, setEntries] = useState<JournalEntry[]>([]);
   const [loadingLocal, setLoadingLocal] = useState(true);
-  const [hasSyncedThisSession, setHasSyncedThisSession] = useState(false);
 
-  const [viewTab, setViewTab] = useState<JournalViewTab>("stream");
+  const [viewTab, setViewTab] = useState<JournalViewTab>(
+    requestedDate && /^\d{4}-\d{2}-\d{2}$/.test(requestedDate) ? "day" : "stream"
+  );
+
+  // Jump directly to a requested YYYY-MM-DD day (e.g. from clicking [[2026-12-14]] in Wiki)
+  useEffect(() => {
+    if (!requestedDate || !/^\d{4}-\d{2}-\d{2}$/.test(requestedDate)) return;
+    setSelectedDate(requestedDate);
+    setVisibleMonth(parseLocalDate(requestedDate));
+    setViewTab("day");
+    setWriteMode("append");
+    onConsumeRequestedDate?.();
+  }, [requestedDate, onConsumeRequestedDate]);
+
   const [focusMode, setFocusMode] = useState(false);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
-  const [syncPickerOpen, setSyncPickerOpen] = useState(false);
   const [datePickerOpen, setDatePickerOpen] = useState(false);
   const [visibleMonth, setVisibleMonth] = useState<Date>(() =>
     parseLocalDate(todayDate)
@@ -220,9 +178,7 @@ export function JournalPanel({
 
   const [writeMode, setWriteMode] = useState<JournalWriteMode>("append");
   const [editorView, setEditorView] = useState<JournalEditorView>("write");
-  const [needsReconnect, setNeedsReconnect] = useState(false);
   const [confirmRewrite, setConfirmRewrite] = useState(false);
-  const [justSynced, setJustSynced] = useState(false);
 
   const [streamSearch, setStreamSearch] = useState("");
   const [onlyBookmarked, setOnlyBookmarked] = useState(false);
@@ -234,16 +190,11 @@ export function JournalPanel({
 
   const saveTimerRef = useRef<number | null>(null);
   const justSavedTimerRef = useRef<number | null>(null);
-  const justSyncedTimerRef = useRef<number | null>(null);
   const pendingDraftRef = useRef<{
     date: string;
     title: string;
     content: string | null;
   } | null>(null);
-  const lastAutoSyncRef = useRef<number>(0);
-  const lastSyncAtRef = useRef<number>(0);
-  const initialPullRequestedRef = useRef<string | null>(null);
-  const syncRequestingRef = useRef(false);
 
   const entriesByDate = useMemo(
     () => new Map(entries.map((entry) => [entry.date, entry])),
@@ -328,8 +279,6 @@ export function JournalPanel({
   useEffect(() => {
     let active = true;
     setLoadingLocal(true);
-    setHasSyncedThisSession(false);
-    initialPullRequestedRef.current = null;
     void listLocalEntries(userId)
       .then((loaded) => {
         if (!active) return;
@@ -342,13 +291,6 @@ export function JournalPanel({
       active = false;
     };
   }, [userId]);
-
-  // Reset initial-pull tracking when switching storage providers
-  useEffect(() => {
-    setHasSyncedThisSession(false);
-    setNeedsReconnect(false);
-    initialPullRequestedRef.current = null;
-  }, [storageProvider]);
 
   // Reload if another panel (e.g., TodoPanel) logged a completed task into IndexedDB
   useEffect(() => {
@@ -437,9 +379,6 @@ export function JournalPanel({
       if (justSavedTimerRef.current !== null) {
         window.clearTimeout(justSavedTimerRef.current);
       }
-      if (justSyncedTimerRef.current !== null) {
-        window.clearTimeout(justSyncedTimerRef.current);
-      }
       const pending = pendingDraftRef.current;
       if (pending) {
         pendingDraftRef.current = null;
@@ -448,16 +387,32 @@ export function JournalPanel({
     };
   }, [persistEntry]);
 
-  const driveStatusQuery = useQuery({
-    queryKey: ["journal", "status"],
-    queryFn: ({ signal }) => journalApi.getStatus(signal),
-    staleTime: 30_000,
-  });
-
-  const githubStatusQuery = useQuery({
-    queryKey: ["journal", "github", "status"],
-    queryFn: ({ signal }) => journalApi.getGitHubStatus(signal),
-    staleTime: 30_000,
+  const {
+    driveStatus,
+    driveStatusLoading,
+    githubStatus,
+    githubStatusLoading,
+    isStorageConnected,
+    hasSyncedThisSession,
+    needsReconnect,
+    justSynced,
+    syncing,
+    connecting,
+    syncPickerOpen,
+    setSyncPickerOpen,
+    handleRequestSync,
+    handleConnectDrive,
+    handleConnectGitHub,
+    handleConfirmSyncPicker,
+  } = useJournalSync({
+    userId,
+    storageProvider,
+    storageProviderLabel,
+    loadingLocal,
+    autoSyncToken,
+    flushPendingEdit,
+    reloadLocalEntries,
+    setEntries,
   });
 
   const calStatusQuery = useQuery({
@@ -520,219 +475,6 @@ export function JournalPanel({
     userId,
   ]);
 
-  const isStorageConnected =
-    storageProvider === "github"
-      ? Boolean(githubStatusQuery.data?.authenticated) && !needsReconnect
-      : Boolean(driveStatusQuery.data?.authenticated) && !needsReconnect;
-
-  const connectDriveMutation = useMutation({
-    mutationFn: () => journalApi.authenticate(),
-    onSuccess: async (nextStatus) => {
-      setNeedsReconnect(false);
-      queryClient.setQueryData(["journal", "status"], nextStatus);
-      await queryClient.invalidateQueries({ queryKey: ["journal"] });
-      toast.success("Google Drive connected for Journal.");
-    },
-    onError: (err) => {
-      toast.error(
-        err instanceof Error
-          ? err.message
-          : "Google Drive authorization failed."
-      );
-    },
-  });
-
-  const connectGitHubMutation = useMutation({
-    mutationFn: (payload: {
-      token: string;
-      owner?: string;
-      repo?: string;
-      branch?: string;
-    }) => journalApi.connectGitHub(payload),
-    onSuccess: async (nextStatus) => {
-      clearGitHubAccessToken();
-      setNeedsReconnect(false);
-      queryClient.setQueryData(["journal", "github", "status"], nextStatus);
-      await queryClient.invalidateQueries({ queryKey: ["journal", "github"] });
-      toast.success(
-        `GitHub connected (${nextStatus.owner}/${nextStatus.repo}).`
-      );
-      syncMutation.mutate({
-        uploadDates: "none",
-        pullRemote: true,
-        silent: false,
-      });
-    },
-    onError: (err) => {
-      toast.error(
-        err instanceof Error ? err.message : "Could not connect GitHub."
-      );
-    },
-  });
-
-  const syncMutation = useMutation({
-    mutationFn: async (opts?: JournalSyncOptions & { silent?: boolean }) => {
-      const syncOptions: JournalSyncOptions = {
-        uploadDates: opts?.uploadDates ?? "all",
-        pullRemote: opts?.pullRemote ?? true,
-      };
-      const pullOnly =
-        syncOptions.uploadDates === "none" ||
-        (Array.isArray(syncOptions.uploadDates) &&
-          syncOptions.uploadDates.length === 0);
-      if (!pullOnly) {
-        await flushPendingEdit();
-      }
-      const result =
-        storageProvider === "github"
-          ? await syncJournalWithGitHub(userId, syncOptions)
-          : await syncJournalWithDrive(userId, syncOptions);
-      return { result, silent: Boolean(opts?.silent), pullOnly };
-    },
-    onSuccess: async ({ result, silent, pullOnly }) => {
-      setNeedsReconnect(false);
-      setHasSyncedThisSession(true);
-      lastSyncAtRef.current = Date.now();
-      const loadedEntries = await reloadLocalEntries();
-      const hasRemainingDirty = loadedEntries.some((entry) => entry.dirty);
-      setJustSynced(true);
-      if (justSyncedTimerRef.current !== null) {
-        window.clearTimeout(justSyncedTimerRef.current);
-      }
-      justSyncedTimerRef.current = window.setTimeout(() => {
-        justSyncedTimerRef.current = null;
-        setJustSynced(false);
-      }, 600);
-
-      if (result.conflicts > 0) {
-        toast.info(
-          `Conflict detected on ${result.conflicts} ${result.conflicts === 1 ? "day" : "days"} — both versions were preserved in your entry.`
-        );
-      } else if (result.uploaded === 0 && result.downloaded === 0) {
-        if (!silent) {
-          toast.success(
-            pullOnly && hasRemainingDirty
-              ? `No new updates on ${storageProviderLabel}.`
-              : `Journal is up to date with ${storageProviderLabel}.`
-          );
-        }
-      } else {
-        const parts: string[] = [];
-        if (result.uploaded > 0) parts.push(`${result.uploaded} uploaded`);
-        if (result.downloaded > 0)
-          parts.push(`${result.downloaded} downloaded`);
-        toast.success(`Synced with ${storageProviderLabel} (${parts.join(", ")}).`);
-      }
-    },
-    onError: (err, vars) => {
-      setHasSyncedThisSession(true);
-      if (
-        err instanceof DriveReconnectRequiredError ||
-        err instanceof GitHubReconnectRequiredError
-      ) {
-        setNeedsReconnect(true);
-        toast.error(
-          `${storageProviderLabel} session expired. Your drafts are safe — reconnect to sync.`
-        );
-        return;
-      }
-      if (!vars?.silent) {
-        toast.error(
-          err instanceof Error
-            ? err.message
-            : `Failed to sync journal with ${storageProviderLabel}.`
-        );
-      }
-    },
-  });
-
-  // Trigger pull-only refresh right after returning from Google Drive OAuth callback
-  useEffect(() => {
-    if (
-      autoSyncToken > 0 &&
-      autoSyncToken !== lastAutoSyncRef.current &&
-      driveStatusQuery.data?.authenticated &&
-      !syncMutation.isPending
-    ) {
-      lastAutoSyncRef.current = autoSyncToken;
-      setNeedsReconnect(false);
-      syncMutation.mutate({
-        uploadDates: "none",
-        pullRemote: true,
-        silent: false,
-      });
-    }
-  }, [autoSyncToken, driveStatusQuery.data?.authenticated, syncMutation]);
-
-  // Multi-device pull-only auto-refresh on mount (and when switching storage providers)
-  useEffect(() => {
-    const pullKey = `${userId}:${storageProvider}`;
-    if (
-      loadingLocal ||
-      !isStorageConnected ||
-      hasSyncedThisSession ||
-      syncMutation.isPending ||
-      initialPullRequestedRef.current === pullKey
-    ) {
-      return;
-    }
-    initialPullRequestedRef.current = pullKey;
-    syncMutation.mutate({
-      uploadDates: "none",
-      pullRemote: true,
-      silent: true,
-    });
-  }, [
-    hasSyncedThisSession,
-    isStorageConnected,
-    loadingLocal,
-    storageProvider,
-    syncMutation,
-    userId,
-  ]);
-
-  // Background pull-only auto-refresh on tab refocus / app resume after 2-minute cooldown
-  useEffect(() => {
-    const maybeRefocusSync = () => {
-      if (document.visibilityState === "hidden") return;
-      if (!isStorageConnected || syncMutation.isPending) return;
-      if (Date.now() - lastSyncAtRef.current < REFOCUS_SYNC_COOLDOWN_MS) return;
-      syncMutation.mutate({
-        uploadDates: "none",
-        pullRemote: true,
-        silent: true,
-      });
-    };
-    window.addEventListener("focus", maybeRefocusSync);
-    document.addEventListener("visibilitychange", maybeRefocusSync);
-    return () => {
-      window.removeEventListener("focus", maybeRefocusSync);
-      document.removeEventListener("visibilitychange", maybeRefocusSync);
-    };
-  }, [isStorageConnected, syncMutation]);
-
-  async function handleRequestSync() {
-    if (syncRequestingRef.current || syncMutation.isPending) return;
-    syncRequestingRef.current = true;
-    try {
-      await flushPendingEdit();
-      const latest = await listLocalEntries(userId);
-      setEntries(latest);
-      const unsynced = latest.filter((entry) => entry.dirty);
-      if (unsynced.length === 0) {
-        syncMutation.mutate({
-          uploadDates: "none",
-          pullRemote: true,
-          silent: false,
-        });
-        return;
-      }
-      setSyncPickerOpen(true);
-    } finally {
-      syncRequestingRef.current = false;
-    }
-  }
-
   function handleWriteToday() {
     void flushPendingEdit();
     setSelectedDate(todayDate);
@@ -742,17 +484,6 @@ export function JournalPanel({
     setEditorView("write");
     setViewTab("day");
     setDatePickerOpen(false);
-  }
-
-  function handleConnectDrive() {
-    const status = driveStatusQuery.data;
-    if (status?.auth_mode === "web" && status.auth_start_url) {
-      void flushPendingEdit().finally(() => {
-        window.location.assign(status.auth_start_url!);
-      });
-      return;
-    }
-    connectDriveMutation.mutate();
   }
 
   function handleSelectDate(nextDate: string) {
@@ -913,18 +644,14 @@ export function JournalPanel({
   const syncBannerSlot = (
     <JournalSyncBanner
       storageProvider={storageProvider}
-      driveStatus={driveStatusQuery.data}
-      driveStatusLoading={driveStatusQuery.isLoading}
-      githubStatus={githubStatusQuery.data}
-      githubStatusLoading={githubStatusQuery.isLoading}
-      connecting={
-        connectDriveMutation.isPending || connectGitHubMutation.isPending
-      }
+      driveStatus={driveStatus}
+      driveStatusLoading={driveStatusLoading}
+      githubStatus={githubStatus}
+      githubStatusLoading={githubStatusLoading}
+      connecting={connecting}
       needsReconnect={needsReconnect}
       onConnectDrive={handleConnectDrive}
-      onConnectGitHub={async (payload) => {
-        await connectGitHubMutation.mutateAsync(payload);
-      }}
+      onConnectGitHub={handleConnectGitHub}
       onSwitchProvider={(nextProvider) =>
         updatePrefs({ storage_provider: nextProvider })
       }
@@ -994,7 +721,7 @@ export function JournalPanel({
     isStorageConnected,
     storageProviderLabel,
     initialSyncing,
-    syncing: syncMutation.isPending,
+    syncing,
     justSynced,
     writeMode,
     editorView,
@@ -1061,10 +788,9 @@ export function JournalPanel({
           <span>Opening your journal...</span>
         </div>
       ) : (
-        <ThemeChunkErrorBoundary
-          key={prefs.theme}
-          theme={prefs.theme}
-          onChunkError={handleThemeChunkError}
+        <ChunkErrorBoundary
+          resetKey={prefs.theme}
+          onError={() => handleThemeChunkError(prefs.theme)}
           fallback={
             <Suspense fallback={suspenseFallback}>
               <FallbackDefaultShell {...shellProps} />
@@ -1074,7 +800,7 @@ export function JournalPanel({
           <Suspense fallback={suspenseFallback}>
             <ActiveShell {...shellProps} />
           </Suspense>
-        </ThemeChunkErrorBoundary>
+        </ChunkErrorBoundary>
       )}
 
       <JournalAppearanceSheet
@@ -1088,16 +814,9 @@ export function JournalPanel({
         open={syncPickerOpen}
         providerLabel={storageProviderLabel}
         dirtyEntries={dirtyEntries}
-        syncing={syncMutation.isPending}
+        syncing={syncing}
         onCancel={() => setSyncPickerOpen(false)}
-        onConfirm={(selectedDates, pullRemote) => {
-          setSyncPickerOpen(false);
-          syncMutation.mutate({
-            uploadDates: selectedDates.length > 0 ? selectedDates : "none",
-            pullRemote,
-            silent: false,
-          });
-        }}
+        onConfirm={handleConfirmSyncPicker}
       />
 
       <ConfirmDialog

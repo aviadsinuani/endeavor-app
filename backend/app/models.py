@@ -27,6 +27,10 @@ class User(SQLModel, table=True):
         default=None,
         sa_column=Column(Text, nullable=True),
     )
+    wiki_prefs: Optional[str] = Field(
+        default=None,
+        sa_column=Column(Text, nullable=True),
+    )
     created_at: datetime = Field(
         default_factory=_utc_now,
         sa_column=Column(DateTime(timezone=True), nullable=False),
