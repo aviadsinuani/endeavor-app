@@ -21,6 +21,12 @@
       "glyph": "user",
       "color": "#6ea88b"
     },
+    "thought": {
+      "label": "Thought",
+      "folder": "wiki/thoughts",
+      "glyph": "lightbulb",
+      "color": "#f472b6"
+    },
     "concept": {
       "label": "Concept",
       "folder": "wiki/topics",
@@ -62,6 +68,11 @@
       "label": "People",
       "defaultType": "person",
       "color": "#6ea88b"
+    },
+    "wiki/thoughts": {
+      "label": "Thoughts",
+      "defaultType": "thought",
+      "color": "#f472b6"
     },
     "wiki/topics": {
       "label": "Topics",

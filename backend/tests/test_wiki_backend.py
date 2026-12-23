@@ -600,3 +600,37 @@ def test_compile_wiki_context_cap_preserves_priority_files(tmp_path):
     assert "wiki/log.md" in ctx
     assert "wiki/topics/small.md" in ctx
     assert "wiki/topics/huge.md" not in ctx
+
+
+def test_compile_wiki_repairs_invalid_json_escapes_from_llm():
+    cw = _load_compile_wiki_module()
+    from pydantic import ValidationError
+
+    # Models like gemini-3.5-flash-lite sometimes emit Markdown escapes (\', \_, \[, \users)
+    # or literal unescaped newlines/tabs/control chars inside JSON strings;
+    # parse_llm_output should repair and validate cleanly.
+    raw = (
+        '{\n'
+        '  "updates": [\n'
+        '    {\n'
+        '      "path": "wiki/thoughts/music.md",\n'
+        '      "content": "It\\\'s a song_name \\_test\\_ with \\u05d0 and C:\\users\\path\\nand line 2\n'
+        'raw line 3\twith tab\x0bctrl\x1besc",\n'
+        '      "summary": "Added song reference."\n'
+        '    }\n'
+        '  ],\n'
+        '  "log_entry": "Added thought and song reference."\n'
+        '}'
+    )
+    parsed = cw.parse_llm_output(raw)
+    assert len(parsed.updates) == 1
+    assert parsed.updates[0].path == "wiki/thoughts/music.md"
+    assert r"\'s" in parsed.updates[0].content
+    assert "א" in parsed.updates[0].content
+    assert r"C:\users\path" in parsed.updates[0].content
+    assert "\nand line 2\nraw line 3\twith tab\x0bctrl\x1besc" in parsed.updates[0].content
+
+    # Genuinely invalid schema (unsafe path) must still fail Pydantic validation
+    bad_path_raw = '{"updates": [{"path": "../evil.md", "content": "x"}], "log_entry": "bad"}'
+    with pytest.raises(ValidationError):
+        cw.parse_llm_output(bad_path_raw)

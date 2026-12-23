@@ -20,7 +20,7 @@ import subprocess
 import sys
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 try:
     import frontmatter as fm_lib  # type: ignore[import-untyped]
@@ -562,13 +562,89 @@ def _build_prompt(
     return system_prompt, "\n\n".join(user_parts)
 
 
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_VALID_JSON_ESCAPES = frozenset('"\\/bfnrt')
+
+
+def _repair_llm_json(text: str) -> str:
+    """Repair common LLM JSON glitches (invalid backslash escapes, raw newlines in strings,
+    or surrounding prose) without altering valid JSON strings."""
+    first_brace = text.find("{")
+    last_brace = text.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        text = text[first_brace : last_brace + 1]
+
+    out: list[str] = []
+    in_str = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if not in_str:
+            out.append(ch)
+            if ch == '"':
+                in_str = True
+            i += 1
+            continue
+
+        if ch == '"':
+            out.append(ch)
+            in_str = False
+            i += 1
+            continue
+
+        if ch == "\\":
+            if i + 1 >= n:
+                out.append("\\\\")
+                i += 1
+                continue
+            nxt = text[i + 1]
+            if nxt in _VALID_JSON_ESCAPES:
+                out.append(ch)
+                out.append(nxt)
+                i += 2
+                continue
+            if (
+                nxt == "u"
+                and i + 5 < n
+                and all(c in _HEX_DIGITS for c in text[i + 2 : i + 6])
+            ):
+                out.append(text[i : i + 6])
+                i += 6
+                continue
+            # Invalid JSON escape (e.g. \', \_, \*, \[, \users) -> escape the backslash
+            out.append("\\\\")
+            i += 1
+            continue
+
+        if ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ord(ch) < 0x20:
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+        i += 1
+
+    return "".join(out)
+
+
 def parse_llm_output(raw_response: str) -> WikiCompileOutput:
     """Parse and strictly validate LLM JSON output using Pydantic."""
     text = raw_response.strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
-    return WikiCompileOutput.model_validate_json(text)
+    try:
+        return WikiCompileOutput.model_validate_json(text)
+    except ValidationError:
+        repaired = _repair_llm_json(text)
+        if repaired == text:
+            raise
+        return WikiCompileOutput.model_validate_json(repaired)
 
 
 def call_llm(system_prompt: str, user_prompt: str) -> WikiCompileOutput:
