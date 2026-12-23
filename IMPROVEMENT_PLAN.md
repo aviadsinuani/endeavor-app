@@ -991,5 +991,58 @@ Goal: Strip remaining dead code, reduce bundle bloat, and replace hand-rolled ut
   - Add `tabIndex={0}` and `aria-label` (`aria-label={heading}` in `JournalStreamList.tsx`, `aria-label="All Notebook Pages"` in `QuillNotebookShell.tsx`) to the `overflow-y-auto` scroll container so keyboard users can focus and scroll the stream with Arrow/Page keys.
 - [x] Run `npm --prefix frontend run test` and `npm --prefix frontend run build` with zero errors, and check off 17.7 in `IMPROVEMENT_PLAN.md`.
 
+---
+
+## Phase 18: Bidirectional Journal Storage Migration (`Google Drive ↔ GitHub`)
+
+> **Goal:** Let users migrate their journal entries safely between **Google Drive** and **GitHub** directly from the browser (zero backend changes, zero diary text on Render/Neon, non-destructive backup preserved on the old platform).
+
+### 18.1 Storage Client Exports & Client-Side Migration Engine (`githubJournal.ts`, `journalMigration.ts`)
+- [x] **Export matching low-level helpers from `frontend/src/lib/githubJournal.ts`:**
+  - Export `listRemoteGitHubEntries`, `fetchRemoteGitHubFile`, and `uploadEntryToGitHub` (wrapping `putGitHubFile` with clean `sha` handling) alongside `googleDriveJournal.ts`'s existing `listRemoteEntries`, `fetchRemoteEntryContent`, and `uploadEntryToDrive`.
+- [x] **Create `frontend/src/lib/journalMigration.ts`:**
+  - **Dry-run planner (`planJournalMigration(userId, direction)`):**
+    - Read-only scan listing all dates on Source, all dates on Target, and any unsynced local IndexedDB drafts (`dirty: true` or local-only).
+    - Classify dates into `toCreate`, `conflicts` (present on both Source and Target), `localUnsynced`, and `targetOnlyCount` without modifying any files.
+  - **Sequential cancellable executor (`executeJournalMigration(userId, plan, options, onProgress)`):**
+    - Support `conflictPolicy: "skip" | "merge" | "overwrite"`, `includeLocalUnsynced: boolean`, optional `onlyDates?: string[]` (for retrying failed dates), and `signal?: AbortSignal`.
+    - Copy entries sequentially (with a ~150ms pacing delay between GitHub `PUT` commits to avoid branch-ref races / secondary rate limits), preserving full frontmatter (`title`, `bookmarked`, `loggedActivityIds`, `updatedAt`) and Markdown body.
+    - On `"merge"`, compare normalized bodies first (skipping silently if already identical; otherwise merging cleanly with `### Migrated Copy (<Source>)` and unioning `loggedActivityIds` & `bookmarked`).
+    - Update local IndexedDB metadata via serialized `updateLocalEntry` to record the destination's `githubSha` or `driveFileId`/`driveModifiedTime` without clobbering mid-flight edits.
+    - **Strictly non-destructive:** Never delete files from the source provider.
+    - Isolate per-entry non-auth failures into `failed: Array<{ date: string; message: string }>` while re-throwing `DriveReconnectRequiredError` / `GitHubReconnectRequiredError` immediately.
+
+### 18.2 Account Integrations UI & Migration Wizard Modal (`JournalMigrationModal.tsx`, `IntegrationsCard.tsx`)
+- [x] **Create `frontend/src/components/account/JournalMigrationModal.tsx`:**
+  - Native `<dialog>` modal (`p-0` backdrop-safe pattern matching `ConfirmDialog.tsx`) with 3 clean stages:
+    1. **Scan & Configure:** Direction toggle (`Google Drive → GitHub` / `GitHub → Google Drive`, defaulting from active provider to the other), dry-run counts preview, conflict rule selector (**Skip existing (Recommended)** | **Keep both (Merge)** | **Overwrite**), **"Include unsynced drafts from this device"** checkbox, **"Switch active Journal storage to <Target> when finished"** checkbox (checked by default), and clear reassurance that source files are never deleted.
+    2. **Migrating:** Live progress bar (`Migrating X of N · YYYY-MM-DD`), running counters (`Copied`, `Merged`, `Skipped`), and a **Cancel** button.
+    3. **Summary:** Final tally, list of any failed dates with a 1-tap **Retry Failed** button, and automatic storage switch if selected and no fatal errors occurred.
+- [x] **Wire into `frontend/src/components/account/IntegrationsCard.tsx`:**
+  - Show a compact **`Migrate Entries (Drive ↔ GitHub)`** button in the Journal Storage section whenever both Google Drive and GitHub are connected.
+  - Refresh local Journal state / switch active provider cleanly on completion.
+
+### 18.3 Phase 18 Verification & Tests
+- [x] Add unit tests in `frontend/src/lib/__tests__/journalMigration.test.ts` covering `planJournalMigration` classification (`toCreate`, `conflicts`, `localUnsynced`), all 3 conflict policies (`skip`, identical-body `merge`, differing-body `merge`, `overwrite`), `AbortSignal` cancellation, per-entry error isolation + retry, and immediate stop on reconnect-required errors.
+- [x] Run `npm --prefix frontend run test` (`vitest run`) and `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors.
+- [x] Update `AGENTS.md` and check off Phase 18 in `IMPROVEMENT_PLAN.md` per Rule #7.
+
+### 18.4 Phase 18 Review Fixes (`IntegrationsCard.tsx`, `journalMigration.ts`, `JournalMigrationModal.tsx`)
+- [x] **Remove duplicate `<JournalMigrationModal />` mounts & lazy-load modal (`frontend/src/components/account/IntegrationsCard.tsx`):**
+  - Remove the 3 duplicate `<JournalMigrationModal />` instances (lines 653–721 currently mount 4 identical modals simultaneously above each `<ConfirmDialog>`).
+  - `React.lazy`-load `JournalMigrationModal` and render it only when `showMigrationModal` is `true` inside `<Suspense fallback={null}>` so `AccountPanel-*.js` stays lean (~`27 KB` instead of `52 KB`) for users who are not migrating.
+- [x] **Respect `conflictPolicy` on GitHub SHA-conflict retry (`frontend/src/lib/journalMigration.ts`, `frontend/src/lib/__tests__/journalMigration.test.ts`):**
+  - In the `if (putRes.conflict)` branch of `executeJournalMigration`:
+    - When `conflictPolicy === "skip"`, do **not** overwrite the newly discovered remote file—increment `skipped` and `completed`, call `emitProgress(date)`, and `continue`.
+    - When `conflictPolicy === "merge"` merges against `latestRemote`, set `didMerge = true` so the summary tallies it under `merged` instead of `copied`.
+  - Add unit test coverage in `journalMigration.test.ts` for both late-conflict `"skip"` (no overwrite) and late-conflict `"merge"` (`merged: 1, copied: 0`).
+- [x] **Defer auto-switch when partial failures exist & preserve partial failures on reconnect abort (`frontend/src/components/account/JournalMigrationModal.tsx`, `frontend/src/lib/journalMigration.ts`):**
+  - Only invoke `onSwitchActiveProvider(plan.targetProvider)` when `switchAfter && !execResult.cancelled && combinedResult.failed.length === 0 && activeProviderRef.current !== plan.targetProvider`. When `switchAfter` is checked and `result.failed.length > 0`, show a brief note in Stage 3 that active storage was kept on the source provider until *Retry Failed* succeeds.
+  - Preserve any earlier per-entry failures in the summary if a subsequent entry throws `DriveReconnectRequiredError` / `GitHubReconnectRequiredError` (e.g., include `failures` in `JournalMigrationProgress` or track failed entries alongside progress).
+- [x] **Harden modal lifecycle & mobile viewport ergonomics (`frontend/src/components/account/JournalMigrationModal.tsx`):**
+  - Add an unmount cleanup effect (`useEffect(() => () => { abortRef.current?.abort(); scanRequestIdRef.current += 1; }, [])`) and guard post-await state updates / `onSwitchActiveProvider` when `isMountedRef.current === false` so pressing browser Back mid-migration cleanly aborts and never mutates state after unmount.
+  - Add `max-h-[90dvh] overflow-y-auto` to the `<dialog>` (or inner content wrapper) so Stage 1 stays scrollable and never clips the *Start Migration* button on smaller phones.
+- [x] Run `npm --prefix frontend run test` and `npm --prefix frontend run build` (confirming `AccountPanel-*.js` drops back down near ~`27–30 KB` with zero errors) and check off 18.4 in `IMPROVEMENT_PLAN.md`.
+
 ### Future Polish Backlog
 - [ ] **Iterative Journal Design Improvements:** Ongoing visual refinement of all 5 journal styles (material realism, mobile touch ergonomics, animation polish, contrast tuning, and potential future themes) as daily usage highlights improvements.

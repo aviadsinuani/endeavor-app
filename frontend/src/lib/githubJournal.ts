@@ -32,7 +32,7 @@ export class GitHubReconnectRequiredError extends Error {
   }
 }
 
-interface RemoteGitHubFileMeta {
+export interface RemoteGitHubFileMeta {
   name: string;
   path: string;
   date: string;
@@ -128,7 +128,7 @@ async function assertGitHubOk(
   throw new Error(detail);
 }
 
-async function listRemoteGitHubEntries(
+async function listRemoteGitHubEntriesWithToken(
   token: GitHubToken
 ): Promise<RemoteGitHubFileMeta[]> {
   const { owner, repo, branch } = token;
@@ -176,7 +176,14 @@ async function listRemoteGitHubEntries(
   return results;
 }
 
-async function fetchRemoteGitHubFile(
+export async function listRemoteGitHubEntries(): Promise<
+  RemoteGitHubFileMeta[]
+> {
+  const token = await getGitHubToken(false);
+  return listRemoteGitHubEntriesWithToken(token);
+}
+
+async function fetchRemoteGitHubFileWithToken(
   token: GitHubToken,
   date: string
 ): Promise<{ raw: string; sha: string }> {
@@ -199,17 +206,25 @@ async function fetchRemoteGitHubFile(
   return { raw, sha: data.sha };
 }
 
+export async function fetchRemoteGitHubFile(
+  date: string
+): Promise<{ raw: string; sha: string }> {
+  const token = await getGitHubToken(false);
+  return fetchRemoteGitHubFileWithToken(token, date);
+}
+
 async function putGitHubFile(
   token: GitHubToken,
   entry: JournalEntry,
-  expectedSha?: string
+  expectedSha?: string,
+  commitMessage?: string
 ): Promise<{ sha: string; conflict: boolean }> {
   const { owner, repo, branch } = token;
   const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${JOURNAL_DIR}/${encodeURIComponent(entry.date)}.md`;
   const markdown = serializeEntryToMarkdown(entry);
 
   const body: Record<string, string> = {
-    message: `Journal sync: ${entry.date}`,
+    message: commitMessage ?? `Journal sync: ${entry.date}`,
     content: encodeUtf8Base64(markdown),
     branch,
   };
@@ -257,6 +272,15 @@ async function putGitHubFile(
     sha: data.content?.sha ?? expectedSha ?? "",
     conflict: false,
   };
+}
+
+export async function uploadEntryToGitHub(
+  entry: JournalEntry,
+  existingSha?: string,
+  commitMessage?: string
+): Promise<{ sha: string; conflict: boolean }> {
+  const token = await getGitHubToken(false);
+  return putGitHubFile(token, entry, existingSha, commitMessage);
 }
 
 function mergeConflictEntry(
@@ -327,7 +351,7 @@ export async function syncJournalWithGitHub(
   const token = await getGitHubToken(false);
   const [localEntries, remoteEntries] = await Promise.all([
     listLocalEntries(userId),
-    listRemoteGitHubEntries(token),
+    listRemoteGitHubEntriesWithToken(token),
   ]);
 
   const localByDate = new Map<string, JournalEntry>(
@@ -354,7 +378,10 @@ export async function syncJournalWithGitHub(
         remoteMatch &&
         (!local.githubSha || remoteMatch.sha !== local.githubSha)
       ) {
-        const remoteFile = await fetchRemoteGitHubFile(token, local.date);
+        const remoteFile = await fetchRemoteGitHubFileWithToken(
+          token,
+          local.date
+        );
         const { merged, hadConflict } = mergeConflictEntry(
           local,
           remoteFile.raw,
@@ -368,7 +395,10 @@ export async function syncJournalWithGitHub(
       let putResult = await putGitHubFile(token, entryToUpload, targetSha);
       if (putResult.conflict) {
         // Concurrent edit happened right before PUT — fetch latest SHA, preserve conflict copy, retry once
-        const remoteFile = await fetchRemoteGitHubFile(token, local.date);
+        const remoteFile = await fetchRemoteGitHubFileWithToken(
+          token,
+          local.date
+        );
         const { merged, hadConflict } = mergeConflictEntry(
           entryToUpload,
           remoteFile.raw,
@@ -420,7 +450,7 @@ export async function syncJournalWithGitHub(
         !local || !local.githubSha || remote.sha !== local.githubSha;
       if (!needsDownload) continue;
 
-      const remoteFile = await fetchRemoteGitHubFile(token, date);
+      const remoteFile = await fetchRemoteGitHubFileWithToken(token, date);
       const parsed = parseEntryFromMarkdown(date, remoteFile.raw);
 
       const saved = await updateLocalEntry(userId, date, (latest) => {
