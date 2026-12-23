@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { Suspense, lazy, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
+  ArrowLeftRight,
   BookOpen,
   CalendarDays,
   GitBranch,
@@ -21,6 +22,12 @@ import { GitHubConnectForm } from "../journal/GitHubConnectForm";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { IntegrationRowCard } from "./IntegrationRowCard";
 
+const LazyJournalMigrationModal = lazy(() =>
+  import("./JournalMigrationModal").then((m) => ({
+    default: m.JournalMigrationModal,
+  }))
+);
+
 interface IntegrationsCardProps {
   user: User;
   onUserUpdated: (user: User) => void;
@@ -39,6 +46,7 @@ export function IntegrationsCard({
 
   const [showGitHubForm, setShowGitHubForm] = useState(false);
   const [showWikiForm, setShowWikiForm] = useState(false);
+  const [showMigrationModal, setShowMigrationModal] = useState(false);
 
   const activeProvider: JournalStorageProvider =
     user.journal_prefs?.storage_provider ?? "google_drive";
@@ -328,50 +336,69 @@ export function IntegrationsCard({
       )}
 
       {/* Active Journal Storage Provider Switcher */}
-      <div className="flex flex-col justify-between gap-3 rounded-2xl border border-astral-gold/25 bg-fog-abyss/65 p-4 sm:flex-row sm:items-center">
-        <div>
-          <p className="text-sm font-medium text-ink-parchment">
-            Active Journal Storage
-          </p>
-          <p className="mt-0.5 text-xs text-ink-silver">
-            Choose where your browser syncs private{" "}
-            <code className="text-ink-parchment">.md</code> diary files.
-          </p>
+      <div className="flex flex-col gap-3 rounded-2xl border border-astral-gold/25 bg-fog-abyss/65 p-4">
+        <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+          <div>
+            <p className="text-sm font-medium text-ink-parchment">
+              Active Journal Storage
+            </p>
+            <p className="mt-0.5 text-xs text-ink-silver">
+              Choose where your browser syncs private{" "}
+              <code className="text-ink-parchment">.md</code> diary files.
+            </p>
+          </div>
+          <div className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-ink-silver/15 bg-fog-slate/80 p-1">
+            <button
+              type="button"
+              disabled={switchProviderMutation.isPending}
+              onClick={() => {
+                if (activeProvider !== "google_drive") {
+                  switchProviderMutation.mutate("google_drive");
+                }
+              }}
+              className={`min-h-10 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                activeProvider === "google_drive"
+                  ? "crimson-pill-active"
+                  : "text-ink-silver hover:text-ink-parchment"
+              }`}
+            >
+              Google Drive
+            </button>
+            <button
+              type="button"
+              disabled={switchProviderMutation.isPending}
+              onClick={() => {
+                if (activeProvider !== "github") {
+                  switchProviderMutation.mutate("github");
+                }
+              }}
+              className={`min-h-10 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                activeProvider === "github"
+                  ? "crimson-pill-active"
+                  : "text-ink-silver hover:text-ink-parchment"
+              }`}
+            >
+              GitHub
+            </button>
+          </div>
         </div>
-        <div className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-ink-silver/15 bg-fog-slate/80 p-1">
-          <button
-            type="button"
-            disabled={switchProviderMutation.isPending}
-            onClick={() => {
-              if (activeProvider !== "google_drive") {
-                switchProviderMutation.mutate("google_drive");
-              }
-            }}
-            className={`min-h-10 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-              activeProvider === "google_drive"
-                ? "crimson-pill-active"
-                : "text-ink-silver hover:text-ink-parchment"
-            }`}
-          >
-            Google Drive
-          </button>
-          <button
-            type="button"
-            disabled={switchProviderMutation.isPending}
-            onClick={() => {
-              if (activeProvider !== "github") {
-                switchProviderMutation.mutate("github");
-              }
-            }}
-            className={`min-h-10 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-              activeProvider === "github"
-                ? "crimson-pill-active"
-                : "text-ink-silver hover:text-ink-parchment"
-            }`}
-          >
-            GitHub
-          </button>
-        </div>
+
+        {driveStatus?.authenticated && githubStatus?.authenticated && (
+          <div className="flex flex-col justify-between gap-2.5 border-t border-ink-silver/10 pt-3 sm:flex-row sm:items-center">
+            <p className="text-xs text-ink-silver">
+              Both storage providers are connected. Copy your journal entries
+              directly between them without losing originals.
+            </p>
+            <button
+              type="button"
+              onClick={() => setShowMigrationModal(true)}
+              className="crimson-pill inline-flex min-h-11 shrink-0 items-center justify-center gap-1.5 rounded-xl px-3.5 py-2 text-xs text-astral-gold hover:text-ink-parchment"
+            >
+              <ArrowLeftRight className="h-3.5 w-3.5" />
+              Migrate Entries (Drive ↔ GitHub)
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Google Calendar */}
@@ -627,6 +654,20 @@ export function IntegrationsCard({
           />
         )}
       </IntegrationRowCard>
+
+      {showMigrationModal && (
+        <Suspense fallback={null}>
+          <LazyJournalMigrationModal
+            open={showMigrationModal}
+            userId={userId}
+            activeProvider={activeProvider}
+            onClose={() => setShowMigrationModal(false)}
+            onSwitchActiveProvider={async (provider) => {
+              await switchProviderMutation.mutateAsync(provider);
+            }}
+          />
+        </Suspense>
+      )}
 
       <ConfirmDialog
         open={confirmDisconnectCal}
