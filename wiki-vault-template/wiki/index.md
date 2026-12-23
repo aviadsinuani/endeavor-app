@@ -9,11 +9,14 @@ updated: 2026-01-01
 
 Master catalog of every knowledge page in this vault. Maintained automatically by the AI Librarian and editable anytime in Obsidian or GitHub.
 
-## Projects
-- *(No project pages yet — they will appear here after your first ingest run.)*
-
 ## People
 - *(No people pages yet.)*
+
+## Thoughts & Reflections
+- *(No thought pages yet.)*
+
+## Projects
+- *(No project pages yet — they will appear here after your first ingest run.)*
 
 ## Topics & Concepts
 - *(No topic pages yet.)*

@@ -15,8 +15,9 @@ wiki/
 ├── log.md             # Append-only chronological audit trail of Librarian runs
 ├── skills/            # Modular Librarian instruction files (ingest, lint, synthesize)
 ├── projects/          # Ongoing projects, goals, systems, and endeavors
-├── people/            # People, teams, collaborators, and contacts
-├── topics/            # Concepts, mental models, skills, and recurring themes
+├── people/            # People, friends, family, collaborators, and dynamics
+├── thoughts/          # Personal reflections, feelings, beliefs, questions, and inner themes
+├── topics/            # Concepts, mental models, skills, decisions, and recurring themes
 ├── references/        # Books, articles, tools, frameworks, and external sources
 └── summaries/         # Periodic weekly / monthly / yearly rollups (YYYY-MM.md)
 ```
@@ -39,7 +40,7 @@ updated: 2026-12-18
 ---
 ```
 
-- **`type`** *(required)*: One of the 6 built-in archetypes or any custom archetype registered in `wiki/vault.json`.
+- **`type`** *(required)*: One of the 7 built-in archetypes or any custom archetype registered in `wiki/vault.json`.
 - **`tags`** *(list)*: Concise lowercase keywords (without `#`).
 - **`aliases`** *(list)*: Alternate names, abbreviations, or bilingual equivalents (Hebrew/English) so entities are never duplicated.
 - **`sources`** *(list)*: `[[YYYY-MM-DD]]` links to the journal dates or source notes that support this page.
@@ -49,13 +50,14 @@ updated: 2026-12-18
 
 ## 3. Built-in & Custom Archetypes
 
-### Built-in Archetypes (6)
+### Built-in Archetypes (7)
 1. **`hub`** — Index, MOC (Map of Content), or vault entry point (`wiki/index.md`).
 2. **`project`** — Active or archived projects, systems, and long-term goals (`wiki/projects/`).
-3. **`person`** — Individuals, mentors, teammates, friends, or organizations (`wiki/people/`).
-4. **`concept`** — Ideas, principles, habits, mental models, and domain topics (`wiki/topics/`).
-5. **`chronicle`** — Periodic syntheses, timelines, and monthly/weekly reviews (`wiki/summaries/`).
-6. **`reference`** — Books, papers, tools, recipes, or external resources (`wiki/references/`).
+3. **`person`** — Individuals, friends, family, partners, mentors, teammates, or organizations (`wiki/people/`).
+4. **`thought`** — Personal reflections, feelings, beliefs, realizations, questions, and recurring inner themes (`wiki/thoughts/`).
+5. **`concept`** — Ideas, principles, habits, mental models, and domain topics (`wiki/topics/`).
+6. **`chronicle`** — Periodic syntheses, timelines, and monthly/weekly reviews (`wiki/summaries/`).
+7. **`reference`** — Books, papers, tools, recipes, places, or external resources (`wiki/references/`).
 
 ### Open-Ended Custom Archetypes (`wiki/vault.json`)
 New domains can be added at any time in `wiki/vault.json` with a `folder`, `glyph` (or emoji/icon), `color`, and `label` — with zero Endeavor app code changes required.

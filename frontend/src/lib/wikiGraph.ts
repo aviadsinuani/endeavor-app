@@ -133,6 +133,7 @@ const FOLDER_HEURISTICS: Record<
   root: { archetype: "hub", label: "Index & Log", color: "#c8a96e" },
   projects: { archetype: "project", label: "Projects", color: "#e63946" },
   people: { archetype: "person", label: "People", color: "#6ea88b" },
+  thoughts: { archetype: "concept", label: "Thoughts", color: "#f472b6" },
   topics: { archetype: "concept", label: "Topics", color: "#7c9cff" },
   concepts: { archetype: "concept", label: "Concepts", color: "#7c9cff" },
   summaries: { archetype: "chronicle", label: "Summaries", color: "#d4a373" },

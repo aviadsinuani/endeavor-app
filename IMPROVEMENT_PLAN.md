@@ -1044,5 +1044,18 @@ Goal: Strip remaining dead code, reduce bundle bloat, and replace hand-rolled ut
   - Add `max-h-[90dvh] overflow-y-auto` to the `<dialog>` (or inner content wrapper) so Stage 1 stays scrollable and never clips the *Start Migration* button on smaller phones.
 - [x] Run `npm --prefix frontend run test` and `npm --prefix frontend run build` (confirming `AccountPanel-*.js` drops back down near ~`27–30 KB` with zero errors) and check off 18.4 in `IMPROVEMENT_PLAN.md`.
 
+---
+
+## Phase 19: Wiki Compiler JSON Repair & `thoughts` Archetype Polish
+
+### 19.1 Review Polish (`compile_wiki.py`, `test_wiki_backend.py`, `wikiGraph.ts`)
+- [x] **Escape all RFC 8259 control characters (`< 0x20`) inside JSON strings (`wiki-vault-template/scripts/compile_wiki.py`):**
+  - In `_repair_llm_json`, add an `elif ord(ch) < 0x20: out.append(f"\\u{ord(ch):04x}")` branch right after the `\n` / `\r` / `\t` checks so stray control characters (e.g., `\x0b`, `\x0c`, `\x1b`) inside LLM-emitted JSON strings never break `model_validate_json`.
+- [x] **Test literal unescaped newlines/control chars in `parse_llm_output` (`backend/tests/test_wiki_backend.py`):**
+  - In `test_compile_wiki_repairs_invalid_json_escapes_from_llm`, include an actual raw unescaped newline (`"\n"`, not `"\\n"`) and a raw tab/control char inside the JSON string fixture so the control-character repair branches of `_repair_llm_json` are directly exercised by pytest.
+- [x] **Add `thoughts` fallback heuristic in `frontend/src/lib/wikiGraph.ts`:**
+  - Add `thoughts: { archetype: "concept", label: "Thoughts", color: "#f472b6" }` (or register `thought` fallback metadata consistently) in `FOLDER_HEURISTICS` so vaults that adopt `wiki/thoughts/` without updating `vault.json` still render with the `#f472b6` color and `"Thoughts"` folder label (while vaults with `vault.json` continue using `glyph: "lightbulb"` and `type: "thought"`).
+- [x] Run backend `pytest -v`, `npm --prefix frontend run test`, and `npm --prefix frontend run build` with zero errors, and check off Phase 19 in `IMPROVEMENT_PLAN.md`.
+
 ### Future Polish Backlog
 - [ ] **Iterative Journal Design Improvements:** Ongoing visual refinement of all 5 journal styles (material realism, mobile touch ergonomics, animation polish, contrast tuning, and potential future themes) as daily usage highlights improvements.
