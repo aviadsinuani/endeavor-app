@@ -5,6 +5,13 @@ import {
   type ComponentProps,
   type ReactNode,
 } from "react";
+import {
+  AlertTriangle,
+  Info,
+  Lightbulb,
+  Sparkles,
+  StickyNote,
+} from "lucide-react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkWikiLink from "remark-wiki-link";
@@ -12,12 +19,16 @@ import rehypeSlug from "rehype-slug";
 import "../../styles/journal-markdown.css";
 import { parseYamlFrontmatter } from "../../lib/frontmatter";
 import {
+  DEFAULT_CALLOUT_TITLES,
   extractHeadings,
   hasFencedCodeBlocks,
   hasMathDelimiters,
+  isCalloutKind,
   normalizeLatexMath,
   remarkDefinitionLists,
+  remarkObsidianCallouts,
   splitSpecialBlocks,
+  type CalloutKind,
 } from "../../lib/markdownPreprocess";
 import type { JournalMarkdownPreviewProps } from "./JournalMarkdownPreview";
 import type { LoadedMathPlugins } from "./markdownMathPlugins";
@@ -76,7 +87,28 @@ function extractCodeLanguage(children: ReactNode): string {
   return "code";
 }
 
-const BASE_REMARK_PLUGINS: RemarkPluginList = [remarkGfm, remarkDefinitionLists];
+function CalloutIcon({ kind }: { kind: CalloutKind }) {
+  const cls = "md-callout-icon h-3.5 w-3.5 shrink-0";
+  switch (kind) {
+    case "librarian":
+      return <Sparkles className={cls} aria-hidden="true" />;
+    case "warning":
+      return <AlertTriangle className={cls} aria-hidden="true" />;
+    case "tip":
+      return <Lightbulb className={cls} aria-hidden="true" />;
+    case "info":
+      return <Info className={cls} aria-hidden="true" />;
+    case "note":
+    default:
+      return <StickyNote className={cls} aria-hidden="true" />;
+  }
+}
+
+const BASE_REMARK_PLUGINS: RemarkPluginList = [
+  remarkGfm,
+  remarkDefinitionLists,
+  remarkObsidianCallouts,
+];
 const BASE_REHYPE_PLUGINS: RehypePluginList = [rehypeSlug];
 
 const MARKDOWN_COMPONENTS: Components = {
@@ -120,11 +152,38 @@ const MARKDOWN_COMPONENTS: Components = {
       {children}
     </li>
   ),
-  blockquote: ({ children }) => (
-    <blockquote dir="auto" className="bidi-text">
-      {children}
-    </blockquote>
-  ),
+  blockquote: ({ children, ...props }) => {
+    const dataProps = props as Record<string, unknown>;
+    const rawCallout = dataProps["data-callout"];
+    if (isCalloutKind(rawCallout)) {
+      const rawTitle = dataProps["data-callout-title"];
+      const calloutTitle =
+        typeof rawTitle === "string" && rawTitle.trim()
+          ? rawTitle.trim()
+          : DEFAULT_CALLOUT_TITLES[rawCallout];
+      return (
+        <aside
+          dir="auto"
+          data-callout={rawCallout}
+          className={`md-callout md-callout-${rawCallout} bidi-text`}
+          aria-label={calloutTitle}
+        >
+          <div className="md-callout-header">
+            <CalloutIcon kind={rawCallout} />
+            <span dir="auto" className="md-callout-title bidi-text">
+              {calloutTitle}
+            </span>
+          </div>
+          <div className="md-callout-body">{children}</div>
+        </aside>
+      );
+    }
+    return (
+      <blockquote dir="auto" className="bidi-text">
+        {children}
+      </blockquote>
+    );
+  },
   table: ({ children }) => (
     <div className="md-table-wrap">
       <table>{children}</table>

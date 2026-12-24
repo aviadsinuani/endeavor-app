@@ -37,6 +37,7 @@ In your **`endeavor-wiki`** repository on GitHub, open **Settings -> Secrets and
   - `anthropic/claude-sonnet-4-20250514` (Anthropic)
   - `openrouter/google/gemini-2.5-flash` (OpenRouter)
 - **`AI_API_BASE`** — Only needed for custom or self-hosted OpenAI-compatible endpoints.
+- **`ENABLE_WEB_SEARCH`** — Optional repository variable (`true` / `false`, default `false`). When set to `true`, the Librarian enables live web search grounding (e.g., Gemini Google Search grounding, or LiteLLM `web_search_options` on other providers with automatic retry fallback if unsupported) to enrich **public topics** (books, tools, frameworks, places, concepts, general science/health) with clickable source links inside `> [!librarian] Librarian Annotation` callout blocks—never searching private names, personal relationships, private medical details, or `#no-wiki` content. When `false`, the Librarian can still add concise model-knowledge annotations without inventing URLs.
 
 ### Optional: Read From a Separate Private Journal Repo
 Because your Journal (`endeavor-journal`) and Wiki (`endeavor-wiki`) stay cleanly decoupled:

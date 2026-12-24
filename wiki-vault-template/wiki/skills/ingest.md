@@ -18,5 +18,12 @@ Comprehensively document everything meaningful from newly added or updated raw j
    - **References (`wiki/references/`, `type: reference` or `book`):** Books, shows, podcasts, articles, tools, music, or places mentioned.
    - **Events & Milestones (`wiki/summaries/`, `type: chronicle`):** Notable life moments and periods.
    Only skip pure mechanical noise (e.g., trivial errands with zero context). When in doubt, **include it**.
-8. **Update `wiki/index.md`:** Whenever you create or rename a page, include an updated `wiki/index.md` organized by category (People, Thoughts, Projects, Topics & Concepts, References, Summaries & Chronicles) with a concise 1-line description next to each `[[Page]]`.
-9. **Record a `log_entry`:** Provide a concise `log_entry` summarizing which source dates were processed and which pages were created or updated.
+8. **Librarian Annotations (Optional External Context):** When a journal entry mentions a **public topic** (books, authors, software tools, frameworks, concepts, public places, general science/health facts) where brief background context would make the wiki page meaningfully richer, add a concise Obsidian callout block strictly separated from the user's own `[[YYYY-MM-DD]]` facts:
+   ```markdown
+   > [!librarian] Librarian Annotation
+   > Concise external context here.
+   ```
+   - **Privacy rule:** NEVER search the web for private personal names, personal relationships, private medical details, or `#no-wiki` content, and NEVER invent unstated personal facts about real people in the user's life.
+   - **URL rule:** Include clickable Markdown links (`[Title](https://...)`) **only** when live web search is enabled and returned them. When live web search is disabled, NEVER fabricate or guess URLs.
+9. **Update `wiki/index.md`:** Whenever you create or rename a page, include an updated `wiki/index.md` organized by category (People, Thoughts, Projects, Topics & Concepts, References, Summaries & Chronicles) with a concise 1-line description next to each `[[Page]]`.
+10. **Record a `log_entry`:** Provide a concise `log_entry` summarizing which source dates were processed and which pages were created or updated.

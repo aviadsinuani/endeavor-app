@@ -468,6 +468,7 @@ def test_compile_wiki_ai_config_resolution():
         "model": "openai/gpt-4o-mini",
         "api_key": "custom-key",
         "api_base": "https://proxy.example.com/v1",
+        "enable_web_search": False,
     }
 
 
@@ -634,3 +635,216 @@ def test_compile_wiki_repairs_invalid_json_escapes_from_llm():
     bad_path_raw = '{"updates": [{"path": "../evil.md", "content": "x"}], "log_entry": "bad"}'
     with pytest.raises(ValidationError):
         cw.parse_llm_output(bad_path_raw)
+
+
+def test_compile_wiki_web_search_config_and_prompt_rules(tmp_path):
+    cw = _load_compile_wiki_module()
+
+    # Default is disabled
+    assert cw.resolve_ai_config({"AI_API_KEY": "k"})["enable_web_search"] is False
+    for truthy in ("true", "TRUE", "1", "yes", "On"):
+        assert (
+            cw.resolve_ai_config({"AI_API_KEY": "k", "ENABLE_WEB_SEARCH": truthy})[
+                "enable_web_search"
+            ]
+            is True
+        )
+    for falsy in ("false", "FALSE", "0", "no", "off", ""):
+        assert (
+            cw.resolve_ai_config({"AI_API_KEY": "k", "ENABLE_WEB_SEARCH": falsy})[
+                "enable_web_search"
+            ]
+            is False
+        )
+
+    # Prompt includes Librarian Annotation separation + active/inactive web search status
+    (tmp_path / "wiki" / "skills").mkdir(parents=True)
+    (tmp_path / "wiki" / "SCHEMA.md").write_text("# Schema\n", encoding="utf-8")
+    (tmp_path / "wiki" / "skills" / "ingest.md").write_text("# Ingest\n", encoding="utf-8")
+    (tmp_path / "wiki" / "vault.json").write_text('{"version":1}\n', encoding="utf-8")
+
+    sys_off, _ = cw._build_prompt(tmp_path, "ingest", {}, enable_web_search=False)
+    assert "[!librarian] Librarian Annotation" in sys_off
+    assert "INACTIVE" in sys_off
+    assert "NEVER invent or fabricate URLs" in sys_off
+
+    sys_on, _ = cw._build_prompt(tmp_path, "ingest", {}, enable_web_search=True)
+    assert "[!librarian] Librarian Annotation" in sys_on
+    assert "ACTIVE" in sys_on
+    assert "NEVER search the web for private names" in sys_on
+
+
+def test_compile_wiki_call_llm_web_search_grounding_and_fallback(capsys):
+    import types
+
+    cw = _load_compile_wiki_module()
+
+    def _make_completion_response(content: str):
+        msg = types.SimpleNamespace(content=content)
+        return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)])
+
+    valid_json = (
+        '{"updates": [{"path": "wiki/references/react.md", '
+        '"content": "---\\ntype: reference\\n---\\n> [!librarian] Librarian Annotation\\n> React docs.", '
+        '"summary": "Added annotation"}], "log_entry": "Enriched React page"}'
+    )
+
+    # 1. Gemini + ENABLE_WEB_SEARCH=true -> tools=[{"googleSearch": {}}] and NO response_format
+    calls: list[dict] = []
+
+    def _fake_gemini_completion(**kwargs):
+        calls.append(kwargs)
+        return _make_completion_response(f"```json\n{valid_json}\n```")
+
+    fake_litellm = types.SimpleNamespace(completion=_fake_gemini_completion)
+    with patch.dict(sys.modules, {"litellm": fake_litellm}):
+        out = cw.call_llm(
+            "sys",
+            "usr",
+            cfg={
+                "model": "gemini/gemini-2.5-flash",
+                "api_key": "gem-key",
+                "api_base": None,
+                "enable_web_search": True,
+            },
+        )
+    assert len(out.updates) == 1
+    assert len(calls) == 1
+    assert calls[0]["tools"] == [{"googleSearch": {}}]
+    assert "response_format" not in calls[0]
+    assert calls[0]["drop_params"] is True
+
+    # 2. Non-Gemini provider + ENABLE_WEB_SEARCH=true -> web_search_options + drop_params
+    calls.clear()
+    with patch.dict(sys.modules, {"litellm": fake_litellm}):
+        cw.call_llm(
+            "sys",
+            "usr",
+            cfg={
+                "model": "openai/gpt-4o-mini",
+                "api_key": "oa-key",
+                "api_base": None,
+                "enable_web_search": True,
+            },
+        )
+    assert len(calls) == 1
+    assert calls[0]["web_search_options"] == {"search_context_size": "medium"}
+    assert calls[0]["response_format"] == {"type": "json_object"}
+    assert calls[0]["drop_params"] is True
+
+    # 3. Runtime rejection of web search -> warns and retries once cleanly with fallback_system_prompt
+    retry_calls: list[dict] = []
+
+    def _fake_flaky_completion(**kwargs):
+        retry_calls.append(kwargs)
+        if len(retry_calls) == 1:
+            raise RuntimeError("Tool googleSearch is not supported by this model")
+        return _make_completion_response(valid_json)
+
+    fake_litellm_flaky = types.SimpleNamespace(completion=_fake_flaky_completion)
+    with patch.dict(sys.modules, {"litellm": fake_litellm_flaky}):
+        out_fallback = cw.call_llm(
+            "sys-active-search",
+            "usr",
+            cfg={
+                "model": "gemini/gemini-2.0-flash-lite",
+                "api_key": "gem-key",
+                "api_base": None,
+                "enable_web_search": True,
+            },
+            fallback_system_prompt="sys-inactive-search",
+        )
+    assert len(out_fallback.updates) == 1
+    assert len(retry_calls) == 2
+    assert retry_calls[0].get("tools") == [{"googleSearch": {}}]
+    assert retry_calls[0]["messages"][0]["content"] == "sys-active-search"
+    assert "tools" not in retry_calls[1]
+    assert "web_search_options" not in retry_calls[1]
+    assert retry_calls[1]["response_format"] == {"type": "json_object"}
+    assert retry_calls[1]["messages"][0]["content"] == "sys-inactive-search"
+    captured = capsys.readouterr()
+    assert "retrying once without web search" in captured.err
+
+    # 4. Grounded call returning non-JSON prose -> retries once in JSON-object mode and succeeds
+    prose_calls: list[dict] = []
+
+    def _fake_prose_then_json(**kwargs):
+        prose_calls.append(kwargs)
+        if len(prose_calls) == 1:
+            return _make_completion_response(
+                "Sure! Here is a summary of React without any JSON formatting."
+            )
+        return _make_completion_response(valid_json)
+
+    fake_litellm_prose = types.SimpleNamespace(completion=_fake_prose_then_json)
+    with patch.dict(sys.modules, {"litellm": fake_litellm_prose}):
+        out_recovered = cw.call_llm(
+            "sys-active-search",
+            "usr",
+            cfg={
+                "model": "gemini/gemini-2.5-flash",
+                "api_key": "gem-key",
+                "api_base": None,
+                "enable_web_search": True,
+            },
+            fallback_system_prompt="sys-inactive-search",
+        )
+    assert len(out_recovered.updates) == 1
+    assert len(prose_calls) == 2
+    assert prose_calls[1]["response_format"] == {"type": "json_object"}
+    assert prose_calls[1]["messages"][0]["content"] == "sys-inactive-search"
+
+    # 5. Auth (401), quota/rate-limit (429), and UnsafeWikiPathError fail fast without retrying
+    class _HttpStatusError(RuntimeError):
+        def __init__(self, msg: str, status_code: int):
+            super().__init__(msg)
+            self.status_code = status_code
+
+    for code in (401, 429):
+        fast_fail_calls: list[dict] = []
+
+        def _fake_auth_fail(**kwargs):
+            fast_fail_calls.append(kwargs)
+            raise _HttpStatusError(f"HTTP {code}", code)
+
+        with patch.dict(
+            sys.modules, {"litellm": types.SimpleNamespace(completion=_fake_auth_fail)}
+        ):
+            with pytest.raises(_HttpStatusError):
+                cw.call_llm(
+                    "sys-active-search",
+                    "usr",
+                    cfg={
+                        "model": "gemini/gemini-2.5-flash",
+                        "api_key": "bad-key",
+                        "api_base": None,
+                        "enable_web_search": True,
+                    },
+                    fallback_system_prompt="sys-inactive-search",
+                )
+        assert len(fast_fail_calls) == 1
+
+    unsafe_calls: list[dict] = []
+
+    def _fake_unsafe_path(**kwargs):
+        unsafe_calls.append(kwargs)
+        return _make_completion_response(
+            '{"updates": [{"path": "../escape.md", "content": "nope"}], "log_entry": "bad"}'
+        )
+
+    with patch.dict(
+        sys.modules, {"litellm": types.SimpleNamespace(completion=_fake_unsafe_path)}
+    ):
+        with pytest.raises(ValidationError):
+            cw.call_llm(
+                "sys-active-search",
+                "usr",
+                cfg={
+                    "model": "gemini/gemini-2.5-flash",
+                    "api_key": "gem-key",
+                    "api_base": None,
+                    "enable_web_search": True,
+                },
+                fallback_system_prompt="sys-inactive-search",
+            )
+    assert len(unsafe_calls) == 1

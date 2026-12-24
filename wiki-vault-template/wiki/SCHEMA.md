@@ -86,3 +86,20 @@ New domains can be added at any time in `wiki/vault.json` with a `folder`, `glyp
 - If an entire journal entry has `#no-wiki` in its frontmatter (`tags: [no-wiki]` or `no_wiki: true`) or at the top of the entry, it is **strictly private** and must be skipped completely.
 - If a specific heading/section or paragraph contains `#no-wiki`, that block is stripped before AI compilation and must **never** be referenced, summarized, or leaked into any wiki page.
 - The Librarian must **never** modify or delete raw source files (`journal/`, `raw/`).
+
+---
+
+## 7. Librarian Annotations (External Knowledge & Optional Web Research)
+
+The Librarian may enrich wiki pages with helpful external background knowledge (from model knowledge or opt-in live web search), **strictly separated** from the user's own journal facts:
+
+- **User-sourced facts** live in the main page prose and are always cited with `[[YYYY-MM-DD]]`.
+- **Librarian-added external context** (definitions, book/author summaries, framework explanations, historical/scientific background, or web citations) **must always** be placed inside an Obsidian-compatible callout block:
+
+```markdown
+> [!librarian] Librarian Annotation
+> External background context, definitions, or verified web sources added by the Librarian.
+```
+
+- **Strict Privacy Guardrail:** Only add external knowledge or perform web searches for **public topics** (books, authors, frameworks, software tools, concepts, public places, general science/health facts). **Never** search the web for private personal names, personal relationships, private medical details, or `#no-wiki` content, and **never** invent unstated personal facts about real people in the user's life.
+- **URL Honesty:** When live web search is **enabled**, include clickable Markdown links (`[Title](https://...)`) sourced directly from search results inside the `> [!librarian]` callout. When live web search is **disabled**, keep annotations to concise model knowledge and **never invent or guess URLs**.

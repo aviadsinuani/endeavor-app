@@ -3,9 +3,10 @@
 
 Uses litellm + pydantic + python-frontmatter so any user can plug in Gemini, OpenAI,
 Anthropic, OpenRouter, or a custom OpenAI-compatible endpoint via environment variables:
-  - AI_MODEL     (default: gemini/gemini-2.5-flash)
-  - AI_API_KEY   (falls back to GEMINI_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY / OPENROUTER_API_KEY)
-  - AI_API_BASE  (optional custom endpoint base URL)
+  - AI_MODEL          (default: gemini/gemini-2.5-flash)
+  - AI_API_KEY        (falls back to GEMINI_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY / OPENROUTER_API_KEY)
+  - AI_API_BASE       (optional custom endpoint base URL)
+  - ENABLE_WEB_SEARCH (optional: 'true'/'1'/'yes' to enable live web search grounding; default: false)
 """
 
 from __future__ import annotations
@@ -318,11 +319,23 @@ def strip_no_wiki(raw_text: str) -> Optional[str]:
     return cleaned_body
 
 
-def resolve_ai_config(env: Optional[dict[str, str]] = None) -> dict[str, Optional[str]]:
-    """Resolve BYOK AI model, API key, and optional custom base URL from environment."""
+def _parse_bool_env(raw: Optional[str], default: bool = False) -> bool:
+    if raw is None:
+        return default
+    cleaned = raw.strip().lower()
+    if cleaned in ("1", "true", "yes", "on"):
+        return True
+    if cleaned in ("0", "false", "no", "off", ""):
+        return False
+    return default
+
+
+def resolve_ai_config(env: Optional[dict[str, str]] = None) -> dict[str, Any]:
+    """Resolve BYOK AI model, API key, optional custom base URL, and web search flag from environment."""
     source = env if env is not None else os.environ
     model = (source.get("AI_MODEL") or DEFAULT_AI_MODEL).strip() or DEFAULT_AI_MODEL
     api_base = (source.get("AI_API_BASE") or "").strip() or None
+    enable_web_search = _parse_bool_env(source.get("ENABLE_WEB_SEARCH"), default=False)
 
     api_key = (source.get("AI_API_KEY") or "").strip() or None
     if not api_key:
@@ -353,6 +366,7 @@ def resolve_ai_config(env: Optional[dict[str, str]] = None) -> dict[str, Optiona
         "model": model,
         "api_key": api_key,
         "api_base": api_base,
+        "enable_web_search": enable_web_search,
     }
 
 
@@ -515,10 +529,28 @@ def _load_existing_wiki_context(
     return files
 
 
+def _web_search_status_line(enable_web_search: bool) -> str:
+    if enable_web_search:
+        return (
+            "- Live web search is ACTIVE for this run: you may research public topics "
+            "(books, authors, frameworks, concepts, tools, places, general science/health) "
+            "and place external context + clickable Markdown links `[Title](https://...)` "
+            "strictly inside `> [!librarian] Librarian Annotation` callouts. "
+            "NEVER search the web for private names, personal relationships, private medical details, or `#no-wiki` content."
+        )
+    return (
+        "- Live web search is INACTIVE for this run: you may still add concise model-knowledge "
+        "background context for public topics strictly inside `> [!librarian] Librarian Annotation` callouts, "
+        "but NEVER invent or fabricate URLs."
+    )
+
+
 def _build_prompt(
     vault_root: Path,
     mode: Literal["ingest", "lint", "synthesize"],
     source_docs: dict[str, str],
+    *,
+    enable_web_search: bool = False,
 ) -> tuple[str, str]:
     schema_text = _read_text_if_exists(vault_root / "wiki" / "SCHEMA.md")
     skill_text = _read_text_if_exists(vault_root / "wiki" / "skills" / f"{mode}.md")
@@ -526,6 +558,7 @@ def _build_prompt(
     wiki_context = _load_existing_wiki_context(vault_root, mode)
 
     today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    web_search_status_line = _web_search_status_line(enable_web_search)
 
     system_prompt = (
         "You are the Endeavor AI Librarian maintaining an Obsidian-compatible personal knowledge wiki.\n"
@@ -537,6 +570,8 @@ def _build_prompt(
         "- NEVER write to `wiki/SCHEMA.md`, `wiki/log.md`, `wiki/skills/*`, `wiki/.state.json`, or anything outside `wiki/`. Record your run summary ONLY in the `log_entry` JSON field.\n"
         "- Preserve Hebrew and English naturally; never force-translate names or quotes.\n"
         "- Skip anything related to `#no-wiki`.\n"
+        "- Strictly separate user-sourced journal facts (cited with `[[YYYY-MM-DD]]`) from Librarian external knowledge, which MUST live inside `> [!librarian] Librarian Annotation` callouts (public topics only; never fabricate personal facts).\n"
+        f"{web_search_status_line}\n"
         f"- Today's UTC date is {today_str}.\n\n"
         f"=== VAULT CONSTITUTION (wiki/SCHEMA.md) ===\n{schema_text}\n\n"
         f"=== ACTIVE SKILL (wiki/skills/{mode}.md) ===\n{skill_text}\n"
@@ -647,37 +682,97 @@ def parse_llm_output(raw_response: str) -> WikiCompileOutput:
         return WikiCompileOutput.model_validate_json(repaired)
 
 
-def call_llm(system_prompt: str, user_prompt: str) -> WikiCompileOutput:
-    """Invoke the configured BYOK model through litellm."""
+def _is_unsafe_path_error(exc: Exception) -> bool:
+    if isinstance(exc, UnsafeWikiPathError):
+        return True
+    if isinstance(exc, ValidationError):
+        for err in exc.errors():
+            ctx = err.get("ctx")
+            if isinstance(ctx, dict) and isinstance(ctx.get("error"), UnsafeWikiPathError):
+                return True
+    return False
+
+
+def _is_non_retryable_provider_error(exc: Exception) -> bool:
+    status_code = getattr(exc, "status_code", None)
+    return isinstance(status_code, int) and status_code in (401, 403, 429)
+
+
+def _extract_and_parse_response(response: Any) -> WikiCompileOutput:
+    raw_content = response.choices[0].message.content
+    if not raw_content:
+        raise RuntimeError("LLM returned an empty response.")
+    return parse_llm_output(raw_content)
+
+
+def call_llm(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    cfg: Optional[dict[str, Any]] = None,
+    fallback_system_prompt: Optional[str] = None,
+) -> WikiCompileOutput:
+    """Invoke the configured BYOK model through litellm (with optional web search grounding)."""
     import litellm  # type: ignore[import-untyped]
 
-    cfg = resolve_ai_config()
-    if not cfg["api_key"] and not cfg["api_base"]:
+    resolved = cfg if cfg is not None else resolve_ai_config()
+    if not resolved["api_key"] and not resolved["api_base"]:
         raise RuntimeError(
             "No AI API key configured. Set AI_API_KEY (or GEMINI_API_KEY / OPENAI_API_KEY / "
             "ANTHROPIC_API_KEY / OPENROUTER_API_KEY) in your environment or GitHub Secrets."
         )
 
-    kwargs: dict[str, Any] = {
-        "model": cfg["model"],
+    model_name = str(resolved["model"])
+    base_kwargs: dict[str, Any] = {
+        "model": model_name,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
         "temperature": 0.2,
-        "response_format": {"type": "json_object"},
         "drop_params": True,
     }
-    if cfg["api_key"]:
-        kwargs["api_key"] = cfg["api_key"]
-    if cfg["api_base"]:
-        kwargs["api_base"] = cfg["api_base"]
+    if resolved["api_key"]:
+        base_kwargs["api_key"] = resolved["api_key"]
+    if resolved["api_base"]:
+        base_kwargs["api_base"] = resolved["api_base"]
 
-    response = litellm.completion(**kwargs)
-    raw_content = response.choices[0].message.content
-    if not raw_content:
-        raise RuntimeError("LLM returned an empty response.")
-    return parse_llm_output(raw_content)
+    enable_web_search = bool(resolved.get("enable_web_search"))
+    if enable_web_search:
+        search_kwargs = dict(base_kwargs)
+        lower_model = model_name.lower()
+        if lower_model.startswith(("gemini/", "google/")):
+            # Gemini rejects combining response_format=json_object with googleSearch tools;
+            # rely on the JSON system prompt + _repair_llm_json() / parse_llm_output().
+            search_kwargs["tools"] = [{"googleSearch": {}}]
+        else:
+            search_kwargs["web_search_options"] = {"search_context_size": "medium"}
+            search_kwargs["response_format"] = {"type": "json_object"}
+
+        try:
+            response = litellm.completion(**search_kwargs)
+            return _extract_and_parse_response(response)
+        except Exception as exc:
+            if _is_unsafe_path_error(exc) or _is_non_retryable_provider_error(exc):
+                raise
+            print(
+                f"Warning: Web search grounding failed for model '{model_name}' ({exc}); "
+                "retrying once without web search.",
+                file=sys.stderr,
+            )
+            fallback_kwargs = dict(base_kwargs)
+            fallback_kwargs["messages"] = [
+                {"role": "system", "content": fallback_system_prompt or system_prompt},
+                {"role": "user", "content": user_prompt},
+            ]
+            fallback_kwargs["response_format"] = {"type": "json_object"}
+            response = litellm.completion(**fallback_kwargs)
+            return _extract_and_parse_response(response)
+
+    standard_kwargs = dict(base_kwargs)
+    standard_kwargs["response_format"] = {"type": "json_object"}
+    response = litellm.completion(**standard_kwargs)
+    return _extract_and_parse_response(response)
 
 
 def validate_vault_json_content(content: str) -> None:
@@ -807,8 +902,30 @@ def main(argv: Optional[list[str]] = None) -> int:
             save_state(vault_root, state)
         return 0
 
-    system_prompt, user_prompt = _build_prompt(vault_root, args.mode, source_docs)
-    output = call_llm(system_prompt, user_prompt)
+    cfg = resolve_ai_config()
+    web_search_enabled = bool(cfg["enable_web_search"])
+    system_prompt, user_prompt = _build_prompt(
+        vault_root,
+        args.mode,
+        source_docs,
+        enable_web_search=web_search_enabled,
+    )
+    fallback_system_prompt = (
+        _build_prompt(
+            vault_root,
+            args.mode,
+            source_docs,
+            enable_web_search=False,
+        )[0]
+        if web_search_enabled
+        else None
+    )
+    output = call_llm(
+        system_prompt,
+        user_prompt,
+        cfg=cfg,
+        fallback_system_prompt=fallback_system_prompt,
+    )
     written = apply_updates(vault_root, output, mode=args.mode, dry_run=args.dry_run)
 
     if args.mode == "ingest" and current_sha and not args.dry_run:

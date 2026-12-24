@@ -1057,5 +1057,54 @@ Goal: Strip remaining dead code, reduce bundle bloat, and replace hand-rolled ut
   - Add `thoughts: { archetype: "concept", label: "Thoughts", color: "#f472b6" }` (or register `thought` fallback metadata consistently) in `FOLDER_HEURISTICS` so vaults that adopt `wiki/thoughts/` without updating `vault.json` still render with the `#f472b6` color and `"Thoughts"` folder label (while vaults with `vault.json` continue using `glyph: "lightbulb"` and `type: "thought"`).
 - [x] Run backend `pytest -v`, `npm --prefix frontend run test`, and `npm --prefix frontend run build` with zero errors, and check off Phase 19 in `IMPROVEMENT_PLAN.md`.
 
+---
+
+## Phase 20: Librarian Annotations (External Knowledge + Optional Live Web Search) & Styled Callouts
+
+> **Goal:** Let the AI Wiki Librarian enrich vault pages with helpful background knowledge and optional live web research while keeping its additions visually and structurally separated from the user's own journal facts via Obsidian-compatible `> [!librarian]` callout annotations.
+
+### 20.1 Vault Constitution & Librarian Skills (`wiki-vault-template/wiki/SCHEMA.md`, `wiki/skills/{ingest,synthesize,lint}.md`)
+- [x] **Define the Librarian Annotations contract in `wiki-vault-template/wiki/SCHEMA.md` and `wiki-vault-template/wiki/skills/ingest.md` (plus `synthesize.md` / `lint.md`):**
+  - Enforce a strict separation between **user-sourced journal facts** (always cited with `[[YYYY-MM-DD]]`) and **Librarian-added external context** (model knowledge or web search results).
+  - Require every Librarian addition to be placed inside an Obsidian-compatible callout block:
+    ```markdown
+    > [!librarian] Librarian Annotation
+    > External context, definitions, background info, or clickable web sources added by the Librarian.
+    ```
+  - Enforce a **privacy guardrail**: only add external knowledge or perform web searches for **public topics** (books, authors, frameworks, concepts, places, general health/science facts, tools). Never search the web for private personal names, private relationships, personal medical details, or `#no-wiki` content, and never invent unstated personal facts about real people in the user's life.
+  - When live web search is disabled, allow concise model-knowledge Librarian Annotations without fabricating URLs; when live web search is enabled, include clickable Markdown source links `[Title](https://...)` inside the callout.
+
+### 20.2 Optional Live Web Search Grounding (`wiki-vault-template/scripts/compile_wiki.py`, `.github/workflows/nightly-wiki.yml`)
+- [x] **Add opt-in `ENABLE_WEB_SEARCH` support in `wiki-vault-template/scripts/compile_wiki.py` and `.github/workflows/nightly-wiki.yml`:**
+  - Wire `ENABLE_WEB_SEARCH: ${{ vars.ENABLE_WEB_SEARCH || 'false' }}` in `nightly-wiki.yml` and parse boolean env values (`1`, `true`, `yes`, case-insensitive) in `resolve_ai_config()`.
+  - When `enable_web_search` is enabled in `call_llm()`:
+    - For `gemini/` / `google/` models: enable Google Search grounding (`tools=[{"googleSearch": {}}]`) and omit `response_format={"type": "json_object"}` when grounded tools are active (relying on the JSON system prompt + existing `_repair_llm_json()` / `parse_llm_output()` parser so Gemini does not reject JSON-mode + search-grounding combinations).
+    - For other supported LiteLLM providers (`openai/`, `anthropic/`, `openrouter/`, etc.): pass provider-compatible search options with `drop_params=True`.
+    - Add a clean fallback: if the provider rejects web search parameters at runtime, log a clear warning and retry once without web search so nightly runs never break.
+  - Inject an explicit status line into `_build_prompt()` informing the Librarian whether live web search is active or inactive for the current run.
+  - Keep `ENABLE_WEB_SEARCH` disabled by default (`false`) so existing vaults remain 100% backward-compatible.
+
+### 20.3 Styled Callout Rendering in Endeavor (`JournalMarkdownPreviewImpl.tsx`, `journal-markdown.css`)
+- [x] **Render Obsidian-style callouts (`[!librarian]`, `[!warning]`, `[!note]`, `[!tip]`, `[!info]`) cleanly in `frontend/src/components/journal/JournalMarkdownPreviewImpl.tsx` & `frontend/src/styles/journal-markdown.css`:**
+  - Extract a pure, unit-testable helper (e.g., in `frontend/src/lib/markdownPreprocess.ts`) to detect callout markers on `blockquote` children (`[!librarian]`, `[!warning]`, `[!note]`, `[!tip]`, `[!info]` with optional custom title) while leaving normal blockquotes untouched—strictly **without** `rehype-raw` or `dangerouslySetInnerHTML`.
+  - Render `> [!librarian]` blocks with a distinct **Librarian Annotation** header badge/icon (e.g., `Sparkles` or `BookOpen` from `lucide-react`), accent border, and subtle tinted background so users can immediately distinguish Librarian additions from their own journal facts across Light/Dark modes, all 6 Wiki themes, and Hebrew+English BiDi (`dir="auto"`).
+  - Style `> [!warning]` (used for `Contradiction / Evolution` callouts in `SCHEMA.md`) and standard `[!note]` / `[!tip]` / `[!info]` callouts cohesively using CSS variables compatible with all Journal & Wiki themes.
+
+### 20.4 Phase 20 Verification, Tests & Docs
+- [x] Backend / compiler tests (`backend/tests/test_wiki_backend.py`): test `ENABLE_WEB_SEARCH` config parsing, Gemini Google Search grounding kwargs (including omitting `response_format` when tools are active and graceful non-search fallback on provider error), and system prompt Librarian Annotation instructions.
+- [x] Frontend tests (`frontend/src/lib/__tests__/`): add unit tests covering Obsidian callout detection (`[!librarian]`, `[!warning]`, custom titles, default titles, non-callout blockquotes).
+- [x] Run `pytest -v`, `npm --prefix frontend run test`, and `npm --prefix frontend run build` with zero errors.
+- [x] Update `AGENTS.md`, `VISION.md` (move Librarian Annotations from Planned to Current Capabilities), `SETUP_WIKI.md` (confirm final `ENABLE_WEB_SEARCH` & annotation behavior), and check off Phase 20 in `IMPROVEMENT_PLAN.md` per Rule #7.
+
+### 20.5 Phase 20 Review Fixes (`compile_wiki.py`, `markdownPreprocess.ts`, Tests)
+- [x] **Harden web-search fallback prompt, non-JSON recovery, and auth-error pass-through (`wiki-vault-template/scripts/compile_wiki.py`, `backend/tests/test_wiki_backend.py`):**
+  - Extract the `web_search_status_line` helper so `call_llm` accepts an optional `fallback_system_prompt: Optional[str] = None` (passed from `main()` via `_build_prompt(..., enable_web_search=False)` when `enable_web_search` is `True`), ensuring the non-search retry tells the model *"Live web search is INACTIVE... NEVER invent or fabricate URLs"* instead of reusing the `"ACTIVE"` prompt.
+  - Move `raw_content` extraction and `parse_llm_output(raw_content)` inside the `enable_web_search` `try` block so if a grounded Gemini call (without `response_format`) returns non-JSON prose or an empty message, `call_llm` retries once cleanly in strict `response_format={"type": "json_object"}` mode using `fallback_system_prompt`—while still **immediately re-raising** `UnsafeWikiPathError` / path-traversal validation failures and provider auth/quota errors (`getattr(exc, "status_code", None) in (401, 403, 429)`).
+  - Add unit test coverage in `backend/tests/test_wiki_backend.py` asserting: (a) non-search retry uses `fallback_system_prompt`, (b) grounded non-JSON prose triggers fallback to JSON-mode and succeeds, and (c) 401/429 errors fail fast without a misleading retry.
+- [x] **Handle inline-formatted custom callout titles cleanly (`frontend/src/lib/markdownPreprocess.ts`, `frontend/src/lib/__tests__/markdownPreprocess.test.ts`):**
+  - In `remarkObsidianCallouts`, when `parsed.restText === ""` and the first text node did not end with `\n`, consume any following sibling inline nodes on line 1 up to the first `\n` or `break` node into the callout title (extracting their plain text) so titles like ``> [!librarian] About `React` `` don't leak `` `React` `` into the callout body.
+  - Add a unit test in `markdownPreprocess.test.ts` covering a custom callout title containing inline formatting followed by body text.
+- [x] Run backend `pytest -v`, `npm --prefix frontend run test`, and `npm --prefix frontend run build` with zero errors, and check off 20.5 in `IMPROVEMENT_PLAN.md`.
+
 ### Future Polish Backlog
 - [ ] **Iterative Journal Design Improvements:** Ongoing visual refinement of all 5 journal styles (material realism, mobile touch ergonomics, animation polish, contrast tuning, and potential future themes) as daily usage highlights improvements.

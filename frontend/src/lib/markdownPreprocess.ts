@@ -318,3 +318,181 @@ export function remarkDefinitionLists() {
     visitContainer(tree);
   };
 }
+
+export type CalloutKind = "librarian" | "warning" | "note" | "tip" | "info";
+
+export const DEFAULT_CALLOUT_TITLES: Record<CalloutKind, string> = {
+  librarian: "Librarian Annotation",
+  warning: "Warning",
+  note: "Note",
+  tip: "Tip",
+  info: "Info",
+};
+
+const CALLOUT_KINDS = new Set<string>(Object.keys(DEFAULT_CALLOUT_TITLES));
+
+export function isCalloutKind(value: unknown): value is CalloutKind {
+  return typeof value === "string" && CALLOUT_KINDS.has(value);
+}
+
+export interface ParsedCalloutMarker {
+  kind: CalloutKind;
+  title: string;
+  restText: string;
+}
+
+const CALLOUT_MARKER_RE =
+  /^\[!(librarian|warning|note|tip|info)\][+-]?(?:[ \t]+([^\n]*))?(?:\n([\s\S]*))?$/i;
+
+/**
+ * Pure parser for Obsidian-style callout markers at the start of a blockquote's
+ * first text node (e.g., `[!librarian] Librarian Annotation\n...`, `[!warning] Contradiction`).
+ * Returns `null` for regular blockquotes or unrecognized callout types.
+ */
+export function parseCalloutMarker(rawText: string): ParsedCalloutMarker | null {
+  const normalized = rawText.replace(/\r\n/g, "\n");
+  const match = normalized.match(CALLOUT_MARKER_RE);
+  if (!match) return null;
+
+  const kind = match[1].toLowerCase() as CalloutKind;
+  const customTitle = (match[2] ?? "").trim();
+  const restText = match[3] ?? "";
+
+  return {
+    kind,
+    title: customTitle || DEFAULT_CALLOUT_TITLES[kind],
+    restText,
+  };
+}
+
+const CALLOUT_PREFIX_RE =
+  /^\[!(librarian|warning|note|tip|info)\][+-]?[ \t]*/i;
+
+function extractMdastPlainText(node: MdastNode): string {
+  if (typeof node.value === "string") return node.value;
+  if (Array.isArray(node.children)) {
+    return node.children.map(extractMdastPlainText).join("");
+  }
+  return "";
+}
+
+/**
+ * Remark MDAST plugin that detects Obsidian-style callouts (`> [!librarian]`,
+ * `> [!warning]`, `> [!note]`, `> [!tip]`, `> [!info]`) on `blockquote` nodes,
+ * strips the marker line cleanly, and annotates `hProperties` (`data-callout`,
+ * `data-callout-title`) without using `rehype-raw` or `dangerouslySetInnerHTML`.
+ */
+export function remarkObsidianCallouts() {
+  return (tree: MdastNode) => {
+    const visit = (node: MdastNode) => {
+      if (
+        node.type === "blockquote" &&
+        Array.isArray(node.children) &&
+        node.children.length > 0
+      ) {
+        const firstChild = node.children[0];
+        if (
+          firstChild.type === "paragraph" &&
+          Array.isArray(firstChild.children) &&
+          firstChild.children.length > 0
+        ) {
+          const firstInline = firstChild.children[0];
+          if (
+            firstInline.type === "text" &&
+            typeof firstInline.value === "string"
+          ) {
+            const normalizedFirst = firstInline.value.replace(/\r\n/g, "\n");
+            const parsed = parseCalloutMarker(normalizedFirst);
+            if (parsed) {
+              const markerEndedLine = normalizedFirst.includes("\n");
+              let resolvedTitle = parsed.title;
+              const nextInlineChildren = [...firstChild.children];
+
+              if (parsed.restText.length > 0) {
+                nextInlineChildren[0] = {
+                  ...firstInline,
+                  value: parsed.restText,
+                };
+              } else if (!markerEndedLine) {
+                // Consume any inline-formatted siblings on line 1 (e.g. ``> [!librarian] About `React` ``)
+                // up to the first newline or hard break so they stay in the title instead of leaking into the body.
+                const rawTitlePrefix = normalizedFirst.replace(
+                  CALLOUT_PREFIX_RE,
+                  ""
+                );
+                const titleParts: string[] = [rawTitlePrefix];
+                nextInlineChildren.shift();
+
+                while (nextInlineChildren.length > 0) {
+                  const cur = nextInlineChildren[0];
+                  if (cur.type === "break") {
+                    nextInlineChildren.shift();
+                    break;
+                  }
+                  if (cur.type === "text" && typeof cur.value === "string") {
+                    const normCur = cur.value.replace(/\r\n/g, "\n");
+                    const nlIdx = normCur.indexOf("\n");
+                    if (nlIdx !== -1) {
+                      titleParts.push(normCur.slice(0, nlIdx));
+                      const afterNl = normCur.slice(nlIdx + 1);
+                      if (afterNl.length > 0) {
+                        nextInlineChildren[0] = { ...cur, value: afterNl };
+                      } else {
+                        nextInlineChildren.shift();
+                      }
+                      break;
+                    }
+                    titleParts.push(normCur);
+                    nextInlineChildren.shift();
+                    continue;
+                  }
+                  titleParts.push(extractMdastPlainText(cur));
+                  nextInlineChildren.shift();
+                }
+
+                resolvedTitle =
+                  titleParts.join("").trim() ||
+                  DEFAULT_CALLOUT_TITLES[parsed.kind];
+              } else {
+                nextInlineChildren.shift();
+                if (nextInlineChildren[0]?.type === "break") {
+                  nextInlineChildren.shift();
+                }
+              }
+
+              const existingHProps =
+                node.data &&
+                typeof node.data.hProperties === "object" &&
+                node.data.hProperties !== null
+                  ? (node.data.hProperties as Record<string, unknown>)
+                  : {};
+
+              node.data = {
+                ...(node.data ?? {}),
+                hProperties: {
+                  ...existingHProps,
+                  "data-callout": parsed.kind,
+                  "data-callout-title": resolvedTitle,
+                },
+              };
+
+              if (nextInlineChildren.length > 0) {
+                firstChild.children = nextInlineChildren;
+              } else {
+                node.children = node.children.slice(1);
+              }
+            }
+          }
+        }
+      }
+
+      if (Array.isArray(node.children)) {
+        for (const child of node.children) {
+          visit(child);
+        }
+      }
+    };
+
+    visit(tree);
+  };
+}
