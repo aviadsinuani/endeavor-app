@@ -10,6 +10,7 @@ Audit the existing pages inside `wiki/` for structural drift, broken links, orph
 4. **Contradictions:** Spot conflicting facts, dates, or statuses across pages and flag them with `> [!warning] Contradiction` callouts rather than silently discarding either statement.
 5. **Frontmatter hygiene:** Ensure every content page has valid YAML frontmatter with `type:` (matching a built-in archetype or `wiki/vault.json`), `tags:`, `aliases:`, `sources:`, and `updated:`.
 6. **Index sync:** Verify `wiki/index.md` lists every content page in `wiki/` and contains no dead links.
+7. **Librarian Annotation hygiene:** Ensure any Librarian-added external background context or web citations stay clearly separated inside `> [!librarian] Librarian Annotation` callouts rather than mixed unattributed into user-sourced `[[YYYY-MM-DD]]` claims, and flag or remove any fabricated URLs or inappropriate external lookups about private individuals.
 
 ## Output
 - Apply safe, conservative fixes directly (missing frontmatter fields, `wiki/index.md` sync, obvious typo links).
