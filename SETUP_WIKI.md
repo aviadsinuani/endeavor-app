@@ -27,17 +27,21 @@ Your vault is **100% Obsidian-compatible** (standard Markdown + YAML frontmatter
 In your **`endeavor-wiki`** repository on GitHub, open **Settings -> Secrets and variables -> Actions** and add:
 
 ### Required AI Secret
-- **`AI_API_KEY`** — Your API key from any [LiteLLM-supported provider](https://docs.litellm.ai/docs/providers) (Gemini, OpenAI, Anthropic, OpenRouter, etc.).
-  - *(Alternatively, set a provider-native secret such as `GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `OPENROUTER_API_KEY`.)*
+- **`AI_API_KEY`** — Your API key from any [LiteLLM-supported provider](https://docs.litellm.ai/docs/providers) (Gemini, OpenAI, Anthropic, OpenRouter, Groq, etc.).
+  - *(Alternatively, set provider-specific secrets such as `GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, or `GROQ_API_KEY` — also used automatically during cross-provider model failover.)*
 
 ### Optional AI Variables (Repository Variables or Secrets)
-- **`AI_MODEL`** — Defaults to `gemini/gemini-2.5-flash`. Examples:
-  - `gemini/gemini-3.5-flash-lite` (Free-tier Gemini Flash-Lite — works seamlessly with `--mode enrich`!)
-  - `gemini/gemini-2.5-flash` (Google Gemini)
+- **`AI_MODEL`** — Defaults to `gemini/gemini-3.5-flash-lite` (free-tier Gemini Flash-Lite; note that older `gemini/gemini-2.5-flash` IDs are retired for new Google AI Studio projects). Examples:
+  - `gemini/gemini-3.5-flash-lite` (Default — Google Gemini free tier, works seamlessly with `--mode enrich`)
+  - `groq/llama-3.3-70b-versatile` (Groq — fast free tier with `GROQ_API_KEY`)
   - `openai/gpt-4o-mini` (OpenAI)
   - `anthropic/claude-sonnet-4-20250514` (Anthropic)
   - `openrouter/google/gemini-2.5-flash` (OpenRouter)
-- **`AI_API_BASE`** — Only needed for custom or self-hosted OpenAI-compatible endpoints.
+- **`AI_FALLBACK_MODELS`** — Optional comma-separated ordered list of failover LiteLLM model IDs tried automatically if the primary model hits `429` (rate limit), `404` (retired/unavailable model), or exhausts transient retries (`502`/`503`/`504`/timeout). Supports both same-provider and cross-provider failovers:
+  - Same-provider example: `gemini/gemini-3.1-flash-lite,gemini/gemini-2.5-flash-lite`
+  - Cross-provider example: `groq/llama-3.3-70b-versatile,openrouter/google/gemini-2.5-flash` *(add `GROQ_API_KEY` / `OPENROUTER_API_KEY` under **Secrets** — Endeavor automatically selects each provider's matching key during failover).*
+- **`AI_MAX_RETRIES`** — Optional integer (default `3`; set `0` to disable retries). On transient `502`/`503`/`504`/timeout errors, the Librarian backs off exponentially (`5s -> 15s -> 30s`) before failing over to `AI_FALLBACK_MODELS`. Auth errors (`401`/`403`) fail fast without retrying.
+- **`AI_API_BASE`** — Only needed for custom or self-hosted OpenAI-compatible endpoints (forwarded only to same-provider candidates).
 - **`ENABLE_WEB_ENRICH`** *(recommended for free models, `$0` / no credit card)* — Set this repository variable to `true` to automatically run `--mode enrich` after nightly `ingest` (or run `enrich` manually anytime from the **Actions** tab). Python runs the web search directly via `scripts/web_search.py` and sends clean excerpts to your model in strict JSON mode (no paid native Google Search tool required):
   - **Zero-setup free mode (default):** Leave `TAVILY_API_KEY` blank. Python automatically retrieves live web snippets with keyless `ddgs` + `en.wikipedia.org` / `he.wikipedia.org` REST summaries.
   - **Optional Tavily Free Tier (richer paragraph excerpts, no credit card):** Create a free account at [tavily.com](https://tavily.com) (`1,000` free credits/month) and add **`TAVILY_API_KEY`** under **Secrets**.

@@ -2,19 +2,22 @@
 """Provider-agnostic BYOK AI Librarian for Endeavor Obsidian-compatible Wiki Vaults.
 
 Uses litellm + pydantic + python-frontmatter so any user can plug in Gemini, OpenAI,
-Anthropic, OpenRouter, or a custom OpenAI-compatible endpoint via environment variables:
-  - AI_MODEL          (default: gemini/gemini-2.5-flash; e.g. gemini/gemini-3.5-flash-lite)
-  - AI_API_KEY        (falls back to GEMINI_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY / OPENROUTER_API_KEY)
-  - AI_API_BASE       (optional custom endpoint base URL)
-  - ENABLE_WEB_SEARCH (optional: 'true'/'1'/'yes' for native provider search during ingest; default: false)
-  - TAVILY_API_KEY    (optional: free-tier Tavily key for --mode enrich; falls back to keyless ddgs + Wikipedia)
+Anthropic, OpenRouter, Groq, or a custom OpenAI-compatible endpoint via environment variables:
+  - AI_MODEL           (default: gemini/gemini-3.5-flash-lite)
+  - AI_FALLBACK_MODELS (optional comma-separated ordered failover model IDs)
+  - AI_MAX_RETRIES     (optional transient retry count on 502/503/504/timeout; default: 3)
+  - AI_API_KEY         (falls back to GEMINI_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY / OPENROUTER_API_KEY / GROQ_API_KEY)
+  - AI_API_BASE        (optional custom endpoint base URL)
+  - ENABLE_WEB_SEARCH  (optional: 'true'/'1'/'yes' for native provider search during ingest; default: false)
+  - TAVILY_API_KEY     (optional: free-tier Tavily key for --mode enrich; falls back to keyless ddgs + Wikipedia)
   - WEB_SEARCH_BACKEND (optional: auto | tavily | ddgs | wikipedia; default: auto)
-  - ENRICH_MAX_PAGES  (optional: max public pages enriched per --mode enrich run; default: 5)
+  - ENRICH_MAX_PAGES   (optional: max public pages enriched per --mode enrich run; default: 5)
 """
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from datetime import date as date_type, datetime, timezone
 import importlib.util
 import json
@@ -23,7 +26,8 @@ from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
-from typing import Any, Callable, Literal, Optional
+import time
+from typing import Any, Callable, Literal, Optional, TypeVar
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
@@ -32,11 +36,32 @@ try:
 except ImportError:  # pragma: no cover - optional when unit-testing helpers outside vault venv
     fm_lib = None
 
-DEFAULT_AI_MODEL = "gemini/gemini-2.5-flash"
+DEFAULT_AI_MODEL = "gemini/gemini-3.5-flash-lite"
+DEFAULT_AI_MAX_RETRIES = 3
+DEFAULT_RETRY_BACKOFF_SECONDS: tuple[int, ...] = (5, 15, 30)
 DEFAULT_MAX_CONTEXT_CHARS = 120_000
 DEFAULT_ENRICH_MAX_PAGES = 5
 DEFAULT_LLM_TIMEOUT_SECONDS = 90
 STATE_REL_PATH = Path("wiki") / ".state.json"
+
+_sleep = time.sleep
+_T = TypeVar("_T")
+
+_PROVIDER_KEY_ENV_MAP: dict[str, str] = {
+    "gemini": "GEMINI_API_KEY",
+    "google": "GEMINI_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "groq": "GROQ_API_KEY",
+}
+_ALL_PROVIDER_KEY_ENVS: tuple[str, ...] = (
+    "GEMINI_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GROQ_API_KEY",
+)
 
 PUBLIC_ENRICH_ARCHETYPES = frozenset(
     {"concept", "reference", "book", "decision", "theme", "project"}
@@ -544,43 +569,110 @@ def _parse_bool_env(raw: Optional[str], default: bool = False) -> bool:
     return default
 
 
-def resolve_ai_config(env: Optional[dict[str, str]] = None) -> dict[str, Any]:
-    """Resolve BYOK AI model, API key, optional custom base URL, and web search flag from environment."""
-    source = env if env is not None else os.environ
+def _extract_model_provider(model: str) -> str:
+    cleaned = model.strip().lower()
+    if "/" not in cleaned:
+        return ""
+    prefix = cleaned.split("/", 1)[0]
+    return "gemini" if prefix == "google" else prefix
+
+
+def _parse_max_retries_env(raw: Optional[str]) -> int:
+    if raw is None or not raw.strip():
+        return DEFAULT_AI_MAX_RETRIES
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return DEFAULT_AI_MAX_RETRIES
+    return val if val >= 0 else DEFAULT_AI_MAX_RETRIES
+
+
+def _parse_fallback_models_env(raw: Optional[str], primary_model: str) -> list[str]:
+    if not raw:
+        return []
+    seen: set[str] = {primary_model.strip().lower()}
+    result: list[str] = []
+    for part in raw.split(","):
+        candidate = part.strip()
+        if not candidate:
+            continue
+        key = candidate.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(candidate)
+    return result
+
+
+def resolve_api_key_for_model(
+    model: str,
+    env: Mapping[str, str],
+    *,
+    is_primary: bool = True,
+    explicit_api_key: Optional[str] = None,
+) -> Optional[str]:
+    """Resolve the API key for a primary or failover model across supported providers."""
+    exp = (
+        explicit_api_key.strip()
+        if isinstance(explicit_api_key, str)
+        else (env.get("AI_API_KEY") or "").strip()
+    ) or None
+
+    provider = _extract_model_provider(model)
+    provider_env = _PROVIDER_KEY_ENV_MAP.get(provider)
+    provider_key = (env.get(provider_env) or "").strip() or None if provider_env else None
+
+    if is_primary:
+        if exp:
+            return exp
+        if provider_key:
+            return provider_key
+        for env_name in _ALL_PROVIDER_KEY_ENVS:
+            candidate = (env.get(env_name) or "").strip()
+            if candidate:
+                return candidate
+        return None
+
+    # Cross-provider fallback: prefer the fallback model's matching provider key first,
+    # falling back to explicit AI_API_KEY when no dedicated provider key is set.
+    if provider_key:
+        return provider_key
+    return exp
+
+
+def resolve_ai_config(env: Optional[Mapping[str, str]] = None) -> dict[str, Any]:
+    """Resolve BYOK AI model, API keys, failover list, retry budget, base URL, and web search flag."""
+    source: Mapping[str, str] = env if env is not None else os.environ
     model = (source.get("AI_MODEL") or DEFAULT_AI_MODEL).strip() or DEFAULT_AI_MODEL
+    primary_provider = _extract_model_provider(model)
     api_base = (source.get("AI_API_BASE") or "").strip() or None
     enable_web_search = _parse_bool_env(source.get("ENABLE_WEB_SEARCH"), default=False)
+    fallback_models = _parse_fallback_models_env(source.get("AI_FALLBACK_MODELS"), model)
+    max_retries = _parse_max_retries_env(source.get("AI_MAX_RETRIES"))
 
-    api_key = (source.get("AI_API_KEY") or "").strip() or None
-    if not api_key:
-        lower_model = model.lower()
-        ordered_fallbacks: list[str] = []
-        if lower_model.startswith(("gemini/", "google/")):
-            ordered_fallbacks.append("GEMINI_API_KEY")
-        elif lower_model.startswith("openai/"):
-            ordered_fallbacks.append("OPENAI_API_KEY")
-        elif lower_model.startswith("anthropic/"):
-            ordered_fallbacks.append("ANTHROPIC_API_KEY")
-        elif lower_model.startswith("openrouter/"):
-            ordered_fallbacks.append("OPENROUTER_API_KEY")
+    explicit_api_key = (source.get("AI_API_KEY") or "").strip() or None
+    api_key = resolve_api_key_for_model(
+        model,
+        source,
+        is_primary=True,
+        explicit_api_key=explicit_api_key,
+    )
 
-        for fallback_name in (
-            *ordered_fallbacks,
-            "GEMINI_API_KEY",
-            "OPENAI_API_KEY",
-            "ANTHROPIC_API_KEY",
-            "OPENROUTER_API_KEY",
-        ):
-            candidate = (source.get(fallback_name) or "").strip()
-            if candidate:
-                api_key = candidate
-                break
+    provider_keys: dict[str, str] = {}
+    for key_name in ("AI_API_KEY", *_ALL_PROVIDER_KEY_ENVS):
+        val = (source.get(key_name) or "").strip()
+        if val:
+            provider_keys[key_name] = val
 
     return {
         "model": model,
         "api_key": api_key,
         "api_base": api_base,
         "enable_web_search": enable_web_search,
+        "fallback_models": fallback_models,
+        "max_retries": max_retries,
+        "primary_provider": primary_provider,
+        "provider_keys": provider_keys,
     }
 
 
@@ -907,9 +999,184 @@ def _is_unsafe_path_error(exc: Exception) -> bool:
     return False
 
 
-def _is_non_retryable_provider_error(exc: Exception) -> bool:
+def _get_status_code(exc: Exception) -> Optional[int]:
     status_code = getattr(exc, "status_code", None)
-    return isinstance(status_code, int) and status_code in (401, 403, 429)
+    return (
+        status_code
+        if isinstance(status_code, int) and not isinstance(status_code, bool)
+        else None
+    )
+
+
+def _is_hard_fail_error(exc: Exception, *, allow_validation_recovery: bool = False) -> bool:
+    if _is_unsafe_path_error(exc):
+        return True
+    if not allow_validation_recovery and isinstance(exc, ValidationError):
+        return True
+    status_code = _get_status_code(exc)
+    if status_code in (401, 403):
+        return True
+    if type(exc).__name__ in ("AuthenticationError", "PermissionDeniedError"):
+        return True
+    return False
+
+
+def _is_immediate_failover_error(exc: Exception) -> bool:
+    status_code = _get_status_code(exc)
+    if status_code in (429, 404):
+        return True
+    if type(exc).__name__ in ("RateLimitError", "NotFoundError"):
+        return True
+    return False
+
+
+def _is_transient_retryable_error(exc: Exception) -> bool:
+    status_code = _get_status_code(exc)
+    if status_code in (502, 503, 504):
+        return True
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    if type(exc).__name__ in (
+        "ServiceUnavailableError",
+        "BadGatewayError",
+        "Timeout",
+        "APIConnectionError",
+    ):
+        return True
+    return False
+
+
+def _backoff_delay(attempt_index: int) -> int:
+    return DEFAULT_RETRY_BACKOFF_SECONDS[
+        min(attempt_index, len(DEFAULT_RETRY_BACKOFF_SECONDS) - 1)
+    ]
+
+
+def _resolve_candidate_credentials(
+    candidate_model: str,
+    *,
+    is_primary: bool,
+    resolved: dict[str, Any],
+) -> tuple[Optional[str], Optional[str]]:
+    if is_primary:
+        return resolved.get("api_key"), resolved.get("api_base")
+
+    primary_provider = resolved.get("primary_provider") or _extract_model_provider(
+        str(resolved.get("model") or "")
+    )
+    candidate_provider = _extract_model_provider(candidate_model)
+    same_provider = bool(candidate_provider and candidate_provider == primary_provider)
+
+    raw_provider_keys = resolved.get("provider_keys")
+    has_provider_keys = isinstance(raw_provider_keys, Mapping)
+    provider_keys: Mapping[str, str] = raw_provider_keys if has_provider_keys else {}
+
+    if same_provider:
+        key = resolve_api_key_for_model(
+            candidate_model,
+            provider_keys,
+            is_primary=False,
+            explicit_api_key=resolved.get("api_key"),
+        )
+        return key or resolved.get("api_key"), resolved.get("api_base")
+
+    fallback_explicit = (
+        provider_keys.get("AI_API_KEY")
+        if has_provider_keys
+        else resolved.get("api_key")
+    )
+    key = resolve_api_key_for_model(
+        candidate_model,
+        provider_keys,
+        is_primary=False,
+        explicit_api_key=fallback_explicit,
+    )
+    # Only forward a primary custom AI_API_BASE to same-provider candidates
+    return key, None
+
+
+def _run_with_transient_retry(
+    model_name: str,
+    max_retries: int,
+    invoke: Callable[[], _T],
+) -> _T:
+    """Retry transient provider/network errors with exponential backoff (5s -> 15s -> 30s)."""
+    for attempt in range(max_retries + 1):
+        try:
+            return invoke()
+        except Exception as exc:
+            if _is_transient_retryable_error(exc) and attempt < max_retries:
+                wait_sec = _backoff_delay(attempt)
+                print(
+                    f"Warning: Transient error on model '{model_name}' ({exc}); "
+                    f"retrying attempt {attempt + 1}/{max_retries} in {wait_sec}s.",
+                    file=sys.stderr,
+                )
+                _sleep(wait_sec)
+                continue
+            raise
+    raise RuntimeError(f"Exhausted retries for model '{model_name}'.")
+
+
+def _run_with_retry_and_failover(
+    resolved: dict[str, Any],
+    run_for_model: Callable[[str, Optional[str], Optional[str], int], _T],
+) -> _T:
+    """Execute an LLM step across `[primary, *fallback_models]` with transient backoff & ordered failover."""
+    primary_model = str(resolved["model"])
+    raw_fallbacks = resolved.get("fallback_models") or []
+    fallback_models = [
+        m.strip() for m in raw_fallbacks if isinstance(m, str) and m.strip()
+    ]
+    candidates = [primary_model, *fallback_models]
+
+    raw_retries = resolved.get("max_retries", DEFAULT_AI_MAX_RETRIES)
+    max_retries = (
+        raw_retries
+        if isinstance(raw_retries, int) and not isinstance(raw_retries, bool) and raw_retries >= 0
+        else DEFAULT_AI_MAX_RETRIES
+    )
+
+    last_exc: Optional[Exception] = None
+    for idx, candidate_model in enumerate(candidates):
+        is_primary = idx == 0
+        api_key, api_base = _resolve_candidate_credentials(
+            candidate_model, is_primary=is_primary, resolved=resolved
+        )
+        if not api_key and not api_base:
+            if is_primary:
+                raise RuntimeError(
+                    "No AI API key configured. Set AI_API_KEY (or GEMINI_API_KEY / OPENAI_API_KEY / "
+                    "ANTHROPIC_API_KEY / OPENROUTER_API_KEY / GROQ_API_KEY) in your environment or GitHub Secrets."
+                )
+            print(
+                f"Warning: Skipping fallback model '{candidate_model}' (no API key or API base configured).",
+                file=sys.stderr,
+            )
+            continue
+
+        try:
+            return run_for_model(candidate_model, api_key, api_base, max_retries)
+        except Exception as exc:
+            last_exc = exc
+            if _is_hard_fail_error(exc):
+                raise
+            has_next = idx + 1 < len(candidates)
+            if has_next and (
+                _is_immediate_failover_error(exc) or _is_transient_retryable_error(exc)
+            ):
+                next_model = candidates[idx + 1]
+                print(
+                    f"Warning: Model '{candidate_model}' failed ({exc}); "
+                    f"failing over to '{next_model}'.",
+                    file=sys.stderr,
+                )
+                continue
+            raise
+
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("No eligible AI model candidates could be invoked.")
 
 
 def _extract_and_parse_response(response: Any) -> WikiCompileOutput:
@@ -926,68 +1193,83 @@ def call_llm(
     cfg: Optional[dict[str, Any]] = None,
     fallback_system_prompt: Optional[str] = None,
 ) -> WikiCompileOutput:
-    """Invoke the configured BYOK model through litellm (with optional web search grounding)."""
+    """Invoke the configured BYOK model through litellm (with retries, failover & optional grounding)."""
     import litellm  # type: ignore[import-untyped]
 
     resolved = cfg if cfg is not None else resolve_ai_config()
-    if not resolved["api_key"] and not resolved["api_base"]:
-        raise RuntimeError(
-            "No AI API key configured. Set AI_API_KEY (or GEMINI_API_KEY / OPENAI_API_KEY / "
-            "ANTHROPIC_API_KEY / OPENROUTER_API_KEY) in your environment or GitHub Secrets."
+    enable_web_search = bool(resolved.get("enable_web_search"))
+
+    def _run_candidate(
+        model_name: str,
+        api_key: Optional[str],
+        api_base: Optional[str],
+        max_retries: int,
+    ) -> WikiCompileOutput:
+        base_kwargs: dict[str, Any] = {
+            "model": model_name,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0.2,
+            "timeout": DEFAULT_LLM_TIMEOUT_SECONDS,
+            "drop_params": True,
+        }
+        if api_key:
+            base_kwargs["api_key"] = api_key
+        if api_base:
+            base_kwargs["api_base"] = api_base
+
+        if enable_web_search:
+            search_kwargs = dict(base_kwargs)
+            lower_model = model_name.lower()
+            if lower_model.startswith(("gemini/", "google/")):
+                # Gemini rejects combining response_format=json_object with googleSearch tools;
+                # rely on the JSON system prompt + _repair_llm_json() / parse_llm_output().
+                search_kwargs["tools"] = [{"googleSearch": {}}]
+            else:
+                search_kwargs["web_search_options"] = {"search_context_size": "medium"}
+                search_kwargs["response_format"] = {"type": "json_object"}
+
+            try:
+                return _run_with_transient_retry(
+                    model_name,
+                    max_retries,
+                    lambda: _extract_and_parse_response(litellm.completion(**search_kwargs)),
+                )
+            except Exception as exc:
+                if (
+                    _is_hard_fail_error(exc, allow_validation_recovery=True)
+                    or _is_immediate_failover_error(exc)
+                    or _is_transient_retryable_error(exc)
+                ):
+                    raise
+                print(
+                    f"Warning: Web search grounding failed for model '{model_name}' ({exc}); "
+                    "retrying once without web search.",
+                    file=sys.stderr,
+                )
+                fallback_kwargs = dict(base_kwargs)
+                fallback_kwargs["messages"] = [
+                    {"role": "system", "content": fallback_system_prompt or system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ]
+                fallback_kwargs["response_format"] = {"type": "json_object"}
+                return _run_with_transient_retry(
+                    model_name,
+                    max_retries,
+                    lambda: _extract_and_parse_response(litellm.completion(**fallback_kwargs)),
+                )
+
+        standard_kwargs = dict(base_kwargs)
+        standard_kwargs["response_format"] = {"type": "json_object"}
+        return _run_with_transient_retry(
+            model_name,
+            max_retries,
+            lambda: _extract_and_parse_response(litellm.completion(**standard_kwargs)),
         )
 
-    model_name = str(resolved["model"])
-    base_kwargs: dict[str, Any] = {
-        "model": model_name,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        "temperature": 0.2,
-        "timeout": DEFAULT_LLM_TIMEOUT_SECONDS,
-        "drop_params": True,
-    }
-    if resolved["api_key"]:
-        base_kwargs["api_key"] = resolved["api_key"]
-    if resolved["api_base"]:
-        base_kwargs["api_base"] = resolved["api_base"]
-
-    enable_web_search = bool(resolved.get("enable_web_search"))
-    if enable_web_search:
-        search_kwargs = dict(base_kwargs)
-        lower_model = model_name.lower()
-        if lower_model.startswith(("gemini/", "google/")):
-            # Gemini rejects combining response_format=json_object with googleSearch tools;
-            # rely on the JSON system prompt + _repair_llm_json() / parse_llm_output().
-            search_kwargs["tools"] = [{"googleSearch": {}}]
-        else:
-            search_kwargs["web_search_options"] = {"search_context_size": "medium"}
-            search_kwargs["response_format"] = {"type": "json_object"}
-
-        try:
-            response = litellm.completion(**search_kwargs)
-            return _extract_and_parse_response(response)
-        except Exception as exc:
-            if _is_unsafe_path_error(exc) or _is_non_retryable_provider_error(exc):
-                raise
-            print(
-                f"Warning: Web search grounding failed for model '{model_name}' ({exc}); "
-                "retrying once without web search.",
-                file=sys.stderr,
-            )
-            fallback_kwargs = dict(base_kwargs)
-            fallback_kwargs["messages"] = [
-                {"role": "system", "content": fallback_system_prompt or system_prompt},
-                {"role": "user", "content": user_prompt},
-            ]
-            fallback_kwargs["response_format"] = {"type": "json_object"}
-            response = litellm.completion(**fallback_kwargs)
-            return _extract_and_parse_response(response)
-
-    standard_kwargs = dict(base_kwargs)
-    standard_kwargs["response_format"] = {"type": "json_object"}
-    response = litellm.completion(**standard_kwargs)
-    return _extract_and_parse_response(response)
+    return _run_with_retry_and_failover(resolved, _run_candidate)
 
 
 def validate_vault_json_content(content: str) -> None:
@@ -1092,37 +1374,43 @@ def _call_llm_json(
     *,
     cfg: Optional[dict[str, Any]] = None,
 ) -> str:
-    """Invoke BYOK model in strict tool-free JSON mode (works cleanly on gemini-3.5-flash-lite)."""
+    """Invoke BYOK model in strict tool-free JSON mode (with transient retries & ordered failover)."""
     import litellm  # type: ignore[import-untyped]
 
     resolved = cfg if cfg is not None else resolve_ai_config()
-    if not resolved["api_key"] and not resolved["api_base"]:
-        raise RuntimeError(
-            "No AI API key configured. Set AI_API_KEY (or GEMINI_API_KEY / OPENAI_API_KEY / "
-            "ANTHROPIC_API_KEY / OPENROUTER_API_KEY) in your environment or GitHub Secrets."
-        )
 
-    kwargs: dict[str, Any] = {
-        "model": str(resolved["model"]),
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        "temperature": 0.2,
-        "timeout": DEFAULT_LLM_TIMEOUT_SECONDS,
-        "drop_params": True,
-        "response_format": {"type": "json_object"},
-    }
-    if resolved["api_key"]:
-        kwargs["api_key"] = resolved["api_key"]
-    if resolved["api_base"]:
-        kwargs["api_base"] = resolved["api_base"]
+    def _run_candidate(
+        model_name: str,
+        api_key: Optional[str],
+        api_base: Optional[str],
+        max_retries: int,
+    ) -> str:
+        kwargs: dict[str, Any] = {
+            "model": model_name,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0.2,
+            "timeout": DEFAULT_LLM_TIMEOUT_SECONDS,
+            "drop_params": True,
+            "response_format": {"type": "json_object"},
+        }
+        if api_key:
+            kwargs["api_key"] = api_key
+        if api_base:
+            kwargs["api_base"] = api_base
 
-    response = litellm.completion(**kwargs)
-    raw_content = response.choices[0].message.content
-    if not raw_content:
-        raise RuntimeError("LLM returned an empty response.")
-    return str(raw_content)
+        def _invoke() -> str:
+            response = litellm.completion(**kwargs)
+            raw_content = response.choices[0].message.content
+            if not raw_content:
+                raise RuntimeError("LLM returned an empty response.")
+            return str(raw_content)
+
+        return _run_with_transient_retry(model_name, max_retries, _invoke)
+
+    return _run_with_retry_and_failover(resolved, _run_candidate)
 
 
 def _parse_query_plan(raw_response: str) -> EnrichQueryPlan:
@@ -1430,12 +1718,15 @@ def run_enrich_mode(
             if updated is not None:
                 updates.append(updated)
         except Exception as exc:
-            status_code = getattr(exc, "status_code", None)
-            if _is_unsafe_path_error(exc) or (
-                isinstance(status_code, int) and status_code in (401, 403)
+            status_code = _get_status_code(exc)
+            exc_name = type(exc).__name__
+            if (
+                _is_unsafe_path_error(exc)
+                or status_code in (401, 403)
+                or exc_name in ("AuthenticationError", "PermissionDeniedError")
             ):
                 raise
-            if status_code == 429:
+            if status_code == 429 or exc_name == "RateLimitError":
                 if updates:
                     print(
                         f"Warning: Rate limited (429) on '{rel_path}'; "

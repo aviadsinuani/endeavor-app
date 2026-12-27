@@ -454,9 +454,11 @@ def test_compile_wiki_ai_config_resolution():
     cw = _load_compile_wiki_module()
 
     default_cfg = cw.resolve_ai_config({"GEMINI_API_KEY": "gem-123"})
-    assert default_cfg["model"] == "gemini/gemini-2.5-flash"
+    assert default_cfg["model"] == "gemini/gemini-3.5-flash-lite"
     assert default_cfg["api_key"] == "gem-123"
     assert default_cfg["api_base"] is None
+    assert default_cfg["fallback_models"] == []
+    assert default_cfg["max_retries"] == 3
 
     custom_cfg = cw.resolve_ai_config(
         {
@@ -464,14 +466,33 @@ def test_compile_wiki_ai_config_resolution():
             "AI_API_KEY": "custom-key",
             "AI_API_BASE": "https://proxy.example.com/v1",
             "GEMINI_API_KEY": "gem-ignored",
+            "AI_FALLBACK_MODELS": "  openai/gpt-4o-mini , groq/llama-3.3-70b-versatile, , GROQ/llama-3.3-70b-versatile , openrouter/google/gemini-2.5-flash ",
+            "AI_MAX_RETRIES": "0",
         }
     )
-    assert custom_cfg == {
-        "model": "openai/gpt-4o-mini",
-        "api_key": "custom-key",
-        "api_base": "https://proxy.example.com/v1",
-        "enable_web_search": False,
-    }
+    assert custom_cfg["model"] == "openai/gpt-4o-mini"
+    assert custom_cfg["api_key"] == "custom-key"
+    assert custom_cfg["api_base"] == "https://proxy.example.com/v1"
+    assert custom_cfg["enable_web_search"] is False
+    assert custom_cfg["fallback_models"] == [
+        "groq/llama-3.3-70b-versatile",
+        "openrouter/google/gemini-2.5-flash",
+    ]
+    assert custom_cfg["max_retries"] == 0
+
+    # Invalid / negative AI_MAX_RETRIES cleanly falls back to 3; GROQ_API_KEY resolves for groq/ primary
+    invalid_retries_cfg = cw.resolve_ai_config(
+        {
+            "AI_MODEL": "groq/llama-3.3-70b-versatile",
+            "GROQ_API_KEY": "groq-only-key",
+            "AI_MAX_RETRIES": "not-a-number",
+        }
+    )
+    assert invalid_retries_cfg["api_key"] == "groq-only-key"
+    assert invalid_retries_cfg["max_retries"] == 3
+
+    neg_retries_cfg = cw.resolve_ai_config({"GEMINI_API_KEY": "g", "AI_MAX_RETRIES": "-2"})
+    assert neg_retries_cfg["max_retries"] == 3
 
 
 def test_compile_wiki_block_list_and_malformed_frontmatter_fail_closed():
@@ -1353,3 +1374,343 @@ def test_enrich_deterministic_splicing_url_verification_and_mid_batch_429(tmp_pa
     assert written == ["wiki/topics/alpha.md", "wiki/log.md"]
     assert "> [!librarian] Alpha Background" in page_a.read_text(encoding="utf-8")
     assert "Librarian Annotations" not in page_b.read_text(encoding="utf-8")
+
+
+def test_compile_wiki_transient_backoff_retries_on_call_llm_and_json_mode(capsys):
+    cw = _load_compile_wiki_module()
+
+    class _StatusErr(RuntimeError):
+        def __init__(self, msg: str, status_code: int):
+            super().__init__(msg)
+            self.status_code = status_code
+
+    def _make_resp(content: str):
+        return types.SimpleNamespace(
+            choices=[types.SimpleNamespace(message=types.SimpleNamespace(content=content))]
+        )
+
+    valid_compile_json = json.dumps(
+        {
+            "updates": [{"path": "wiki/topics/retry.md", "content": "# Retry\n"}],
+            "log_entry": "Recovered after 503",
+        }
+    )
+
+    # 1. call_llm retries 503 twice with [5, 15] backoff and succeeds on attempt 3
+    sleeps: list[int] = []
+    attempts = 0
+
+    def _fake_503_then_ok(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise _StatusErr("503 Service Unavailable", 503)
+        return _make_resp(valid_compile_json)
+
+    cfg = cw.resolve_ai_config({"GEMINI_API_KEY": "gem-key", "AI_MAX_RETRIES": "3"})
+    with (
+        patch.object(cw, "_sleep", side_effect=sleeps.append),
+        patch.dict(sys.modules, {"litellm": types.SimpleNamespace(completion=_fake_503_then_ok)}),
+    ):
+        out = cw.call_llm("sys", "usr", cfg=cfg)
+
+    assert len(out.updates) == 1
+    assert attempts == 3
+    assert sleeps == [5, 15]
+    stderr_out = capsys.readouterr().err
+    assert "retrying attempt 1/3 in 5s" in stderr_out
+    assert "retrying attempt 2/3 in 15s" in stderr_out
+
+    # 2. _call_llm_json retries 502 and TimeoutError with [5, 15] backoff and succeeds on attempt 3
+    json_sleeps: list[int] = []
+    json_attempts = 0
+
+    def _fake_json_transient(**kwargs):
+        nonlocal json_attempts
+        json_attempts += 1
+        if json_attempts == 1:
+            raise _StatusErr("502 Bad Gateway", 502)
+        if json_attempts == 2:
+            raise TimeoutError("request timed out")
+        return _make_resp('{"queries": ["SQLite WAL"], "skip_reason": ""}')
+
+    with (
+        patch.object(cw, "_sleep", side_effect=json_sleeps.append),
+        patch.dict(sys.modules, {"litellm": types.SimpleNamespace(completion=_fake_json_transient)}),
+    ):
+        raw = cw._call_llm_json("sys", "usr", cfg=cfg)
+
+    assert '"SQLite WAL"' in raw
+    assert json_attempts == 3
+    assert json_sleeps == [5, 15]
+
+
+def test_compile_wiki_ordered_failover_and_cross_provider_keys(capsys):
+    cw = _load_compile_wiki_module()
+
+    class _StatusErr(RuntimeError):
+        def __init__(self, msg: str, status_code: int):
+            super().__init__(msg)
+            self.status_code = status_code
+
+    def _make_resp(content: str):
+        return types.SimpleNamespace(
+            choices=[types.SimpleNamespace(message=types.SimpleNamespace(content=content))]
+        )
+
+    valid_json = json.dumps(
+        {
+            "updates": [{"path": "wiki/topics/ok.md", "content": "# OK\n"}],
+            "log_entry": "Succeeded on failover",
+        }
+    )
+
+    # 1. Cross-provider failover: primary hits 429 (immediate, 0 sleep) -> groq hits 404 (immediate, 0 sleep)
+    #    -> openrouter succeeds, each with its own provider key and without leaking primary AI_API_BASE
+    cfg = cw.resolve_ai_config(
+        {
+            "AI_MODEL": "gemini/gemini-3.5-flash-lite",
+            "AI_API_KEY": "gem-primary-key",
+            "AI_API_BASE": "https://gemini-proxy.example.com",
+            "AI_FALLBACK_MODELS": "groq/llama-3.3-70b-versatile,openrouter/google/gemini-2.5-flash",
+            "GROQ_API_KEY": "groq-secret-key",
+            "OPENROUTER_API_KEY": "openrouter-secret-key",
+            "AI_MAX_RETRIES": "2",
+        }
+    )
+
+    sleeps: list[int] = []
+    calls: list[dict] = []
+
+    def _fake_cross_provider(**kwargs):
+        calls.append(kwargs)
+        model = kwargs["model"]
+        if model == "gemini/gemini-3.5-flash-lite":
+            raise _StatusErr("429 Quota exceeded", 429)
+        if model == "groq/llama-3.3-70b-versatile":
+            raise _StatusErr("404 Model not found", 404)
+        return _make_resp(valid_json)
+
+    with (
+        patch.object(cw, "_sleep", side_effect=sleeps.append),
+        patch.dict(sys.modules, {"litellm": types.SimpleNamespace(completion=_fake_cross_provider)}),
+    ):
+        out = cw.call_llm("sys", "usr", cfg=cfg)
+
+    assert len(out.updates) == 1
+    assert sleeps == []  # 429 and 404 fail over immediately with zero sleep
+    assert [c["model"] for c in calls] == [
+        "gemini/gemini-3.5-flash-lite",
+        "groq/llama-3.3-70b-versatile",
+        "openrouter/google/gemini-2.5-flash",
+    ]
+    assert calls[0]["api_key"] == "gem-primary-key"
+    assert calls[0]["api_base"] == "https://gemini-proxy.example.com"
+    assert calls[1]["api_key"] == "groq-secret-key"
+    assert "api_base" not in calls[1]
+    assert calls[2]["api_key"] == "openrouter-secret-key"
+    assert "api_base" not in calls[2]
+    stderr_out = capsys.readouterr().err
+    assert "failing over to 'groq/llama-3.3-70b-versatile'" in stderr_out
+    assert "failing over to 'openrouter/google/gemini-2.5-flash'" in stderr_out
+
+    # 2. Exhausted transient 503 retries on primary -> fails over to same-provider fallback (reusing key & base)
+    same_provider_cfg = cw.resolve_ai_config(
+        {
+            "AI_MODEL": "gemini/gemini-3.5-flash-lite",
+            "GEMINI_API_KEY": "gem-shared-key",
+            "AI_API_BASE": "https://gemini-proxy.example.com",
+            "AI_FALLBACK_MODELS": "gemini/gemini-3.1-flash-lite",
+            "AI_MAX_RETRIES": "2",
+        }
+    )
+    sleeps_503: list[int] = []
+    calls_503: list[dict] = []
+
+    def _fake_503_exhaust_then_fallback(**kwargs):
+        calls_503.append(kwargs)
+        if kwargs["model"] == "gemini/gemini-3.5-flash-lite":
+            raise _StatusErr("503 Overloaded", 503)
+        return _make_resp(valid_json)
+
+    with (
+        patch.object(cw, "_sleep", side_effect=sleeps_503.append),
+        patch.dict(
+            sys.modules,
+            {"litellm": types.SimpleNamespace(completion=_fake_503_exhaust_then_fallback)},
+        ),
+    ):
+        out2 = cw.call_llm("sys", "usr", cfg=same_provider_cfg)
+
+    assert len(out2.updates) == 1
+    assert sleeps_503 == [5, 15]
+    assert [c["model"] for c in calls_503] == [
+        "gemini/gemini-3.5-flash-lite",
+        "gemini/gemini-3.5-flash-lite",
+        "gemini/gemini-3.5-flash-lite",
+        "gemini/gemini-3.1-flash-lite",
+    ]
+    assert calls_503[-1]["api_key"] == "gem-shared-key"
+    assert calls_503[-1]["api_base"] == "https://gemini-proxy.example.com"
+
+
+def test_compile_wiki_hard_fail_fast_and_grounded_transient_retry():
+    cw = _load_compile_wiki_module()
+
+    class _StatusErr(RuntimeError):
+        def __init__(self, msg: str, status_code: int):
+            super().__init__(msg)
+            self.status_code = status_code
+
+    def _make_resp(content: str):
+        return types.SimpleNamespace(
+            choices=[types.SimpleNamespace(message=types.SimpleNamespace(content=content))]
+        )
+
+    cfg_with_fallbacks = cw.resolve_ai_config(
+        {
+            "AI_MODEL": "gemini/gemini-3.5-flash-lite",
+            "GEMINI_API_KEY": "gem-key",
+            "AI_FALLBACK_MODELS": "groq/llama-3.3-70b-versatile",
+            "GROQ_API_KEY": "groq-key",
+            "AI_MAX_RETRIES": "3",
+        }
+    )
+
+    # 1. 401 and 403 fail immediately with zero retries and zero failover
+    for code in (401, 403):
+        calls: list[dict] = []
+        sleeps: list[int] = []
+
+        def _fake_auth(**kwargs):
+            calls.append(kwargs)
+            raise _StatusErr(f"HTTP {code}", code)
+
+        with (
+            patch.object(cw, "_sleep", side_effect=sleeps.append),
+            patch.dict(sys.modules, {"litellm": types.SimpleNamespace(completion=_fake_auth)}),
+        ):
+            with pytest.raises(_StatusErr):
+                cw.call_llm("sys", "usr", cfg=cfg_with_fallbacks)
+        assert len(calls) == 1
+        assert sleeps == []
+
+    # 2. UnsafeWikiPathError and invalid Pydantic JSON fail fast with zero retries and zero failover
+    for bad_payload in (
+        '{"updates": [{"path": "../escape.md", "content": "nope"}]}',
+        "definitely not valid json at all",
+    ):
+        calls_bad: list[dict] = []
+        sleeps_bad: list[int] = []
+
+        def _fake_bad(**kwargs):
+            calls_bad.append(kwargs)
+            return _make_resp(bad_payload)
+
+        with (
+            patch.object(cw, "_sleep", side_effect=sleeps_bad.append),
+            patch.dict(sys.modules, {"litellm": types.SimpleNamespace(completion=_fake_bad)}),
+        ):
+            with pytest.raises(ValidationError):
+                cw.call_llm("sys", "usr", cfg=cfg_with_fallbacks)
+        assert len(calls_bad) == 1
+        assert sleeps_bad == []
+
+    # 3. Grounded call hitting transient 503 retries the grounded call cleanly without dropping web search
+    grounded_cfg = cw.resolve_ai_config(
+        {
+            "AI_MODEL": "gemini/gemini-3.5-flash-lite",
+            "GEMINI_API_KEY": "gem-key",
+            "ENABLE_WEB_SEARCH": "true",
+            "AI_MAX_RETRIES": "2",
+        }
+    )
+    grounded_calls: list[dict] = []
+    grounded_sleeps: list[int] = []
+    valid_json = json.dumps(
+        {
+            "updates": [{"path": "wiki/topics/grounded.md", "content": "# Grounded\n"}],
+            "log_entry": "Grounded ok",
+        }
+    )
+
+    def _fake_grounded_503(**kwargs):
+        grounded_calls.append(kwargs)
+        if len(grounded_calls) == 1:
+            raise _StatusErr("503 Service Unavailable", 503)
+        return _make_resp(valid_json)
+
+    with (
+        patch.object(cw, "_sleep", side_effect=grounded_sleeps.append),
+        patch.dict(sys.modules, {"litellm": types.SimpleNamespace(completion=_fake_grounded_503)}),
+    ):
+        res = cw.call_llm(
+            "sys-active",
+            "usr",
+            cfg=grounded_cfg,
+            fallback_system_prompt="sys-inactive",
+        )
+
+    assert len(res.updates) == 1
+    assert grounded_sleeps == [5]
+    assert len(grounded_calls) == 2
+    # Both attempts stayed grounded (no unnecessary fallback to non-search, no retry multiplication)
+    assert grounded_calls[0].get("tools") == [{"googleSearch": {}}]
+    assert grounded_calls[1].get("tools") == [{"googleSearch": {}}]
+
+
+def test_compile_wiki_skips_unconfigured_cross_provider_fallback_without_key_leak(capsys):
+    cw = _load_compile_wiki_module()
+
+    class _RateLimitErr(RuntimeError):
+        status_code = 429
+
+    class _BoolStatusErr(RuntimeError):
+        status_code = True
+
+    assert cw._get_status_code(_BoolStatusErr("bool")) is None
+
+    def _make_resp(content: str):
+        return types.SimpleNamespace(
+            choices=[types.SimpleNamespace(message=types.SimpleNamespace(content=content))]
+        )
+
+    valid_json = json.dumps(
+        {
+            "updates": [{"path": "wiki/topics/safe-failover.md", "content": "# Safe\n"}],
+            "log_entry": "Succeeded on same-provider fallback after skipping unconfigured groq",
+        }
+    )
+
+    cfg = cw.resolve_ai_config(
+        {
+            "AI_MODEL": "gemini/gemini-3.5-flash-lite",
+            "GEMINI_API_KEY": "gem-only-secret",
+            "AI_FALLBACK_MODELS": "groq/llama-3.3-70b-versatile,gemini/gemini-3.1-flash-lite",
+        }
+    )
+
+    calls: list[dict] = []
+
+    def _fake_completion(**kwargs):
+        calls.append(kwargs)
+        if kwargs["model"] == "gemini/gemini-3.5-flash-lite":
+            raise _RateLimitErr("429 Quota exceeded")
+        return _make_resp(valid_json)
+
+    with (
+        patch.object(cw, "_sleep"),
+        patch.dict(sys.modules, {"litellm": types.SimpleNamespace(completion=_fake_completion)}),
+    ):
+        out = cw.call_llm("sys", "usr", cfg=cfg)
+
+    assert len(out.updates) == 1
+    # Groq must NEVER be invoked or receive GEMINI_API_KEY; failover lands cleanly on gemini-3.1-flash-lite
+    assert [c["model"] for c in calls] == [
+        "gemini/gemini-3.5-flash-lite",
+        "gemini/gemini-3.1-flash-lite",
+    ]
+    assert calls[0]["api_key"] == "gem-only-secret"
+    assert calls[1]["api_key"] == "gem-only-secret"
+    stderr_out = capsys.readouterr().err
+    assert "Skipping fallback model 'groq/llama-3.3-70b-versatile'" in stderr_out
