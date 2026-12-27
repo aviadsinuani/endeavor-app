@@ -1106,5 +1106,119 @@ Goal: Strip remaining dead code, reduce bundle bloat, and replace hand-rolled ut
   - Add a unit test in `markdownPreprocess.test.ts` covering a custom callout title containing inline formatting followed by body text.
 - [x] Run backend `pytest -v`, `npm --prefix frontend run test`, and `npm --prefix frontend run build` with zero errors, and check off 20.5 in `IMPROVEMENT_PLAN.md`.
 
+---
+
+## Phase 21: Free Python-Side Web Search & Substantive Librarian Annotations (`--mode enrich`)
+
+> **Goal:** Give any free BYOK model (including `gemini/gemini-3.5-flash-lite`) real, \$0 / no-credit-card web access from Python inside GitHub Actions—bypassing paid native Google Search Grounding—and generate genuinely meaningful `> [!librarian]` prose annotations tailored to each document (not bare link dumps).
+
+### 21.1 Free Python Web Search Client (`wiki-vault-template/scripts/web_search.py`, `scripts/requirements.txt`)
+- [x] **Implement a clean, zero-credit-card search module (`wiki-vault-template/scripts/web_search.py`):**
+  - Support `WEB_SEARCH_BACKEND` (`auto` | `tavily` | `ddgs` | `wikipedia`, default `auto`):
+    1. **Tavily Free Tier** (`1,000` free credits/month, no credit card) when `TAVILY_API_KEY` is set — calls `https://api.tavily.com/search` (`search_depth="basic"`, `max_results=4`) returning clean titles, URLs, and full paragraph excerpts.
+    2. **Free Keyless Fallback (`ddgs` + Wikipedia REST API EN/HE):** Uses `ddgs` (`pip install ddgs`) for live web snippets + `en.wikipedia.org` / `he.wikipedia.org` REST summary API for reliable bilingual background context with zero API keys required.
+  - Add safe timeouts, polite rate-limiting, deduplication by URL, and strict character caps per snippet so Flash-Lite context stays fast and clean.
+  - Add `ddgs` and `requests` to `wiki-vault-template/scripts/requirements.txt`.
+
+### 21.2 Dedicated `--mode enrich` Pass & `wiki/skills/enrich.md` (`compile_wiki.py`, `.github/workflows/nightly-wiki.yml`, `SETUP_WIKI.md`)
+- [x] **Create `wiki-vault-template/wiki/skills/enrich.md`:**
+  - Instruct the Librarian to write **substantive, document-specific `> [!librarian]` callout annotations** — NEVER bare link lists:
+    - Tie every annotation directly to concepts, tools, books, trade-offs, or questions mentioned in the user's document (2–5 sentences of real explanatory value, practical context, or helpful nuance).
+    - Cite only verified URLs returned by Python's web search results (inline `[Source](https://...)` links inside/under the callout — never fabricate URLs).
+    - Match the page's natural language (English, Hebrew, or bilingual).
+    - Preserve all user/journal notes completely untouched; only add or refresh clearly marked `> [!librarian]` callouts and stamp `enriched: YYYY-MM-DD` in YAML frontmatter.
+- [x] **Add `--mode enrich` (and optional post-ingest enrichment) to `wiki-vault-template/scripts/compile_wiki.py`:**
+  - **Hard Privacy Filter in Python (before any web search runs):** Only select pages whose frontmatter `type` is in public knowledge archetypes (`concept`, `reference`, `book`, `decision`, `theme`, `project`), strictly excluding `person`, `chronicle`, `hub`, `SCHEMA.md`, `index.md`, `log.md`, and anything tagged `#no-wiki` or `no-enrich` / `#no-enrich`. Skip already-enriched pages whose `enriched` date >= `updated` date unless `--force-enrich` is passed (cap per run via `ENRICH_MAX_PAGES`, default `5`).
+  - **2-Step Tool-Free Pipeline (100% compatible with `gemini/gemini-3.5-flash-lite` in strict JSON mode):**
+    - *Pass 1 (Query Planning):* Send the page's title + non-private summary to the LLM (`response_format={"type": "json_object"}`) to produce 1–3 short, strictly impersonal web search queries.
+    - *Pass 2 (Search + Substantive Annotation):* Run Python `web_search.py` on those queries, then feed the page + retrieved text excerpts + `wiki/skills/enrich.md` to the LLM (`response_format={"type": "json_object"}`) to output the updated Markdown containing meaningful `> [!librarian]` annotations.
+  - Update `.github/workflows/nightly-wiki.yml` to expose `enrich` in `workflow_dispatch` mode choices, pass optional `TAVILY_API_KEY` + `WEB_SEARCH_BACKEND` + `ENRICH_MAX_PAGES` env vars, and optionally run `--mode enrich` after nightly `ingest` when `ENABLE_WEB_ENRICH` is enabled.
+  - Update `SETUP_WIKI.md` documenting how to use `gemini/gemini-3.5-flash-lite` + free `ddgs`/Wikipedia (zero setup) or optional free `TAVILY_API_KEY` (no credit card).
+
+### 21.3 Phase 21 Verification & Doc Sync
+- [x] Add unit tests in `backend/tests/test_wiki_backend.py` covering: (a) privacy filter skipping `person`, `chronicle`, `hub`, `#no-wiki`, and `#no-enrich` pages, (b) `web_search.py` Tavily vs `ddgs`/Wikipedia fallback with mocked HTTP responses, (c) `--mode enrich` 2-step flow running cleanly in strict JSON mode (no `googleSearch` tool param sent to `gemini/gemini-3.5-flash-lite`), and (d) `enriched` frontmatter skipping unchanged pages.
+- [x] Run `pytest -v` with zero errors, update `AGENTS.md` / `VISION.md` / `SETUP_WIKI.md`, and check off Phase 21 in `IMPROVEMENT_PLAN.md` per Rule #7.
+
+### 21.4 Phase 21 Review Fixes (`compile_wiki.py`, `web_search.py`, `nightly-wiki.yml`, `enrich.md`, Tests)
+- [x] **Deterministic annotation splicing & programmatic URL verification (`wiki-vault-template/scripts/compile_wiki.py`, `wiki/skills/enrich.md`):**
+  - Change Pass 2 (`enrich_single_page`) so the LLM returns **only** the new `> [!librarian]` callout block(s) via a small Pydantic schema (e.g., `EnrichAnnotationOutput` with `annotations: str`, `summary: str`, `skip_reason: str`), rather than echoing back the entire wiki page.
+  - Validate programmatically in Python that:
+    1. `annotations` actually contains at least one `> [!librarian]` callout (returning `None` / skipping if empty or missing).
+    2. Every `http(s)://...` URL cited in `annotations` matches a normalized URL returned by `web_search.py` for this page (rejecting/skipping or stripping unverified/fabricated URLs; never writing hallucinated links).
+  - Deterministically splice/replace only the `## Librarian Annotations` section at the bottom of the original `raw_content` (leaving the user's original frontmatter, body, headings, and `[[YYYY-MM-DD]]` citations **100% byte-for-byte untouched**) and stamp `enriched: YYYY-MM-DD` via `stamp_enriched_frontmatter`. Update `wiki/skills/enrich.md` to match.
+- [x] **Protect nightly `ingest` commits from post-ingest `enrich` failures & accept case-insensitive `ENABLE_WEB_ENRICH` (`wiki-vault-template/.github/workflows/nightly-wiki.yml`):**
+  - Normalize `ENABLE_WEB_ENRICH` case-insensitively (`true|1|yes|on`) to match `_parse_bool_env()`.
+  - Isolate optional post-ingest `--mode enrich` so a non-zero exit logs a warning (`continue-on-error: true` in its own step or guarded shell command) and still runs `Commit updated wiki pages` for the completed `ingest`.
+- [x] **Preserve already-enriched pages on mid-batch `429` rate limit (`wiki-vault-template/scripts/compile_wiki.py`):**
+  - In `run_enrich_mode`, keep failing fast on `401` / `403` / `UnsafeWikiPathError`, but on HTTP `429` log a warning, `break` out of the candidate loop, and still call `apply_updates` for any pages already collected in `updates` (only re-raising if `updates` is empty).
+- [x] **Hardening & hygiene (`compile_wiki.py`, `web_search.py`, `SETUP_WIKI.md`, `test_wiki_backend.py`):**
+  - Explicitly add `"thought"` to `EXCLUDED_ENRICH_ARCHETYPES`, mention it in `SETUP_WIKI.md`, and assert `wiki/thoughts/*.md` is skipped in `test_enrich_privacy_filter_and_freshness_skip`.
+  - Pass an explicit `timeout=90` to `litellm.completion` in `call_llm` and `_call_llm_json`.
+  - Avoid reading/parsing eligible files twice inside `select_enrich_candidates`.
+  - Pass Tavily auth via `Authorization: Bearer <key>` header in `web_search.py` (`search_tavily`) instead of embedding `api_key` in the JSON body.
+  - Update & expand `backend/tests/test_wiki_backend.py` to test: (a) deterministic user-body preservation + replacing existing `## Librarian Annotations`, (b) rejection of hallucinated URLs not in search results, (c) mid-batch `429` committing already-completed enrichments, and (d) `thought` page exclusion.
+- [x] Run backend `pytest -v` with zero errors and check off 21.4 in `IMPROVEMENT_PLAN.md`.
+
+---
+
+## Phase 22: AI Librarian Resilience — Transient Backoff Retries, Ordered Model Failover & Updated Default Model
+
+> **Goal:** Make the BYOK AI Wiki Librarian (`wiki-vault-template/scripts/compile_wiki.py` and `.github/workflows/nightly-wiki.yml`) resilient against Gemini Free-Tier `503 Service Unavailable` spikes, `429` quota limits, and retired model IDs (`404 NOT_FOUND`) across both `ingest`/`lint`/`synthesize` (`call_llm`) and `--mode enrich` (`_call_llm_json`).
+
+### 22.1 Configuration, Updated Default Model & Cross-Provider Key Resolution (`compile_wiki.py`)
+- [x] **Update `DEFAULT_AI_MODEL`:**
+  - Replace the retired `gemini/gemini-2.5-flash` default with `gemini/gemini-3.5-flash-lite` in `DEFAULT_AI_MODEL` and the module docstring of `wiki-vault-template/scripts/compile_wiki.py`.
+- [x] **Extend `resolve_ai_config(env=None)` with retry & failover settings:**
+  - Parse `AI_FALLBACK_MODELS` (comma-separated LiteLLM model IDs, trimming whitespace, dropping blanks, deduplicating while preserving order, and skipping duplicates of the primary `model`) into `fallback_models: list[str]`.
+  - Parse `AI_MAX_RETRIES` (non-negative integer, default `DEFAULT_AI_MAX_RETRIES = 3`, clamped safely so invalid strings fall back to `3` and `0` disables retries) into `max_retries: int`.
+  - Extract a clean `resolve_api_key_for_model(model: str, env: Mapping[str, str], *, is_primary: bool = True, explicit_api_key: Optional[str] = None) -> Optional[str]` helper supporting `GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, and `GROQ_API_KEY`:
+    - For the **primary model**: honor explicit `AI_API_KEY` first, then the matching provider key, then the general provider fallback list (preserving full backward compatibility).
+    - For a **fallback model** on a **different provider** (e.g., `gemini/...` -> `groq/...` or `openrouter/...`): prefer that fallback model's matching provider-specific key first (`GROQ_API_KEY`, `OPENROUTER_API_KEY`, etc.), falling back to `AI_API_KEY` only if the provider-specific key is unset (or when staying on the same provider). Store resolved per-model keys (or a `provider_keys` snapshot) in `cfg` so failover never loses access to `env` when `cfg` is passed directly.
+    - Scope `AI_API_BASE` cleanly so a custom base URL set for the primary model is only sent on same-provider candidates unless explicitly appropriate.
+
+### 22.2 Transient Retry with Exponential Backoff & Ordered Model Failover (`compile_wiki.py`)
+- [x] **Error Classification Helpers & Injectable Sleep:**
+  - Add a module-level `_sleep = time.sleep` helper (or optional `sleep_fn` hook) and backoff schedule `DEFAULT_RETRY_BACKOFF_SECONDS = (5, 15, 30)` so unit tests execute instantly without real delays.
+  - Classify exceptions cleanly using both `getattr(exc, "status_code", None)` and exception types/names (working with both real `litellm` exceptions and lightweight test fakes):
+    - **Hard fail-fast (NEVER retry, NEVER failover):** `UnsafeWikiPathError`, `ValidationError` (outside grounded non-JSON prose recovery), and HTTP `401` / `403` (`AuthenticationError`, `PermissionDeniedError`).
+    - **Immediate failover (NO backoff wait on the same model; advance directly to next fallback model if available, or raise immediately if none remain):** HTTP `429` (`RateLimitError`) and HTTP `404` (`NotFoundError`).
+    - **Transient retryable (exponential backoff up to `max_retries`, then advance to next fallback model if exhausted):** HTTP `502`, `503`, `504` (`ServiceUnavailableError`, `BadGatewayError`), `TimeoutError`, `ConnectionError`, and LiteLLM `Timeout` / `APIConnectionError`.
+- [x] **Unified Resilience Wrapper Shared by `call_llm` and `_call_llm_json`:**
+  - Extract a shared internal executor (e.g., `_run_with_retry_and_failover(...)`) used by **both** `call_llm` (`ingest`/`lint`/`synthesize`) and `_call_llm_json` (`--mode enrich` Pass 1 & Pass 2):
+    - Iterates through `[primary_model, *fallback_models]`.
+    - For each candidate model, retries transient errors up to `max_retries` times with backoff (`5s -> 15s -> 30s`), logging concise warnings to `stderr` (`model`, error/status, attempt, wait seconds).
+    - On `429`, `404`, or exhausted transient retries, logs a clear failover warning to `stderr` and tries the next candidate model with its resolved provider API key.
+    - **Clean `ENABLE_WEB_SEARCH` interaction (no retry multiplication):**
+      - When `enable_web_search=True` on a candidate model, transient `503`/`502`/`504`/timeout errors retry the grounded call (within the model's `max_retries` budget) rather than immediately abandoning web search; if retries are exhausted (or `429`/`404`), fail over to the next candidate model.
+      - When `enable_web_search=True` fails due to a non-transient tool/grounding rejection (e.g., unsupported `googleSearch` tool) or returns non-JSON prose, perform the existing single fallback call without web search using `fallback_system_prompt` (protected by the same transient retry helper if the fallback call itself hits a transient `503`, without re-running grounding).
+      - Preserve `run_enrich_mode`'s mid-batch `429` partial-commit behavior when all candidate models are rate-limited.
+
+### 22.3 Workflow & Documentation Updates (`nightly-wiki.yml`, `SETUP_WIKI.md`, `AGENTS.md`)
+- [x] **Update `wiki-vault-template/.github/workflows/nightly-wiki.yml`:**
+  - Change both default `AI_MODEL` fallbacks (ingest/main step and post-ingest enrich step) from `'gemini/gemini-2.5-flash'` to `'gemini/gemini-3.5-flash-lite'`.
+  - Pass `AI_FALLBACK_MODELS: ${{ vars.AI_FALLBACK_MODELS || secrets.AI_FALLBACK_MODELS }}`, `AI_MAX_RETRIES: ${{ vars.AI_MAX_RETRIES }}`, and `GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}` into both workflow steps.
+- [x] **Update `SETUP_WIKI.md` (and `AGENTS.md` if applicable):**
+  - Update the default `AI_MODEL` documentation from `gemini/gemini-2.5-flash` to `gemini/gemini-3.5-flash-lite` (removing/noting retired `gemini-2.5-flash` for new Google AI Studio projects).
+  - Document `AI_FALLBACK_MODELS` (including same-provider and cross-provider examples like `gemini/gemini-3.8-flash,gemini/gemini-3.1-flash-lite` or `groq/llama-3.3-70b-versatile` with `GROQ_API_KEY`) and `AI_MAX_RETRIES` (default `3`, `5s -> 15s -> 30s`).
+
+### 22.4 Phase 22 Verification (`backend/tests/test_wiki_backend.py`)
+- [x] **Add focused unit tests in `backend/tests/test_wiki_backend.py` (with mocked `_sleep` for instant runs):**
+  1. `DEFAULT_AI_MODEL` updated assertion (`gemini/gemini-3.5-flash-lite`) + `resolve_ai_config` parsing of `AI_FALLBACK_MODELS` (trim/dedupe/skip primary) and `AI_MAX_RETRIES` (default `3`, `0`, invalid fallback).
+  2. Transient `503` (and `502`/`504`/timeout) backoff retry: fails twice with `503`, succeeds on attempt 3, asserting exact sleep durations `[5, 15]` and stderr warnings (tested on both `call_llm` and `_call_llm_json`).
+  3. Ordered failover across `AI_FALLBACK_MODELS` on: (a) exhausted `503` retries, (b) immediate failover on `429` without backoff sleep, and (c) immediate failover on `404 NotFoundError` without backoff sleep.
+  4. Cross-provider key resolution on failover: e.g., primary `gemini/gemini-3.5-flash-lite` (using `GEMINI_API_KEY` or `AI_API_KEY`) fails over to `groq/llama-3.3-70b-versatile` (using `GROQ_API_KEY`) and `openrouter/...` (using `OPENROUTER_API_KEY`).
+  5. Hard fail-fast: `401`, `403`, and `UnsafeWikiPathError` / invalid Pydantic output fail immediately with zero retries and zero failover even when `AI_FALLBACK_MODELS` is populated.
+  6. Existing `ENABLE_WEB_SEARCH` grounding + non-search fallback tests remain 100% green (and verify transient `503` during web-search grounding retries cleanly without multiplying retries).
+- [x] Run `pytest -v` with zero errors, update `AGENTS.md` if applicable, and check off Phase 22 in `IMPROVEMENT_PLAN.md` per Rule #7.
+
+### 22.5 Phase 22 Review Fixes (`compile_wiki.py`, `SETUP_WIKI.md`, `test_wiki_backend.py`)
+- [x] **Prevent leaking provider-specific primary keys to unconfigured cross-provider fallbacks (`wiki-vault-template/scripts/compile_wiki.py`, `backend/tests/test_wiki_backend.py`):**
+  - In `_resolve_candidate_credentials`, for a different-provider fallback candidate when `"provider_keys"` is present in `resolved`, set `fallback_explicit = provider_keys.get("AI_API_KEY")` (do **not** fall back to `resolved.get("api_key")`, which may hold a provider-specific key like `GEMINI_API_KEY`). That way an unconfigured cross-provider fallback resolves to `(None, None)`, logs `Skipping fallback model ...`, and advances to the next configured candidate instead of sending `GEMINI_API_KEY` to another provider and failing fast on `401`.
+  - Add a unit test in `backend/tests/test_wiki_backend.py` asserting that with only `GEMINI_API_KEY` set (no `AI_API_KEY`, no `GROQ_API_KEY`) and `AI_FALLBACK_MODELS="groq/llama-3.3-70b-versatile,gemini/gemini-3.1-flash-lite"`, a `429` on primary skips `groq/...` without calling Groq or leaking `GEMINI_API_KEY`, and succeeds on `gemini/gemini-3.1-flash-lite`.
+- [x] **Minor polish (`compile_wiki.py`, `SETUP_WIKI.md`):**
+  - Reject `bool` in `_get_status_code` (`isinstance(status_code, int) and not isinstance(status_code, bool)`).
+  - Fix typo `"cross-provider fallovers"` → `"cross-provider failovers"` in `SETUP_WIKI.md`.
+- [x] Run backend `pytest -v` with zero errors and check off 22.5 in `IMPROVEMENT_PLAN.md`.
+
 ### Future Polish Backlog
 - [ ] **Iterative Journal Design Improvements:** Ongoing visual refinement of all 5 journal styles (material realism, mobile touch ergonomics, animation polish, contrast tuning, and potential future themes) as daily usage highlights improvements.
