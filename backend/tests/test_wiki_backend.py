@@ -1,7 +1,9 @@
 import importlib.util
 import json
 from pathlib import Path
+import re
 import sys
+import types
 from unittest.mock import MagicMock, patch
 
 from alembic import command
@@ -848,3 +850,506 @@ def test_compile_wiki_call_llm_web_search_grounding_and_fallback(capsys):
                 fallback_system_prompt="sys-inactive-search",
             )
     assert len(unsafe_calls) == 1
+
+
+def _load_web_search_module():
+    script_path = (
+        Path(__file__).resolve().parents[2]
+        / "wiki-vault-template"
+        / "scripts"
+        / "web_search.py"
+    )
+    spec = importlib.util.spec_from_file_location("web_search_under_test", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_enrich_privacy_filter_and_freshness_skip(tmp_path):
+    cw = _load_compile_wiki_module()
+    wiki = tmp_path / "wiki"
+    (wiki / "people").mkdir(parents=True)
+    (wiki / "thoughts").mkdir(parents=True)
+    (wiki / "summaries").mkdir(parents=True)
+    (wiki / "topics").mkdir(parents=True)
+    (wiki / "references").mkdir(parents=True)
+    (wiki / "projects").mkdir(parents=True)
+
+    # Protected & excluded archetypes must never be selected
+    (wiki / "SCHEMA.md").write_text("# Schema\n", encoding="utf-8")
+    (wiki / "index.md").write_text("---\ntype: hub\n---\n# Index\n", encoding="utf-8")
+    (wiki / "log.md").write_text("# Log\n", encoding="utf-8")
+    (wiki / "people" / "dana.md").write_text(
+        "---\ntype: person\nupdated: 2026-12-20\n---\n# Dana\nClose friend.\n",
+        encoding="utf-8",
+    )
+    (wiki / "thoughts" / "midnight-reflection.md").write_text(
+        "---\ntype: thought\nupdated: 2026-12-20\n---\n# Midnight Reflection\nPersonal feeling.\n",
+        encoding="utf-8",
+    )
+    (wiki / "summaries" / "2026-12.md").write_text(
+        "---\ntype: chronicle\nupdated: 2026-12-20\n---\n# Dec 2026\n",
+        encoding="utf-8",
+    )
+    (wiki / "topics" / "hub-map.md").write_text(
+        "---\ntype: hub\nupdated: 2026-12-20\n---\n# Hub\n",
+        encoding="utf-8",
+    )
+    (wiki / "topics" / "private-no-wiki.md").write_text(
+        "---\ntype: concept\ntags: [no-wiki]\nupdated: 2026-12-20\n---\n# Private\n",
+        encoding="utf-8",
+    )
+    (wiki / "topics" / "optout-frontmatter.md").write_text(
+        "---\ntype: concept\nno_enrich: true\nupdated: 2026-12-20\n---\n# Opt Out\n",
+        encoding="utf-8",
+    )
+    (wiki / "topics" / "optout-body.md").write_text(
+        "---\ntype: concept\nupdated: 2026-12-20\n---\n# Opt Out Body\nKeep local #no-enrich.\n",
+        encoding="utf-8",
+    )
+
+    # Already enriched and unchanged -> skipped unless force_enrich=True
+    (wiki / "references" / "already-done.md").write_text(
+        "---\ntype: book\nupdated: 2026-12-18\nenriched: 2026-12-19\n---\n# Done Book\n",
+        encoding="utf-8",
+    )
+
+    # Eligible public pages: unenriched concept + stale-enriched project (updated > enriched)
+    (wiki / "topics" / "wal-mode.md").write_text(
+        "---\ntype: concept\nupdated: 2026-12-20\n---\n# SQLite WAL Mode\n",
+        encoding="utf-8",
+    )
+    (wiki / "projects" / "endeavor.md").write_text(
+        "---\ntype: project\nupdated: 2026-12-21\nenriched: 2026-12-15\n---\n# Endeavor\n",
+        encoding="utf-8",
+    )
+
+    candidates = cw.select_enrich_candidates(tmp_path, max_pages=10, force_enrich=False)
+    rel_paths = [rel for rel, _p in candidates]
+    assert set(rel_paths) == {"wiki/topics/wal-mode.md", "wiki/projects/endeavor.md"}
+
+    # Respects max_pages cap
+    capped = cw.select_enrich_candidates(tmp_path, max_pages=1, force_enrich=False)
+    assert len(capped) == 1
+    assert capped[0][0] == "wiki/projects/endeavor.md"
+
+    # --force-enrich includes already-enriched public pages, still excludes private/person/hub/chronicle
+    forced = cw.select_enrich_candidates(tmp_path, max_pages=10, force_enrich=True)
+    forced_rels = {rel for rel, _p in forced}
+    assert forced_rels == {
+        "wiki/topics/wal-mode.md",
+        "wiki/projects/endeavor.md",
+        "wiki/references/already-done.md",
+    }
+
+
+def test_web_search_tavily_and_keyless_ddgs_wikipedia_en_he():
+    ws = _load_web_search_module()
+
+    # 1. Tavily mode in `auto` when TAVILY_API_KEY is present (dedupes URLs & truncates snippets)
+    long_excerpt = "SQLite WAL mode improves concurrency. " * 40
+    tavily_resp = _mock_response(
+        200,
+        {
+            "results": [
+                {
+                    "title": "Write-Ahead Logging",
+                    "url": "https://www.sqlite.org/wal.html",
+                    "content": long_excerpt,
+                },
+                {
+                    "title": "Duplicate URL",
+                    "url": "https://www.sqlite.org/wal.html/",
+                    "content": "Should be deduplicated.",
+                },
+            ]
+        },
+    )
+    with patch.object(ws.requests, "post", return_value=tavily_resp) as mock_post:
+        res = ws.search_web(
+            "SQLite WAL mode",
+            env={"WEB_SEARCH_BACKEND": "auto", "TAVILY_API_KEY": "tvly-free-key"},
+            max_snippet_chars=120,
+        )
+    assert mock_post.call_count == 1
+    assert mock_post.call_args.kwargs["headers"]["Authorization"] == "Bearer tvly-free-key"
+    assert "api_key" not in mock_post.call_args.kwargs["json"]
+    assert mock_post.call_args.kwargs["json"]["search_depth"] == "basic"
+    assert len(res) == 1
+    assert res[0].source == "tavily"
+    assert res[0].url == "https://www.sqlite.org/wal.html"
+    assert len(res[0].snippet) <= 120
+
+    # 2. Keyless fallback (no TAVILY_API_KEY) uses ddgs + Wikipedia HE & EN for Hebrew queries
+    class _FakeDDGS:
+        def __init__(self, timeout=10):
+            self.timeout = timeout
+
+        def text(self, query, max_results=4):
+            return [
+                {
+                    "title": "למידה מבוזרת - מאמר",
+                    "href": "https://example.org/spaced-repetition",
+                    "body": "חזרה מרווחת משפרת זיכרון לטווח ארוך.",
+                }
+            ]
+
+    wiki_hosts_called: list[str] = []
+
+    def _fake_get(url, **kwargs):
+        if "he.wikipedia.org/w/api.php" in url:
+            wiki_hosts_called.append("he")
+            return _mock_response(
+                200, {"query": {"search": [{"title": "חזרה מרווחת"}]}}
+            )
+        if "en.wikipedia.org/w/api.php" in url:
+            wiki_hosts_called.append("en")
+            return _mock_response(
+                200, {"query": {"search": [{"title": "Spaced repetition"}]}}
+            )
+        if "he.wikipedia.org/api/rest_v1/page/summary/" in url:
+            return _mock_response(
+                200,
+                {
+                    "title": "חזרה מרווחת",
+                    "extract": "חזרה מרווחת היא שיטת למידה מבוססת ראיות.",
+                    "content_urls": {
+                        "desktop": {
+                            "page": "https://he.wikipedia.org/wiki/%D7%97%D7%96%D7%A8%D7%94"
+                        }
+                    },
+                },
+            )
+        if "en.wikipedia.org/api/rest_v1/page/summary/" in url:
+            return _mock_response(
+                200,
+                {
+                    "title": "Spaced repetition",
+                    "extract": "Spaced repetition is an evidence-based learning technique.",
+                    "content_urls": {
+                        "desktop": {
+                            "page": "https://en.wikipedia.org/wiki/Spaced_repetition"
+                        }
+                    },
+                },
+            )
+        return _mock_response(404, {})
+
+    fake_ddgs_mod = types.SimpleNamespace(DDGS=_FakeDDGS)
+    with (
+        patch.dict(sys.modules, {"ddgs": fake_ddgs_mod}),
+        patch.object(ws.requests, "get", side_effect=_fake_get),
+    ):
+        res_fallback = ws.search_web(
+            "חזרה מרווחת Spaced repetition",
+            env={"WEB_SEARCH_BACKEND": "auto"},
+        )
+    assert "he" in wiki_hosts_called and "en" in wiki_hosts_called
+    sources = {r.source for r in res_fallback}
+    assert sources == {"ddgs", "wikipedia"}
+    assert len(res_fallback) == 3
+
+    # 3. Tavily runtime error in `auto` mode falls back cleanly to keyless ddgs + wikipedia
+    with (
+        patch.object(ws.requests, "post", side_effect=RuntimeError("tavily timeout")),
+        patch.dict(sys.modules, {"ddgs": fake_ddgs_mod}),
+        patch.object(ws.requests, "get", side_effect=_fake_get),
+    ):
+        res_recovered = ws.search_web(
+            "Spaced repetition",
+            env={"WEB_SEARCH_BACKEND": "auto", "TAVILY_API_KEY": "tvly-key"},
+        )
+    assert any(r.source == "ddgs" for r in res_recovered)
+    assert any(r.source == "wikipedia" for r in res_recovered)
+
+
+def test_compile_wiki_enrich_mode_two_step_json_for_flash_lite(tmp_path):
+    cw = _load_compile_wiki_module()
+    ws = _load_web_search_module()
+
+    wiki = tmp_path / "wiki"
+    (wiki / "skills").mkdir(parents=True)
+    (wiki / "topics").mkdir(parents=True)
+    (wiki / "people").mkdir(parents=True)
+    (wiki / "SCHEMA.md").write_text("# Schema\n", encoding="utf-8")
+    (wiki / "skills" / "enrich.md").write_text(
+        "# Skill: Enrich\nWrite substantive [!librarian] prose.\n", encoding="utf-8"
+    )
+    (wiki / "log.md").write_text("# Librarian Log\n", encoding="utf-8")
+
+    concept_page = wiki / "topics" / "sqlite-wal.md"
+    concept_page.write_text(
+        "---\n"
+        "type: concept\n"
+        "tags: [sqlite, database]\n"
+        "updated: 2026-12-20\n"
+        "---\n\n"
+        "# SQLite WAL Mode\n\n"
+        "Using WAL mode for local persistence [[2026-12-20]].\n",
+        encoding="utf-8",
+    )
+    # Person page must be skipped completely (zero LLM/search calls)
+    (wiki / "people" / "alex.md").write_text(
+        "---\ntype: person\nupdated: 2026-12-20\n---\n# Alex\nFriend.\n",
+        encoding="utf-8",
+    )
+
+    llm_calls: list[dict] = []
+
+    def _make_resp(content: str):
+        return types.SimpleNamespace(
+            choices=[
+                types.SimpleNamespace(
+                    message=types.SimpleNamespace(content=content)
+                )
+            ]
+        )
+
+    def _fake_completion(**kwargs):
+        llm_calls.append(kwargs)
+        if len(llm_calls) == 1:
+            # Pass 1: Query planning JSON
+            return _make_resp(
+                json.dumps(
+                    {
+                        "queries": ["SQLite WAL mode concurrency trade-offs"],
+                        "skip_reason": "",
+                    }
+                )
+            )
+        # Pass 2: Returns ONLY the new > [!librarian] callout block(s)
+        annotation_block = (
+            "> [!librarian] Why WAL Mode Helps Concurrent Reads\n"
+            "> Write-Ahead Logging appends changes to a separate WAL file instead of overwriting "
+            "the main database pages directly, allowing readers and a writer to proceed concurrently "
+            "without blocking each other ([SQLite WAL Docs](https://www.sqlite.org/wal.html))."
+        )
+        return _make_resp(
+            json.dumps(
+                {
+                    "annotations": annotation_block,
+                    "summary": "Added WAL concurrency annotation",
+                    "skip_reason": "",
+                }
+            )
+        )
+
+    fake_results = [
+        ws.SearchResult(
+            title="Write-Ahead Logging",
+            url="https://www.sqlite.org/wal.html",
+            snippet="WAL provides significantly more concurrency because readers do not block writers.",
+            source="ddgs",
+        )
+    ]
+
+    search_calls: list[list[str]] = []
+
+    def _fake_search(queries: list[str]):
+        search_calls.append(queries)
+        return fake_results
+
+    cfg = {
+        "model": "gemini/gemini-3.5-flash-lite",
+        "api_key": "free-gem-key",
+        "api_base": None,
+        "enable_web_search": True,  # Even if True, --mode enrich MUST NOT pass googleSearch tools
+    }
+
+    with patch.dict(
+        sys.modules,
+        {
+            "litellm": types.SimpleNamespace(completion=_fake_completion),
+            "web_search": ws,
+        },
+    ):
+        written = cw.run_enrich_mode(
+            tmp_path,
+            cfg=cfg,
+            max_pages=5,
+            force_enrich=False,
+            dry_run=False,
+            search_fn=_fake_search,
+        )
+
+    assert written == ["wiki/topics/sqlite-wal.md", "wiki/log.md"]
+    assert len(search_calls) == 1
+    assert search_calls[0] == ["SQLite WAL mode concurrency trade-offs"]
+    assert len(llm_calls) == 2
+
+    # Both passes MUST use strict JSON mode, timeout=90, and NEVER send googleSearch tools
+    for call_kwargs in llm_calls:
+        assert call_kwargs["model"] == "gemini/gemini-3.5-flash-lite"
+        assert call_kwargs["response_format"] == {"type": "json_object"}
+        assert call_kwargs["timeout"] == 90
+        assert "tools" not in call_kwargs
+        assert "web_search_options" not in call_kwargs
+
+    updated_text = concept_page.read_text(encoding="utf-8")
+    # Original user notes preserved byte-for-byte
+    assert "Using WAL mode for local persistence [[2026-12-20]]." in updated_text
+    assert "## Librarian Annotations" in updated_text
+    assert "> [!librarian] Why WAL Mode Helps Concurrent Reads" in updated_text
+    assert "https://www.sqlite.org/wal.html" in updated_text
+    assert re.search(r"^enriched:\s+\d{4}-\d{2}-\d{2}$", updated_text, re.MULTILINE)
+
+    log_text = (wiki / "log.md").read_text(encoding="utf-8")
+    assert "] enrich |" in log_text
+    assert "wiki/topics/sqlite-wal.md" in log_text
+
+    # Running enrich a second time skips the now-enriched page unless --force-enrich is set
+    second_run = cw.run_enrich_mode(
+        tmp_path,
+        cfg=cfg,
+        max_pages=5,
+        force_enrich=False,
+        dry_run=False,
+        search_fn=_fake_search,
+    )
+    assert second_run == []
+    assert len(llm_calls) == 2
+
+
+def test_enrich_deterministic_splicing_url_verification_and_mid_batch_429(tmp_path):
+    cw = _load_compile_wiki_module()
+    ws = _load_web_search_module()
+
+    # 1. Deterministic splicing replaces existing ## Librarian Annotations & preserves user prose verbatim
+    original = (
+        "---\n"
+        "type: concept\n"
+        "tags: [db]\n"
+        "updated: 2026-12-22\n"
+        "enriched: 2026-12-10\n"
+        "---\n\n"
+        "# Custom Notes\n\n"
+        "Exact user prose with special spacing   and [[2026-12-22]].\n\n"
+        "## Librarian Annotations\n\n"
+        "> [!librarian] Stale Old Annotation\n"
+        "> Old outdated context.\n\n"
+        "## Personal Follow-ups\n\n"
+        "- Keep this trailing user section untouched.\n"
+    )
+    spliced = cw.splice_librarian_annotations(
+        original,
+        "> [!librarian] Fresh Context\n> New verified context ([Docs](https://example.org/docs)).",
+        "2026-12-27",
+    )
+    assert "Exact user prose with special spacing   and [[2026-12-22]]." in spliced
+    assert "## Personal Follow-ups\n\n- Keep this trailing user section untouched." in spliced
+    assert "Stale Old Annotation" not in spliced
+    assert "> [!librarian] Fresh Context" in spliced
+    assert "enriched: 2026-12-27" in spliced
+    assert "enriched: 2026-12-10" not in spliced
+
+    # 2. Programmatic URL verification rejects fabricated URLs not in search results
+    search_results = [
+        ws.SearchResult(
+            title="Verified Docs",
+            url="https://example.org/docs",
+            snippet="Official documentation excerpt.",
+            source="tavily",
+        )
+    ]
+    assert (
+        cw.validate_enrich_annotations(
+            "> [!librarian] Good\n> Context ([Docs](https://example.org/docs/)).",
+            search_results,
+            ws,
+        )
+        is not None
+    )
+    assert (
+        cw.validate_enrich_annotations(
+            "> [!librarian] Hallucinated\n> See [Fake](https://fabricated.invalid/page).",
+            search_results,
+            ws,
+        )
+        is None
+    )
+    assert (
+        cw.validate_enrich_annotations(
+            "Plain prose without any librarian callout.",
+            search_results,
+            ws,
+        )
+        is None
+    )
+
+    # 3. Mid-batch HTTP 429 saves already-completed enrichments instead of losing progress
+    wiki = tmp_path / "wiki"
+    (wiki / "skills").mkdir(parents=True)
+    (wiki / "topics").mkdir(parents=True)
+    (wiki / "SCHEMA.md").write_text("# Schema\n", encoding="utf-8")
+    (wiki / "skills" / "enrich.md").write_text("# Enrich\n", encoding="utf-8")
+    (wiki / "log.md").write_text("# Librarian Log\n", encoding="utf-8")
+
+    page_a = wiki / "topics" / "alpha.md"
+    page_b = wiki / "topics" / "beta.md"
+    page_a.write_text(
+        "---\ntype: concept\nupdated: 2026-12-26\n---\n# Alpha\nUser note A.\n",
+        encoding="utf-8",
+    )
+    page_b.write_text(
+        "---\ntype: concept\nupdated: 2026-12-25\n---\n# Beta\nUser note B.\n",
+        encoding="utf-8",
+    )
+
+    class _RateLimitError(RuntimeError):
+        status_code = 429
+
+    call_count = 0
+
+    def _make_resp(content: str):
+        return types.SimpleNamespace(
+            choices=[types.SimpleNamespace(message=types.SimpleNamespace(content=content))]
+        )
+
+    def _fake_completion_with_429(**kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return _make_resp(json.dumps({"queries": ["Alpha concept"], "skip_reason": ""}))
+        if call_count == 2:
+            return _make_resp(
+                json.dumps(
+                    {
+                        "annotations": (
+                            "> [!librarian] Alpha Background\n"
+                            "> Helpful context ([Docs](https://example.org/docs))."
+                        ),
+                        "summary": "Enriched Alpha",
+                        "skip_reason": "",
+                    }
+                )
+            )
+        # Second page hits 429 rate limit
+        raise _RateLimitError("429 Too Many Requests")
+
+    cfg = {
+        "model": "gemini/gemini-3.5-flash-lite",
+        "api_key": "free-gem-key",
+        "api_base": None,
+        "enable_web_search": False,
+    }
+    with patch.dict(
+        sys.modules,
+        {
+            "litellm": types.SimpleNamespace(completion=_fake_completion_with_429),
+            "web_search": ws,
+        },
+    ):
+        written = cw.run_enrich_mode(
+            tmp_path,
+            cfg=cfg,
+            max_pages=5,
+            force_enrich=False,
+            dry_run=False,
+            search_fn=lambda _q: search_results,
+        )
+
+    assert written == ["wiki/topics/alpha.md", "wiki/log.md"]
+    assert "> [!librarian] Alpha Background" in page_a.read_text(encoding="utf-8")
+    assert "Librarian Annotations" not in page_b.read_text(encoding="utf-8")

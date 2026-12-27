@@ -13,7 +13,7 @@ wiki/
 ├── vault.json         # Data-driven archetype, glyph, color & folder registry
 ├── index.md           # Master catalog of every page in the vault
 ├── log.md             # Append-only chronological audit trail of Librarian runs
-├── skills/            # Modular Librarian instruction files (ingest, lint, synthesize)
+├── skills/            # Modular Librarian instruction files (ingest, enrich, lint, synthesize)
 ├── projects/          # Ongoing projects, goals, systems, and endeavors
 ├── people/            # People, friends, family, collaborators, and dynamics
 ├── thoughts/          # Personal reflections, feelings, beliefs, questions, and inner themes
@@ -45,6 +45,7 @@ updated: 2026-12-18
 - **`aliases`** *(list)*: Alternate names, abbreviations, or bilingual equivalents (Hebrew/English) so entities are never duplicated.
 - **`sources`** *(list)*: `[[YYYY-MM-DD]]` links to the journal dates or source notes that support this page.
 - **`updated`** *(YYYY-MM-DD)*: Date of the latest substantive update.
+- **`enriched`** *(YYYY-MM-DD, optional)*: Date of the latest `--mode enrich` web-grounded Librarian annotation pass. Add `no_enrich: true` (or tag `#no-enrich`) on any public page to opt it out of web enrichment.
 
 ---
 

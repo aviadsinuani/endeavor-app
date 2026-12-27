@@ -3,23 +3,27 @@
 
 Uses litellm + pydantic + python-frontmatter so any user can plug in Gemini, OpenAI,
 Anthropic, OpenRouter, or a custom OpenAI-compatible endpoint via environment variables:
-  - AI_MODEL          (default: gemini/gemini-2.5-flash)
+  - AI_MODEL          (default: gemini/gemini-2.5-flash; e.g. gemini/gemini-3.5-flash-lite)
   - AI_API_KEY        (falls back to GEMINI_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY / OPENROUTER_API_KEY)
   - AI_API_BASE       (optional custom endpoint base URL)
-  - ENABLE_WEB_SEARCH (optional: 'true'/'1'/'yes' to enable live web search grounding; default: false)
+  - ENABLE_WEB_SEARCH (optional: 'true'/'1'/'yes' for native provider search during ingest; default: false)
+  - TAVILY_API_KEY    (optional: free-tier Tavily key for --mode enrich; falls back to keyless ddgs + Wikipedia)
+  - WEB_SEARCH_BACKEND (optional: auto | tavily | ddgs | wikipedia; default: auto)
+  - ENRICH_MAX_PAGES  (optional: max public pages enriched per --mode enrich run; default: 5)
 """
 
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import date as date_type, datetime, timezone
+import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
-from typing import Any, Literal, Optional
+from typing import Any, Callable, Literal, Optional
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
@@ -30,13 +34,26 @@ except ImportError:  # pragma: no cover - optional when unit-testing helpers out
 
 DEFAULT_AI_MODEL = "gemini/gemini-2.5-flash"
 DEFAULT_MAX_CONTEXT_CHARS = 120_000
+DEFAULT_ENRICH_MAX_PAGES = 5
+DEFAULT_LLM_TIMEOUT_SECONDS = 90
 STATE_REL_PATH = Path("wiki") / ".state.json"
+
+PUBLIC_ENRICH_ARCHETYPES = frozenset(
+    {"concept", "reference", "book", "decision", "theme", "project"}
+)
+EXCLUDED_ENRICH_ARCHETYPES = frozenset({"person", "chronicle", "hub", "thought"})
 
 _FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
 _INLINE_CODE_RE = re.compile(r"`+[^`]*`+")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+")
 _NO_WIKI_TAG_RE = re.compile(r"(?<!\w)#no-wiki\b", re.IGNORECASE)
+_NO_ENRICH_TAG_RE = re.compile(r"(?<!\w)#no-enrich\b", re.IGNORECASE)
 _FRONTMATTER_NO_WIKI_RE = re.compile(r"\bno[-_]wiki\b", re.IGNORECASE)
+_FRONTMATTER_NO_ENRICH_RE = re.compile(r"\bno[-_]enrich\b", re.IGNORECASE)
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+_LIBRARIAN_CALLOUT_RE = re.compile(r"^[ \t]*>[ \t]*\[!librarian\]", re.IGNORECASE | re.MULTILINE)
+_LIBRARIAN_SECTION_HEADING_RE = re.compile(r"^##[ \t]+Librarian Annotations[ \t]*$", re.IGNORECASE)
+_RAW_URL_RE = re.compile(r"https?://[^\s<>\"']+")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 _PROTECTED_WIKI_PATHS = frozenset(
@@ -125,6 +142,34 @@ class WikiCompileOutput(BaseModel):
     updates: list[WikiFileUpdate] = Field(default_factory=list)
     log_entry: str = Field(default="", max_length=1000)
     notes: str = Field(default="", max_length=2000)
+
+
+class EnrichQueryPlan(BaseModel):
+    queries: list[str] = Field(default_factory=list)
+    skip_reason: str = Field(default="", max_length=300)
+
+    @field_validator("queries")
+    @classmethod
+    def _clean_queries(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in value:
+            if not isinstance(raw, str):
+                continue
+            q = re.sub(r"\s+", " ", raw).strip()[:160]
+            if not q or q.lower() in seen:
+                continue
+            seen.add(q.lower())
+            cleaned.append(q)
+            if len(cleaned) >= 3:
+                break
+        return cleaned
+
+
+class EnrichAnnotationOutput(BaseModel):
+    annotations: str = Field(default="")
+    summary: str = Field(default="", max_length=300)
+    skip_reason: str = Field(default="", max_length=300)
 
 
 def _extract_raw_frontmatter(normalized: str) -> Optional[tuple[str, str]]:
@@ -221,6 +266,175 @@ def _metadata_has_no_wiki(metadata: dict[str, Any]) -> bool:
         tags_list = []
 
     return "no-wiki" in tags_list or "no_wiki" in tags_list
+
+
+def _metadata_has_no_enrich(metadata: dict[str, Any]) -> bool:
+    for key in ("no_enrich", "no-enrich", "noenrich"):
+        val = metadata.get(key)
+        if val is True or (isinstance(val, str) and val.strip().lower() == "true"):
+            return True
+
+    tags = metadata.get("tags")
+    if isinstance(tags, str):
+        tags_list = [t.strip().lstrip("#").lower() for t in re.split(r"[,\s]+", tags) if t.strip()]
+    elif isinstance(tags, list):
+        tags_list = [str(t).strip().lstrip("#").lower() for t in tags]
+    else:
+        tags_list = []
+
+    return "no-enrich" in tags_list or "no_enrich" in tags_list
+
+
+def _body_has_marker(body: str, pattern: re.Pattern[str]) -> bool:
+    in_fence = False
+    for line in body.splitlines():
+        if _FENCE_RE.match(line):
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            without_inline = _INLINE_CODE_RE.sub("", line)
+            if pattern.search(without_inline):
+                return True
+    return False
+
+
+def _normalize_date_str(value: Any) -> Optional[str]:
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d")
+    if isinstance(value, date_type):
+        return value.strftime("%Y-%m-%d")
+    if isinstance(value, str):
+        cleaned = value.strip()
+        match = _ISO_DATE_RE.match(cleaned)
+        if match:
+            return match.group(0)
+    return None
+
+
+def _evaluate_enrich_eligibility(
+    vault_root: Path,
+    page_path: Path,
+    *,
+    force_enrich: bool = False,
+) -> tuple[bool, str, Optional[str], Optional[str]]:
+    """Evaluate eligibility in a single file read/parse.
+
+    Returns `(eligible, reason, rel_path, updated_date_str)`.
+    """
+    try:
+        rel_path = page_path.resolve().relative_to(vault_root.resolve()).as_posix()
+    except ValueError:
+        return False, "outside_vault", None, None
+
+    lower_rel = rel_path.lower()
+    if (
+        not lower_rel.startswith("wiki/")
+        or not lower_rel.endswith(".md")
+        or lower_rel in _PROTECTED_WIKI_PATHS
+        or lower_rel == "wiki/index.md"
+        or lower_rel.startswith("wiki/skills/")
+        or any(part.startswith(".") for part in PurePosixPath(rel_path).parts[1:])
+    ):
+        return False, "protected_or_non_page", rel_path, None
+
+    try:
+        raw_text = page_path.read_text(encoding="utf-8")
+    except OSError:
+        return False, "unreadable", rel_path, None
+
+    metadata, body, parse_failed, raw_header = _parse_frontmatter(raw_text)
+    if parse_failed and raw_header and (
+        _FRONTMATTER_NO_WIKI_RE.search(raw_header)
+        or _FRONTMATTER_NO_ENRICH_RE.search(raw_header)
+    ):
+        return False, "malformed_privacy_header", rel_path, None
+
+    if _metadata_has_no_wiki(metadata) or _body_has_marker(body, _NO_WIKI_TAG_RE):
+        return False, "no_wiki", rel_path, None
+    if _metadata_has_no_enrich(metadata) or _body_has_marker(body, _NO_ENRICH_TAG_RE):
+        return False, "no_enrich", rel_path, None
+
+    page_type = str(metadata.get("type") or "").strip().lower()
+    if page_type in EXCLUDED_ENRICH_ARCHETYPES:
+        return False, f"excluded_type:{page_type}", rel_path, None
+    if page_type not in PUBLIC_ENRICH_ARCHETYPES:
+        return False, f"non_public_type:{page_type or 'missing'}", rel_path, None
+
+    enriched_date = _normalize_date_str(metadata.get("enriched"))
+    updated_date = _normalize_date_str(metadata.get("updated"))
+    if not force_enrich and enriched_date:
+        if updated_date is None or enriched_date >= updated_date:
+            return False, "already_enriched", rel_path, updated_date
+
+    return True, "eligible", rel_path, updated_date
+
+
+def is_page_eligible_for_enrich(
+    vault_root: Path,
+    page_path: Path,
+    *,
+    force_enrich: bool = False,
+) -> tuple[bool, str]:
+    """Hard privacy & freshness filter executed in Python before any web search runs."""
+    eligible, reason, _rel, _upd = _evaluate_enrich_eligibility(
+        vault_root, page_path, force_enrich=force_enrich
+    )
+    return eligible, reason
+
+
+def select_enrich_candidates(
+    vault_root: Path,
+    *,
+    max_pages: int = DEFAULT_ENRICH_MAX_PAGES,
+    force_enrich: bool = False,
+) -> list[tuple[str, Path]]:
+    """Return up to `max_pages` public wiki pages eligible for Python-side web enrichment."""
+    wiki_dir = vault_root / "wiki"
+    if not wiki_dir.is_dir() or max_pages <= 0:
+        return []
+
+    scored: list[tuple[str, float, str, Path]] = []
+    for p in wiki_dir.rglob("*.md"):
+        if not p.is_file():
+            continue
+        eligible, _reason, rel, updated_date = _evaluate_enrich_eligibility(
+            vault_root, p, force_enrich=force_enrich
+        )
+        if not eligible or rel is None:
+            continue
+        updated_str = updated_date or ""
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        scored.append((updated_str, mtime, rel, p))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [(rel, p) for _upd, _mtime, rel, p in scored[:max_pages]]
+
+
+def stamp_enriched_frontmatter(markdown_text: str, date_str: str) -> str:
+    """Guarantee `enriched: YYYY-MM-DD` is present in YAML frontmatter without altering body."""
+    normalized = markdown_text.replace("\r\n", "\n")
+    extracted = _extract_raw_frontmatter(normalized)
+    if extracted is None:
+        return f"---\nenriched: {date_str}\n---\n\n{normalized.lstrip()}"
+
+    header, body = extracted
+    header_lines = header.split("\n")
+    replaced = False
+    new_header_lines: list[str] = []
+    for line in header_lines:
+        if re.match(r"^\s*enriched\s*:", line):
+            new_header_lines.append(f"enriched: {date_str}")
+            replaced = True
+        else:
+            new_header_lines.append(line)
+    if not replaced:
+        new_header_lines.append(f"enriched: {date_str}")
+
+    new_header = "\n".join(new_header_lines)
+    return f"---\n{new_header}\n---\n{body}"
 
 
 def strip_no_wiki(raw_text: str) -> Optional[str]:
@@ -730,6 +944,7 @@ def call_llm(
             {"role": "user", "content": user_prompt},
         ],
         "temperature": 0.2,
+        "timeout": DEFAULT_LLM_TIMEOUT_SECONDS,
         "drop_params": True,
     }
     if resolved["api_key"]:
@@ -842,13 +1057,416 @@ def apply_updates(
     return written
 
 
+def _resolve_enrich_max_pages(cli_value: Optional[int] = None) -> int:
+    if cli_value is not None and cli_value > 0:
+        return cli_value
+    raw = (os.environ.get("ENRICH_MAX_PAGES") or "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_ENRICH_MAX_PAGES
+
+
+def _load_web_search_module() -> Any:
+    """Import sibling `web_search.py` cleanly whether invoked via CLI or importlib."""
+    existing = sys.modules.get("web_search")
+    if existing is not None:
+        return existing
+    sibling = Path(__file__).resolve().parent / "web_search.py"
+    spec = importlib.util.spec_from_file_location("web_search", sibling)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not locate web_search module at {sibling}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["web_search"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _call_llm_json(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    cfg: Optional[dict[str, Any]] = None,
+) -> str:
+    """Invoke BYOK model in strict tool-free JSON mode (works cleanly on gemini-3.5-flash-lite)."""
+    import litellm  # type: ignore[import-untyped]
+
+    resolved = cfg if cfg is not None else resolve_ai_config()
+    if not resolved["api_key"] and not resolved["api_base"]:
+        raise RuntimeError(
+            "No AI API key configured. Set AI_API_KEY (or GEMINI_API_KEY / OPENAI_API_KEY / "
+            "ANTHROPIC_API_KEY / OPENROUTER_API_KEY) in your environment or GitHub Secrets."
+        )
+
+    kwargs: dict[str, Any] = {
+        "model": str(resolved["model"]),
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": 0.2,
+        "timeout": DEFAULT_LLM_TIMEOUT_SECONDS,
+        "drop_params": True,
+        "response_format": {"type": "json_object"},
+    }
+    if resolved["api_key"]:
+        kwargs["api_key"] = resolved["api_key"]
+    if resolved["api_base"]:
+        kwargs["api_base"] = resolved["api_base"]
+
+    response = litellm.completion(**kwargs)
+    raw_content = response.choices[0].message.content
+    if not raw_content:
+        raise RuntimeError("LLM returned an empty response.")
+    return str(raw_content)
+
+
+def _parse_query_plan(raw_response: str) -> EnrichQueryPlan:
+    text = raw_response.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    try:
+        return EnrichQueryPlan.model_validate_json(text)
+    except ValidationError:
+        repaired = _repair_llm_json(text)
+        if repaired == text:
+            raise
+        return EnrichQueryPlan.model_validate_json(repaired)
+
+
+def _extract_page_title_and_topic_summary(rel_path: str, raw_content: str) -> tuple[str, str]:
+    meta, body, _failed, _hdr = _parse_frontmatter(raw_content)
+    title = str(meta.get("title") or "").strip()
+    if not title:
+        for line in body.splitlines():
+            m = re.match(r"^#\s+(.+)$", line.strip())
+            if m:
+                title = m.group(1).strip()
+                break
+    if not title:
+        title = PurePosixPath(rel_path).stem.replace("-", " ").replace("_", " ").title()
+
+    # Strip existing librarian callouts and dated journal citations to keep Pass 1 focused on public topics
+    topic_lines: list[str] = []
+    in_librarian_callout = False
+    for line in body.splitlines():
+        stripped = line.strip()
+        if re.match(r"^>\s*\[!librarian\]", stripped, re.IGNORECASE):
+            in_librarian_callout = True
+            continue
+        if in_librarian_callout:
+            if stripped.startswith(">"):
+                continue
+            in_librarian_callout = False
+        cleaned_line = re.sub(r"\[\[\d{4}-\d{2}-\d{2}\]\]", "", line)
+        topic_lines.append(cleaned_line)
+
+    summary_parts: list[str] = [f"Title: {title}"]
+    if meta.get("type"):
+        summary_parts.append(f"Type: {meta['type']}")
+    if meta.get("tags"):
+        summary_parts.append(f"Tags: {meta['tags']}")
+    if meta.get("aliases"):
+        summary_parts.append(f"Aliases: {meta['aliases']}")
+    body_excerpt = "\n".join(topic_lines).strip()[:1600]
+    if body_excerpt:
+        summary_parts.append(f"Excerpt:\n{body_excerpt}")
+    return title, "\n".join(summary_parts)
+
+
+def plan_enrich_queries(
+    rel_path: str,
+    raw_content: str,
+    *,
+    cfg: dict[str, Any],
+) -> EnrichQueryPlan:
+    """Pass 1: Generate 1-3 concise, strictly impersonal public web search queries in JSON mode."""
+    _title, topic_summary = _extract_page_title_and_topic_summary(rel_path, raw_content)
+
+    system_prompt = (
+        "You plan strictly impersonal web search queries for an Obsidian personal wiki.\n"
+        "Respond ONLY with a valid JSON object matching:\n"
+        '{"queries": ["query 1", "query 2"], "skip_reason": ""}\n'
+        "Hard rules:\n"
+        "- Return 1 to 3 short, focused public-knowledge web search queries about the concepts, "
+        "books, tools, frameworks, or general topics in this page.\n"
+        "- NEVER include private personal names, emails, addresses, private relationships, "
+        "personal health details, or personal diary anecdotes in any query.\n"
+        "- If the page contains no public topics worth web research, return an empty `queries` "
+        "list and explain briefly in `skip_reason`.\n"
+        "- Keep Hebrew terms in Hebrew and English terms in English when helpful."
+    )
+    user_prompt = f"Page path: {rel_path}\n\n{topic_summary}"
+    raw_reply = _call_llm_json(system_prompt, user_prompt, cfg=cfg)
+    return _parse_query_plan(raw_reply)
+
+
+def _parse_enrich_annotation_output(raw_response: str) -> EnrichAnnotationOutput:
+    text = raw_response.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    try:
+        return EnrichAnnotationOutput.model_validate_json(text)
+    except ValidationError:
+        repaired = _repair_llm_json(text)
+        if repaired == text:
+            raise
+        return EnrichAnnotationOutput.model_validate_json(repaired)
+
+
+def _extract_urls_from_markdown(text: str) -> list[str]:
+    urls: list[str] = []
+    for match in _RAW_URL_RE.finditer(text):
+        candidate = match.group(0)
+        while candidate and candidate[-1] in ".,;:!?]}":
+            candidate = candidate[:-1]
+        while candidate.endswith(")") and candidate.count(")") > candidate.count("("):
+            candidate = candidate[:-1]
+        if candidate:
+            urls.append(candidate)
+    return urls
+
+
+def validate_enrich_annotations(
+    annotations: str,
+    search_results: list[Any],
+    ws_module: Any,
+) -> Optional[str]:
+    """Verify `annotations` has at least one `> [!librarian]` block and zero fabricated URLs."""
+    cleaned = annotations.replace("\r\n", "\n").strip()
+    if not cleaned:
+        return None
+
+    # Strip an accidental leading `## Librarian Annotations` heading before splicing
+    lines = cleaned.split("\n")
+    if lines and _LIBRARIAN_SECTION_HEADING_RE.match(lines[0]):
+        cleaned = "\n".join(lines[1:]).strip()
+
+    if not cleaned or not _LIBRARIAN_CALLOUT_RE.search(cleaned):
+        return None
+
+    allowed_urls = {
+        ws_module._normalize_url(getattr(item, "url", ""))
+        for item in search_results
+        if ws_module._normalize_url(getattr(item, "url", ""))
+    }
+    for cited in _extract_urls_from_markdown(cleaned):
+        norm = ws_module._normalize_url(cited)
+        if not norm or norm not in allowed_urls:
+            print(
+                f"Warning: Rejecting Librarian annotation citing unverified URL: {cited!r}",
+                file=sys.stderr,
+            )
+            return None
+
+    return cleaned
+
+
+def splice_librarian_annotations(
+    raw_content: str,
+    annotations: str,
+    date_str: str,
+) -> str:
+    """Deterministically replace or append `## Librarian Annotations` without touching user prose."""
+    normalized = raw_content.replace("\r\n", "\n")
+    extracted = _extract_raw_frontmatter(normalized)
+    if extracted is not None:
+        header, body = extracted
+        prefix = f"---\n{header}\n---\n"
+    else:
+        prefix = ""
+        body = normalized
+
+    body_lines = body.split("\n")
+    in_fence = False
+    section_start: Optional[int] = None
+    section_end: Optional[int] = None
+
+    for idx, line in enumerate(body_lines):
+        if _FENCE_RE.match(line):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if section_start is None:
+            if _LIBRARIAN_SECTION_HEADING_RE.match(line):
+                section_start = idx
+        else:
+            if re.match(r"^#{1,2}\s+", line):
+                section_end = idx
+                break
+
+    new_section_lines = ["## Librarian Annotations", "", *annotations.strip().split("\n")]
+
+    if section_start is not None:
+        before = body_lines[:section_start]
+        after = body_lines[section_end:] if section_end is not None else []
+        while before and before[-1].strip() == "":
+            before.pop()
+        while after and after[0].strip() == "":
+            after.pop(0)
+        parts: list[str] = []
+        if before:
+            parts.append("\n".join(before))
+        parts.append("\n".join(new_section_lines))
+        if after:
+            parts.append("\n".join(after))
+        new_body = "\n\n".join(parts) + "\n"
+    else:
+        trimmed_body = body.rstrip("\n")
+        if trimmed_body:
+            new_body = f"{trimmed_body}\n\n" + "\n".join(new_section_lines) + "\n"
+        else:
+            new_body = "\n".join(new_section_lines) + "\n"
+
+    # Preserve leading newline between frontmatter closing `---` and body if present
+    if prefix and body.startswith("\n") and not new_body.startswith("\n"):
+        new_body = "\n" + new_body
+
+    return stamp_enriched_frontmatter(prefix + new_body, date_str)
+
+
+def enrich_single_page(
+    vault_root: Path,
+    rel_path: str,
+    raw_content: str,
+    *,
+    cfg: dict[str, Any],
+    schema_text: str,
+    enrich_skill_text: str,
+    today_str: str,
+    search_fn: Optional[Callable[[list[str]], list[Any]]] = None,
+) -> Optional[WikiFileUpdate]:
+    """Run the 2-step tool-free enrich pipeline for a single eligible public wiki page."""
+    validate_wiki_output_path(vault_root, rel_path)
+    plan = plan_enrich_queries(rel_path, raw_content, cfg=cfg)
+    if not plan.queries:
+        return None
+
+    ws = _load_web_search_module()
+    results = search_fn(plan.queries) if search_fn is not None else ws.search_queries(plan.queries)
+    if not results:
+        return None
+
+    formatted_results = ws.format_search_results_for_prompt(results)
+    system_prompt = (
+        "You are the Endeavor AI Librarian writing substantive, document-specific `> [!librarian]` "
+        "prose annotations for a single public Obsidian wiki page.\n"
+        "Respond ONLY with a valid JSON object matching this exact schema:\n"
+        '{"annotations": "> [!librarian] Contextual Title\\n> Substantive 2-5 sentence prose citing [Source](https://...).", '
+        '"summary": "short one-line summary", "skip_reason": ""}\n'
+        "Hard rules:\n"
+        "- Return ONLY the new `> [!librarian] ...` callout block(s) in `annotations` — do NOT echo back the user's original page or frontmatter.\n"
+        "- Write meaningful, document-specific 2-5 sentence prose inside `> [!librarian] <Short Contextual Title>` callout(s) — NEVER bare link lists.\n"
+        "- Cite ONLY exact URLs that appear verbatim in `=== WEB SEARCH RESULTS ===`; never invent or alter URLs.\n"
+        "- Match the page's natural language (English, Hebrew, or bilingual).\n"
+        "- If the search results add no meaningful value to this page, return `annotations: \"\"` and explain in `skip_reason`.\n\n"
+        f"=== VAULT CONSTITUTION (wiki/SCHEMA.md) ===\n{schema_text}\n\n"
+        f"=== ACTIVE SKILL (wiki/skills/enrich.md) ===\n{enrich_skill_text}\n"
+    )
+    user_prompt = (
+        f"=== TARGET PAGE: {rel_path} ===\n{raw_content}\n\n"
+        f"=== QUERIES RUN ===\n{json.dumps(plan.queries, ensure_ascii=False)}\n\n"
+        f"=== WEB SEARCH RESULTS ===\n{formatted_results}"
+    )
+    raw_reply = _call_llm_json(system_prompt, user_prompt, cfg=cfg)
+    parsed = _parse_enrich_annotation_output(raw_reply)
+
+    verified_annotations = validate_enrich_annotations(parsed.annotations, results, ws)
+    if verified_annotations is None:
+        return None
+
+    spliced_content = splice_librarian_annotations(
+        raw_content, verified_annotations, today_str
+    )
+    return WikiFileUpdate(
+        path=rel_path,
+        content=spliced_content,
+        summary=parsed.summary or f"Enriched {rel_path} with web-grounded Librarian annotations",
+    )
+
+
+def run_enrich_mode(
+    vault_root: Path,
+    *,
+    cfg: dict[str, Any],
+    max_pages: int = DEFAULT_ENRICH_MAX_PAGES,
+    force_enrich: bool = False,
+    dry_run: bool = False,
+    search_fn: Optional[Callable[[list[str]], list[Any]]] = None,
+) -> list[str]:
+    """Enrich up to `max_pages` eligible public wiki pages using Python-side free web search."""
+    candidates = select_enrich_candidates(
+        vault_root, max_pages=max_pages, force_enrich=force_enrich
+    )
+    if not candidates:
+        print("No eligible public wiki pages to enrich.")
+        return []
+
+    schema_text = _read_text_if_exists(vault_root / "wiki" / "SCHEMA.md")
+    enrich_skill_text = _read_text_if_exists(vault_root / "wiki" / "skills" / "enrich.md")
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    updates: list[WikiFileUpdate] = []
+    for rel_path, page_path in candidates:
+        raw_content = page_path.read_text(encoding="utf-8")
+        try:
+            updated = enrich_single_page(
+                vault_root,
+                rel_path,
+                raw_content,
+                cfg=cfg,
+                schema_text=schema_text,
+                enrich_skill_text=enrich_skill_text,
+                today_str=today_str,
+                search_fn=search_fn,
+            )
+            if updated is not None:
+                updates.append(updated)
+        except Exception as exc:
+            status_code = getattr(exc, "status_code", None)
+            if _is_unsafe_path_error(exc) or (
+                isinstance(status_code, int) and status_code in (401, 403)
+            ):
+                raise
+            if status_code == 429:
+                if updates:
+                    print(
+                        f"Warning: Rate limited (429) on '{rel_path}'; "
+                        f"stopping batch early and saving {len(updates)} completed page(s).",
+                        file=sys.stderr,
+                    )
+                    break
+                raise
+            print(
+                f"Warning: Skipping enrichment for '{rel_path}' due to error: {exc}",
+                file=sys.stderr,
+            )
+
+    if not updates:
+        print("No wiki pages received new Librarian annotations.")
+        return []
+
+    combined = WikiCompileOutput(
+        updates=updates,
+        log_entry=f"Enriched {len(updates)} public wiki page(s) with web-grounded Librarian annotations",
+    )
+    return apply_updates(vault_root, combined, mode="enrich", dry_run=dry_run)
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Compile raw Endeavor journal entries into an Obsidian-compatible wiki."
     )
     parser.add_argument(
         "--mode",
-        choices=("ingest", "lint", "synthesize"),
+        choices=("ingest", "enrich", "lint", "synthesize"),
         default="ingest",
         help="Librarian skill to run (default: ingest).",
     )
@@ -869,9 +1487,35 @@ def main(argv: Optional[list[str]] = None) -> int:
         action="store_true",
         help="Validate and print planned updates without writing files.",
     )
+    parser.add_argument(
+        "--force-enrich",
+        action="store_true",
+        help="Re-enrich eligible public pages even if `enriched` >= `updated`.",
+    )
+    parser.add_argument(
+        "--max-pages",
+        type=int,
+        default=None,
+        help="Maximum number of pages to enrich in `--mode enrich` (default: ENRICH_MAX_PAGES or 5).",
+    )
     args = parser.parse_args(argv)
 
     vault_root = args.vault_dir.resolve()
+    cfg = resolve_ai_config()
+
+    if args.mode == "enrich":
+        max_pages = _resolve_enrich_max_pages(args.max_pages)
+        written = run_enrich_mode(
+            vault_root,
+            cfg=cfg,
+            max_pages=max_pages,
+            force_enrich=args.force_enrich,
+            dry_run=args.dry_run,
+        )
+        action_word = "Would write" if args.dry_run else "Wrote"
+        print(f"{action_word} {len(written)} wiki file(s): {', '.join(written) or '(none)'}")
+        return 0
+
     if args.source_dir is not None:
         source_dir = args.source_dir.resolve()
     elif (vault_root / "journal").is_dir():
@@ -902,7 +1546,6 @@ def main(argv: Optional[list[str]] = None) -> int:
             save_state(vault_root, state)
         return 0
 
-    cfg = resolve_ai_config()
     web_search_enabled = bool(cfg["enable_web_search"])
     system_prompt, user_prompt = _build_prompt(
         vault_root,

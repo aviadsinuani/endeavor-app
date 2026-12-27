@@ -13,6 +13,7 @@ on:
         type: choice
         options:
           - ingest
+          - enrich
           - lint
           - synthesize
 
@@ -59,16 +60,43 @@ jobs:
           AI_API_BASE: ${{ vars.AI_API_BASE || secrets.AI_API_BASE }}
           AI_MAX_CONTEXT_CHARS: ${{ vars.AI_MAX_CONTEXT_CHARS }}
           ENABLE_WEB_SEARCH: ${{ vars.ENABLE_WEB_SEARCH || 'false' }}
+          WEB_SEARCH_BACKEND: ${{ vars.WEB_SEARCH_BACKEND || 'auto' }}
+          ENRICH_MAX_PAGES: ${{ vars.ENRICH_MAX_PAGES || '5' }}
+          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
-          if [ -d "_journal_source" ]; then
+          if [ "$LIBRARIAN_MODE" = "enrich" ]; then
+            python scripts/compile_wiki.py --mode enrich
+          elif [ -d "_journal_source" ]; then
             python scripts/compile_wiki.py --mode "$LIBRARIAN_MODE" --source-dir _journal_source
           else
             python scripts/compile_wiki.py --mode "$LIBRARIAN_MODE"
           fi
+
+      - name: Run optional post-ingest web enrichment
+        if: ${{ (inputs.mode || 'ingest') == 'ingest' }}
+        continue-on-error: true
+        env:
+          ENABLE_WEB_ENRICH: ${{ vars.ENABLE_WEB_ENRICH || 'false' }}
+          AI_MODEL: ${{ vars.AI_MODEL || secrets.AI_MODEL || 'gemini/gemini-2.5-flash' }}
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          AI_API_BASE: ${{ vars.AI_API_BASE || secrets.AI_API_BASE }}
+          WEB_SEARCH_BACKEND: ${{ vars.WEB_SEARCH_BACKEND || 'auto' }}
+          ENRICH_MAX_PAGES: ${{ vars.ENRICH_MAX_PAGES || '5' }}
+          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          case "$(printf '%s' "${ENABLE_WEB_ENRICH}" | tr '[:upper:]' '[:lower:]')" in
+            true|1|yes|on)
+              python scripts/compile_wiki.py --mode enrich || echo "::warning::Post-ingest web enrichment failed; keeping ingest results."
+              ;;
+          esac
 
       - name: Commit updated wiki pages
         env:

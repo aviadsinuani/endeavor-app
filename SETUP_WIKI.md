@@ -32,12 +32,18 @@ In your **`endeavor-wiki`** repository on GitHub, open **Settings -> Secrets and
 
 ### Optional AI Variables (Repository Variables or Secrets)
 - **`AI_MODEL`** — Defaults to `gemini/gemini-2.5-flash`. Examples:
+  - `gemini/gemini-3.5-flash-lite` (Free-tier Gemini Flash-Lite — works seamlessly with `--mode enrich`!)
   - `gemini/gemini-2.5-flash` (Google Gemini)
   - `openai/gpt-4o-mini` (OpenAI)
   - `anthropic/claude-sonnet-4-20250514` (Anthropic)
   - `openrouter/google/gemini-2.5-flash` (OpenRouter)
 - **`AI_API_BASE`** — Only needed for custom or self-hosted OpenAI-compatible endpoints.
-- **`ENABLE_WEB_SEARCH`** — Optional repository variable (`true` / `false`, default `false`). When set to `true`, the Librarian enables live web search grounding (e.g., Gemini Google Search grounding, or LiteLLM `web_search_options` on other providers with automatic retry fallback if unsupported) to enrich **public topics** (books, tools, frameworks, places, concepts, general science/health) with clickable source links inside `> [!librarian] Librarian Annotation` callout blocks—never searching private names, personal relationships, private medical details, or `#no-wiki` content. When `false`, the Librarian can still add concise model-knowledge annotations without inventing URLs.
+- **`ENABLE_WEB_ENRICH`** *(recommended for free models, `$0` / no credit card)* — Set this repository variable to `true` to automatically run `--mode enrich` after nightly `ingest` (or run `enrich` manually anytime from the **Actions** tab). Python runs the web search directly via `scripts/web_search.py` and sends clean excerpts to your model in strict JSON mode (no paid native Google Search tool required):
+  - **Zero-setup free mode (default):** Leave `TAVILY_API_KEY` blank. Python automatically retrieves live web snippets with keyless `ddgs` + `en.wikipedia.org` / `he.wikipedia.org` REST summaries.
+  - **Optional Tavily Free Tier (richer paragraph excerpts, no credit card):** Create a free account at [tavily.com](https://tavily.com) (`1,000` free credits/month) and add **`TAVILY_API_KEY`** under **Secrets**.
+  - Optional tuning variables: **`WEB_SEARCH_BACKEND`** (`auto` | `tavily` | `ddgs` | `wikipedia`, default `auto`) and **`ENRICH_MAX_PAGES`** (default `5` pages per run).
+  - **Privacy Guarantee:** Python filters strictly in code before any search runs—only public archetypes (`concept`, `reference`, `book`, `decision`, `theme`, `project`) are eligible; `person`, `thought`, `chronicle`, `hub`, `#no-wiki`, and `#no-enrich` pages are never searched.
+- **`ENABLE_WEB_SEARCH`** — Optional repository variable (`true` / `false`, default `false`) for native provider search grounding during `ingest` (requires a provider plan that allows native search tools). For free models like `gemini/gemini-3.5-flash-lite`, keep `ENABLE_WEB_SEARCH=false` and use `ENABLE_WEB_ENRICH=true` instead.
 
 ### Optional: Read From a Separate Private Journal Repo
 Because your Journal (`endeavor-journal`) and Wiki (`endeavor-wiki`) stay cleanly decoupled:
@@ -49,14 +55,15 @@ Because your Journal (`endeavor-journal`) and Wiki (`endeavor-wiki`) stay cleanl
 *(If you don't set `JOURNAL_REPO`, you can instead drop raw notes into a `raw/` or `journal/` folder inside `endeavor-wiki` directly.)*
 
 ### Test a Manual Run
-Open the **Actions** tab in `endeavor-wiki` -> **Nightly AI Wiki Librarian** -> **Run workflow**, and pick `ingest`, `lint`, or `synthesize`.
+Open the **Actions** tab in `endeavor-wiki` -> **Nightly AI Wiki Librarian** -> **Run workflow**, and pick `ingest`, `enrich`, `lint`, or `synthesize`.
 
 ---
 
-## Step 3: Privacy Controls (`#no-wiki`)
+## Step 3: Privacy Controls (`#no-wiki` & `#no-enrich`)
 
 - Add `#no-wiki` at the top of a journal entry (or `tags: [no-wiki]` / `no_wiki: true` in YAML frontmatter) to exclude the entire day from AI compilation.
 - Add `#no-wiki` inside any individual `##` / `###` section to omit just that block — `scripts/compile_wiki.py` strips it **before** sending anything to your AI model.
+- Add `#no-enrich` (or `tags: [no-enrich]` / `no_enrich: true` in frontmatter) on any public wiki page to keep it out of `--mode enrich` web research. People (`type: person`), Thoughts (`type: thought`), Chronicles (`type: chronicle`), and Hubs (`type: hub`) are always excluded automatically.
 
 ---
 

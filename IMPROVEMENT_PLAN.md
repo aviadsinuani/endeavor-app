@@ -1106,5 +1106,58 @@ Goal: Strip remaining dead code, reduce bundle bloat, and replace hand-rolled ut
   - Add a unit test in `markdownPreprocess.test.ts` covering a custom callout title containing inline formatting followed by body text.
 - [x] Run backend `pytest -v`, `npm --prefix frontend run test`, and `npm --prefix frontend run build` with zero errors, and check off 20.5 in `IMPROVEMENT_PLAN.md`.
 
+---
+
+## Phase 21: Free Python-Side Web Search & Substantive Librarian Annotations (`--mode enrich`)
+
+> **Goal:** Give any free BYOK model (including `gemini/gemini-3.5-flash-lite`) real, \$0 / no-credit-card web access from Python inside GitHub Actions—bypassing paid native Google Search Grounding—and generate genuinely meaningful `> [!librarian]` prose annotations tailored to each document (not bare link dumps).
+
+### 21.1 Free Python Web Search Client (`wiki-vault-template/scripts/web_search.py`, `scripts/requirements.txt`)
+- [x] **Implement a clean, zero-credit-card search module (`wiki-vault-template/scripts/web_search.py`):**
+  - Support `WEB_SEARCH_BACKEND` (`auto` | `tavily` | `ddgs` | `wikipedia`, default `auto`):
+    1. **Tavily Free Tier** (`1,000` free credits/month, no credit card) when `TAVILY_API_KEY` is set — calls `https://api.tavily.com/search` (`search_depth="basic"`, `max_results=4`) returning clean titles, URLs, and full paragraph excerpts.
+    2. **Free Keyless Fallback (`ddgs` + Wikipedia REST API EN/HE):** Uses `ddgs` (`pip install ddgs`) for live web snippets + `en.wikipedia.org` / `he.wikipedia.org` REST summary API for reliable bilingual background context with zero API keys required.
+  - Add safe timeouts, polite rate-limiting, deduplication by URL, and strict character caps per snippet so Flash-Lite context stays fast and clean.
+  - Add `ddgs` and `requests` to `wiki-vault-template/scripts/requirements.txt`.
+
+### 21.2 Dedicated `--mode enrich` Pass & `wiki/skills/enrich.md` (`compile_wiki.py`, `.github/workflows/nightly-wiki.yml`, `SETUP_WIKI.md`)
+- [x] **Create `wiki-vault-template/wiki/skills/enrich.md`:**
+  - Instruct the Librarian to write **substantive, document-specific `> [!librarian]` callout annotations** — NEVER bare link lists:
+    - Tie every annotation directly to concepts, tools, books, trade-offs, or questions mentioned in the user's document (2–5 sentences of real explanatory value, practical context, or helpful nuance).
+    - Cite only verified URLs returned by Python's web search results (inline `[Source](https://...)` links inside/under the callout — never fabricate URLs).
+    - Match the page's natural language (English, Hebrew, or bilingual).
+    - Preserve all user/journal notes completely untouched; only add or refresh clearly marked `> [!librarian]` callouts and stamp `enriched: YYYY-MM-DD` in YAML frontmatter.
+- [x] **Add `--mode enrich` (and optional post-ingest enrichment) to `wiki-vault-template/scripts/compile_wiki.py`:**
+  - **Hard Privacy Filter in Python (before any web search runs):** Only select pages whose frontmatter `type` is in public knowledge archetypes (`concept`, `reference`, `book`, `decision`, `theme`, `project`), strictly excluding `person`, `chronicle`, `hub`, `SCHEMA.md`, `index.md`, `log.md`, and anything tagged `#no-wiki` or `no-enrich` / `#no-enrich`. Skip already-enriched pages whose `enriched` date >= `updated` date unless `--force-enrich` is passed (cap per run via `ENRICH_MAX_PAGES`, default `5`).
+  - **2-Step Tool-Free Pipeline (100% compatible with `gemini/gemini-3.5-flash-lite` in strict JSON mode):**
+    - *Pass 1 (Query Planning):* Send the page's title + non-private summary to the LLM (`response_format={"type": "json_object"}`) to produce 1–3 short, strictly impersonal web search queries.
+    - *Pass 2 (Search + Substantive Annotation):* Run Python `web_search.py` on those queries, then feed the page + retrieved text excerpts + `wiki/skills/enrich.md` to the LLM (`response_format={"type": "json_object"}`) to output the updated Markdown containing meaningful `> [!librarian]` annotations.
+  - Update `.github/workflows/nightly-wiki.yml` to expose `enrich` in `workflow_dispatch` mode choices, pass optional `TAVILY_API_KEY` + `WEB_SEARCH_BACKEND` + `ENRICH_MAX_PAGES` env vars, and optionally run `--mode enrich` after nightly `ingest` when `ENABLE_WEB_ENRICH` is enabled.
+  - Update `SETUP_WIKI.md` documenting how to use `gemini/gemini-3.5-flash-lite` + free `ddgs`/Wikipedia (zero setup) or optional free `TAVILY_API_KEY` (no credit card).
+
+### 21.3 Phase 21 Verification & Doc Sync
+- [x] Add unit tests in `backend/tests/test_wiki_backend.py` covering: (a) privacy filter skipping `person`, `chronicle`, `hub`, `#no-wiki`, and `#no-enrich` pages, (b) `web_search.py` Tavily vs `ddgs`/Wikipedia fallback with mocked HTTP responses, (c) `--mode enrich` 2-step flow running cleanly in strict JSON mode (no `googleSearch` tool param sent to `gemini/gemini-3.5-flash-lite`), and (d) `enriched` frontmatter skipping unchanged pages.
+- [x] Run `pytest -v` with zero errors, update `AGENTS.md` / `VISION.md` / `SETUP_WIKI.md`, and check off Phase 21 in `IMPROVEMENT_PLAN.md` per Rule #7.
+
+### 21.4 Phase 21 Review Fixes (`compile_wiki.py`, `web_search.py`, `nightly-wiki.yml`, `enrich.md`, Tests)
+- [x] **Deterministic annotation splicing & programmatic URL verification (`wiki-vault-template/scripts/compile_wiki.py`, `wiki/skills/enrich.md`):**
+  - Change Pass 2 (`enrich_single_page`) so the LLM returns **only** the new `> [!librarian]` callout block(s) via a small Pydantic schema (e.g., `EnrichAnnotationOutput` with `annotations: str`, `summary: str`, `skip_reason: str`), rather than echoing back the entire wiki page.
+  - Validate programmatically in Python that:
+    1. `annotations` actually contains at least one `> [!librarian]` callout (returning `None` / skipping if empty or missing).
+    2. Every `http(s)://...` URL cited in `annotations` matches a normalized URL returned by `web_search.py` for this page (rejecting/skipping or stripping unverified/fabricated URLs; never writing hallucinated links).
+  - Deterministically splice/replace only the `## Librarian Annotations` section at the bottom of the original `raw_content` (leaving the user's original frontmatter, body, headings, and `[[YYYY-MM-DD]]` citations **100% byte-for-byte untouched**) and stamp `enriched: YYYY-MM-DD` via `stamp_enriched_frontmatter`. Update `wiki/skills/enrich.md` to match.
+- [x] **Protect nightly `ingest` commits from post-ingest `enrich` failures & accept case-insensitive `ENABLE_WEB_ENRICH` (`wiki-vault-template/.github/workflows/nightly-wiki.yml`):**
+  - Normalize `ENABLE_WEB_ENRICH` case-insensitively (`true|1|yes|on`) to match `_parse_bool_env()`.
+  - Isolate optional post-ingest `--mode enrich` so a non-zero exit logs a warning (`continue-on-error: true` in its own step or guarded shell command) and still runs `Commit updated wiki pages` for the completed `ingest`.
+- [x] **Preserve already-enriched pages on mid-batch `429` rate limit (`wiki-vault-template/scripts/compile_wiki.py`):**
+  - In `run_enrich_mode`, keep failing fast on `401` / `403` / `UnsafeWikiPathError`, but on HTTP `429` log a warning, `break` out of the candidate loop, and still call `apply_updates` for any pages already collected in `updates` (only re-raising if `updates` is empty).
+- [x] **Hardening & hygiene (`compile_wiki.py`, `web_search.py`, `SETUP_WIKI.md`, `test_wiki_backend.py`):**
+  - Explicitly add `"thought"` to `EXCLUDED_ENRICH_ARCHETYPES`, mention it in `SETUP_WIKI.md`, and assert `wiki/thoughts/*.md` is skipped in `test_enrich_privacy_filter_and_freshness_skip`.
+  - Pass an explicit `timeout=90` to `litellm.completion` in `call_llm` and `_call_llm_json`.
+  - Avoid reading/parsing eligible files twice inside `select_enrich_candidates`.
+  - Pass Tavily auth via `Authorization: Bearer <key>` header in `web_search.py` (`search_tavily`) instead of embedding `api_key` in the JSON body.
+  - Update & expand `backend/tests/test_wiki_backend.py` to test: (a) deterministic user-body preservation + replacing existing `## Librarian Annotations`, (b) rejection of hallucinated URLs not in search results, (c) mid-batch `429` committing already-completed enrichments, and (d) `thought` page exclusion.
+- [x] Run backend `pytest -v` with zero errors and check off 21.4 in `IMPROVEMENT_PLAN.md`.
+
 ### Future Polish Backlog
 - [ ] **Iterative Journal Design Improvements:** Ongoing visual refinement of all 5 journal styles (material realism, mobile touch ergonomics, animation polish, contrast tuning, and potential future themes) as daily usage highlights improvements.
