@@ -37,6 +37,9 @@ description: Comprehensive architecture, design philosophy, data model, security
 ### Repository Structure
 ```text
 endeavor-app/
+├── .agents/
+│   ├── brain/                       # Project Second Brain (index.md, active-context.md, architecture/, decisions/, gotchas/, log.md)
+│   └── skills/                      # Workspace skills (endeavor-pipeline, project-second-brain, brainstorming, systematic-debugging, verification-before-completion, receiving-code-review)
 ├── AGENTS.md                        # This file (auto-read project context for AI chats)
 ├── VISION.md                        # Human-facing product vision, capabilities & roadmap (don't read unless updating)
 ├── README.md                        # Setup, local dev, cloud/Tailscale deployment & backups
@@ -61,7 +64,8 @@ endeavor-app/
 │   │       ├── 0004_session_version_and_tz_timestamps.py
 │   │       ├── 0005_user_journal_prefs.py
 │   │       ├── 0006_todo_activity_and_long_titles.py
-│   │       └── 0007_user_wiki_prefs.py
+│   │       ├── 0007_user_wiki_prefs.py
+│   │       └── 0008_agent_keys_proposals_and_missions.py
 │   └── app/
 │       ├── main.py                  # FastAPI app, lifespan migrations, rate limiter, CORS, routers, SPA serving
 │       ├── config.py                # pydantic-settings config, Postgres URL normalization, secrets, Fernet key
@@ -69,19 +73,21 @@ endeavor-app/
 │       ├── migrations.py            # Safe startup/CLI Alembic runner + legacy DB auto-stamp
 │       ├── claim_legacy.py          # Legacy single-user node claiming helper
 │       ├── rate_limit.py            # slowapi rate limiter
-│       ├── models.py                # SQLModel tables (User + journal_prefs/wiki_prefs, TodoNode, OAuthToken)
+│       ├── models.py                # SQLModel tables (User, TodoNode, OAuthToken, AgentApiKey, AgentActionProposal)
 │       ├── schemas.py               # Pydantic request/response schemas & validators
-│       ├── auth.py                  # Argon2id hashing, signed cookies (remember_me + sliding renewal), Fernet crypto
+│       ├── auth.py                  # Argon2id hashing, signed cookies, Fernet crypto, scoped Bearer Agent API keys
 │       ├── google_calendar.py       # App-level client config + per-user encrypted OAuth & API client
 │       ├── google_drive.py          # Per-user encrypted Google Drive (drive.file) OAuth & token broker
 │       ├── services/
+│       │   ├── agent_service.py     # AI agent context, Review/Free-Range action sandbox, proposals & missions
 │       │   ├── github_pat.py        # Parameterized per-user encrypted GitHub PAT broker ("github" & "github_wiki")
 │       │   ├── todo_service.py      # Recursive todo tree, auto-sorting, local day bounds & export builders
 │       │   └── google_oauth.py      # Shared Google OAuth broker (locks, refresh, shared-client-safe revoke)
 │       └── routers/
 │           ├── auth.py              # /api/auth/{me,register,login,logout}
-│           ├── account.py           # /api/account/{profile,preferences,wiki-preferences,password,logout-all,export,""}
-│           ├── todos.py             # /api/todos recursive CRUD, /reorder, and /activity?date=
+│           ├── account.py           # /api/account/{profile,preferences,wiki-preferences,password,logout-all,export,agent-keys,""}
+│           ├── agent.py             # /api/agent/{context,actions,missions} + /api/account/agent-proposals/{approve,dismiss}
+│           ├── todos.py             # /api/todos recursive CRUD, /missions, /reorder, and /activity?date=
 │           ├── calendar.py          # /api/calendar/{status,auth,auth/start,auth/callback,events}
 │           ├── journal.py           # /api/journal/{status,auth,token,github/*} (zero diary text)
 │           └── wiki.py              # /api/wiki/github/{status,connect,auth,token} (independent Wiki Vault broker)
@@ -100,15 +106,16 @@ endeavor-app/
         ├── api.ts                   # Fetch wrapper (credentials: include, 401 session event handling)
         ├── App.tsx                  # Auth gate, lazy-loaded panels, wouter nav params (?tab=wiki, ?tab=journal&date=), 5-tab mobile nav
         ├── hooks/                   # useMediaQuery, useSyncedPreferences, useJournalPreferences, useWikiPreferences, useJournalSync
-        ├── lib/                     # frontmatter.ts, lazyRetry.ts, githubCommon.ts, markdownPreprocess.ts, journalTokenCache.ts, journalDb.ts, googleDriveJournal.ts, githubJournal.ts, journalMigration.ts, journalActivityLog.ts, wikiDb.ts, githubWiki.ts, wikiGraph.ts, __tests__/
+        ├── lib/                     # frontmatter.ts, lazyRetry.ts, githubCommon.ts, markdownPreprocess.ts, agentFormatters.ts, journalTokenCache.ts, journalDb.ts, googleDriveJournal.ts, githubJournal.ts, journalMigration.ts, journalActivityLog.ts, wikiDb.ts, githubWiki.ts, wikiGraph.ts, __tests__/
         └── components/
             ├── GrayFogBackground.tsx
             ├── LoginScreen.tsx      # Sign In / Create Account tabs, Stay signed in toggle, optional invite code
-            ├── TodoPanel.tsx        # Nested todo view + subcomponents in components/todos/
-            ├── CalendarPanel.tsx    # react-day-picker v9 + Google Calendar CRUD in components/calendar/
+            ├── TodoPanel.tsx        # Nested todo view, My Lists | ✦ Missions switcher, LibrarianProposalsBanner & subcomponents in components/todos/
+            ├── CalendarPanel.tsx    # react-day-picker v9, LibrarianProposalsBanner & Google Calendar CRUD in components/calendar/
             ├── JournalPanel.tsx     # Shared journal engine + 5 React.lazy theme shells in components/journal/themes/
-            ├── WikiPanel.tsx        # Shared Library/Wiki engine + Reader, lazy Graph View & 6 lazy theme shells in components/wiki/
-            ├── AccountPanel.tsx     # Profile, Integrations (Calendar, Drive, Journal GitHub, Wiki GitHub), Security, Export & Delete in components/account/
+            ├── WikiPanel.tsx        # Shared Library/Wiki engine (?tab=wiki&page= deep-links), Reader, lazy Graph View & 6 lazy theme shells in components/wiki/
+            ├── AccountPanel.tsx     # Profile, Integrations (Calendar, Drive, Journal GitHub, Wiki GitHub), AI Agents (AgentKeysCard), Security, Export & Delete in components/account/
+            ├── agent/               # LibrarianProposalsBanner (todo & calendar 1-tap approve/dismiss inbox)
             └── ui/                  # AppearanceSheet, ChunkErrorBoundary, ConfirmDialog, CrimsonStar
 ```
 
@@ -117,10 +124,12 @@ endeavor-app/
 ## 3. How the App Works in Detail
 
 ### A. Database & Alembic Migrations (`backend/app/models.py`, `backend/app/migrations.py`)
-Three SQLModel tables power Endeavor:
+Five SQLModel tables power Endeavor:
 1. **`users`**: `id`, `email` (unique, indexed), `display_name`, `password_hash` (Argon2id), `timezone` (default `"UTC"`), `token_version`, `journal_prefs` (nullable JSON string storing only `{ theme, mode, font, size, storage_provider }` — zero diary text), `wiki_prefs` (nullable JSON string storing only `{ theme, mode, font, size }` — zero wiki text), `created_at`.
-2. **`todonode`**: `id`, `user_id` (FK -> `users.id` `ON DELETE CASCADE`, indexed), `parent_id` (self-referencing FK -> `todonode.id` `ON DELETE CASCADE`, indexed), `title` (up to 1000 chars), `is_list`, `is_completed`, `due_date`, `position`, `created_at` (tz-aware UTC), `completed_at` (tz-aware UTC, nullable).
+2. **`todonode`**: `id`, `user_id` (FK -> `users.id` `ON DELETE CASCADE`, indexed), `parent_id` (self-referencing FK -> `todonode.id` `ON DELETE CASCADE`, indexed), `title` (up to 1000 chars), `is_list`, `is_completed`, `due_date`, `position`, `created_at` (tz-aware UTC), `completed_at` (tz-aware UTC, nullable), `created_by` (`"user"` | `"agent"`), `is_mission_root` (`bool`), `mission_cadence` (`"daily"` | `"weekly"` | `"monthly"`), `mission_period`, `agent_reason`.
 3. **`oauthtoken`**: `id`, `user_id` (FK -> `users.id` `ON DELETE CASCADE`, indexed), `provider` (e.g., `"google_calendar"`, `"google_drive"`, `"github"`, `"github_wiki"`), `account_email`, `token_json` (Fernet-encrypted ciphertext), `updated_at`, with unique constraint `(user_id, provider)`.
+4. **`agent_api_keys`**: `id`, `user_id` (FK -> `users.id` `ON DELETE CASCADE`, indexed), `name`, `key_prefix` (`endv_xxxxxxxx`), `key_hash` (SHA-256 hex digest, unique, indexed — plaintext never stored), `scopes` (JSON list), `require_review` (`bool`, default `True`), `is_revoked`, `last_used_at`, `created_at`.
+5. **`agent_action_proposals`**: `id`, `user_id` (FK -> `users.id` `ON DELETE CASCADE`, indexed), `agent_key_id` (nullable FK -> `agent_api_keys.id` `ON DELETE SET NULL`), `agent_name`, `target_type` (`"todo"` | `"calendar"`), `action` (`"create"` | `"update"` | `"delete"`), `payload_json`, `reason`, `status` (`"pending"` | `"approved"` | `"dismissed"` | `"applied"` | `"failed"`), `error_detail`, `created_at`, `resolved_at`.
 
 **Migration safety design:**
 - `app/config.py` normalizes cloud `postgres://` and `postgresql://` URLs to `postgresql+psycopg://` automatically.
@@ -139,7 +148,7 @@ Three SQLModel tables power Endeavor:
 ### C. Recursive Nested To-Do Lists (`routers/todos.py`, `TodoPanel.tsx`)
 - Every `/api/todos` endpoint injects `current_user = Depends(get_current_user)` and scopes all queries, validations, and mutations strictly to `TodoNode.user_id == current_user.id` (cross-user IDs return `404`).
 - Top-level nodes (`parent_id = None`) are always lists (`is_list = True`). Inside any list, users can add either tasks (`is_list = False`, with optional `due_date`) or nested sub-lists (`is_list = True`) to unlimited depth.
-- `GET /api/todos?parent_id=<id>` loads the user's nodes in one query, builds an O(N) in-memory adjacency map, computes memoized recursive descendant stats (`total_tasks`, `completed_tasks`, `completion_percent`), sorts siblings (`lists` -> active tasks by `position` -> completed tasks at bottom), and returns `{ current, breadcrumbs, items }`.
+- `GET /api/todos?parent_id=<id>` loads the user's nodes in one query, builds an O(N) in-memory adjacency map, computes memoized recursive descendant stats (`total_tasks`, `completed_tasks`, `completion_percent`), excludes `is_mission_root == True` lists from root (`parent_id=None`), sorts siblings (`lists` -> active tasks by `position` -> completed tasks at bottom), and returns `{ current, breadcrumbs, items }`. `GET /api/todos/missions` returns the user's 3 routine mission buckets (`daily`, `weekly`, `monthly`) with tasks, completion stats, `mission_period`, and `agent_reason`.
 - `POST /api/todos/reorder` validates ownership & shared `parent_id` and atomically persists drag-and-drop `position` indices. `GET /api/todos/activity?date=YYYY-MM-DD` returns non-list tasks created or completed on that local day (in `current_user.timezone`).
 - `TodoPanel.tsx` supports multi-line auto-growing task descriptions (`whitespace-pre-wrap`), a collapsible `+ New List / + Add Task` composer, `@dnd-kit` drag-and-drop with `GripVertical` touch handles, optimistic auto-bottom sorting on completion, and permanent logging of finished tasks into today's local journal `.md` entry (`journalActivityLog.ts`).
 - `PATCH /api/todos/{id}` prevents self-parenting, moving a list into its own descendant, or placing a non-list at root.
@@ -164,9 +173,14 @@ Three SQLModel tables power Endeavor:
 ### F. Independent Library / Wiki Vault & BYOK AI Librarian (`routers/wiki.py`, `WikiPanel.tsx`, `wiki-vault-template/`, `SETUP_WIKI.md`)
 - **Decoupled Storage & Zero Server Wiki Content:** Reuses `services/github_pat.py` parameterized by `provider_key = "github_wiki"` (default repo `endeavor-wiki`, branch `main`, allowing read-only or read-write PATs) completely isolated from Journal's `provider = "github"` token and cleaned up on `DELETE /api/account`. Exposes `GET /api/wiki/github/status`, `POST /api/wiki/github/connect`, `DELETE /api/wiki/github/auth`, and rate-limited `POST /api/wiki/github/token` (`Cache-Control: no-store`, `401` without `X-App-Auth-Required: 1` when disconnected). Per-user appearance preferences (`theme`, `mode`, `font`, `size`) persist on `User.wiki_prefs` via `PATCH /api/account/wiki-preferences` and appear in `/api/auth/me` and `/api/account/export`.
 - **Fast Incremental Browser Sync, Obsidian Reader & Interactive Graph (`githubWiki.ts`, `wikiDb.ts`, `wikiGraph.ts`, `WikiPanel.tsx`):** Fetches the vault tree in 1 Git Trees API call (`?recursive=1`), caches `wiki/**/*.md` + `wiki/vault.json` in IndexedDB (`endeavor:wiki:v1:{userId}:...`) keyed by blob `sha` (purged on disconnect or account deletion), and clears RAM-only tokens via `journalTokenCache.ts`. Switches cleanly between full-canvas **Graph View** (`react-force-graph-2d` with Global/Local modes, custom per-theme LOTM symbols, open-ended 4-level `wiki/vault.json` medallion resolver, and Zoom LOD) and spacious **Reader** (`remark-wiki-link` clickable `[[wikilinks]]`, `[[YYYY-MM-DD]]` jumping to `?tab=journal&date=YYYY-MM-DD`, Backlinks, Back/Forward history, collapsible folder explorer, and Hebrew+English BiDi). Lazily loads 6 theme shells (`WikiDefaultShell`, `HallOfEchoesShell`, `WhiteTowerShell`, `ChanisGateShell`, `BacklundScriptoriumShell`, `MindIslandShell`) synced via `useWikiPreferences.ts`; excludes `wiki-theme-*.{js,css}` and `wiki-graph-*.{js,css}` from upfront Workbox precache (`CacheFirst` on demand + stale-theme cache pruning).
-- **Standalone Obsidian Vault Starter (`wiki-vault-template/`):** Ships `wiki/SCHEMA.md`, `wiki/vault.json`, `wiki/index.md`, `wiki/log.md`, modular `wiki/skills/{ingest,enrich,lint,synthesize}.md`, a free Python web search helper (`scripts/web_search.py` supporting Tavily free tier with keyless `ddgs` + Wikipedia EN/HE fallback), a BYOK compiler (`scripts/compile_wiki.py` defaulting to `gemini/gemini-3.5-flash-lite`, using `litellm`, `pydantic`, `python-frontmatter` with incremental `wiki/.state.json` git diff tracking, pre-LLM `#no-wiki` stripping, strict `wiki/` path-traversal guards, transient `502`/`503`/`504`/timeout exponential-backoff retries via `AI_MAX_RETRIES`, ordered same/cross-provider failover via `AI_FALLBACK_MODELS` including `GROQ_API_KEY`, `> [!librarian]` external-knowledge separation, opt-in `ENABLE_WEB_SEARCH` native grounding, and `--mode enrich` 2-step tool-free JSON enrichment with hard Python privacy filtering and deterministic annotation splicing), and `.github/workflows/nightly-wiki.yml`.
+- **Standalone Obsidian Vault Starter (`wiki-vault-template/`):** Ships `wiki/SCHEMA.md`, `wiki/vault.json`, `wiki/index.md`, `wiki/log.md`, `wiki/missions/{index,daily,weekly,monthly}.md`, modular `wiki/skills/{ingest,enrich,lint,synthesize,actions,missions}.md`, a free Python web search helper (`scripts/web_search.py` supporting Tavily free tier with keyless `ddgs` + Wikipedia EN/HE fallback), a resilient Endeavor Agent API client (`scripts/endeavor_client.py` with 60s Render cold-start wake-up retries), a BYOK compiler (`scripts/compile_wiki.py` defaulting to `gemini/gemini-3.5-flash-lite`, using `litellm`, `pydantic`, `python-frontmatter` with incremental `wiki/.state.json` git diff tracking, pre-LLM `#no-wiki` stripping, strict `wiki/` path-traversal guards, transient `502`/`503`/`504`/timeout exponential-backoff retries via `AI_MAX_RETRIES`, ordered same/cross-provider failover via `AI_FALLBACK_MODELS` including `GROQ_API_KEY`, `> [!librarian]` external-knowledge separation, opt-in `ENABLE_WEB_SEARCH` native grounding, `--mode enrich` 2-step tool-free JSON enrichment with hard Python privacy filtering and deterministic annotation splicing, plus `--mode actions` and `--mode missions --cadence auto|daily|weekly|monthly` with Shabbat-anchored Saturday weekly scheduling), `.github/workflows/nightly-wiki.yml`, and `.github/workflows/librarian-routines.yml`.
 
-### G. Frontend PWA & Single-Server Serving (`main.py`, `App.tsx`)
+### G. AI Agent Access, Proposal Review & Routine Missions (`auth.py`, `services/agent_service.py`, `routers/agent.py`, `routers/account.py`)
+- **Scoped Bearer Agent Keys (`/api/account/agent-keys`):** Users mint named `endv_...` Bearer keys (plaintext shown once; only SHA-256 hash stored in `agent_api_keys`), toggle `require_review` (`True` Review mode ↔ `False` Free Range mode), and revoke keys anytime (`Cache-Control: no-store`). `/api/agent/*` strictly requires `Authorization: Bearer endv_...` (never accepts session cookies; `401` omits `X-App-Auth-Required`).
+- **Context, Sandbox Actions & Missions (`/api/agent/{context,actions,missions}`):** Rate-limited, `Cache-Control: no-store`. `GET /api/agent/context` returns `timezone`, full todo tree (with `created_by` & `is_mission_root`), active `missions`, upcoming 7-day Calendar events (omitted cleanly if unconnected), and `pending_proposals`. `POST /api/agent/actions` enforces per-key scopes, delete caps (max 15 actions, max 5 deletes, non-empty user list delete guard), and the sandbox boundary (`require_review=True` auto-applies AI-owned todo operations and queues user-owned todos + all Calendar operations as `"pending"` proposals; `require_review=False` applies directly). `POST /api/agent/missions` idempotently upserts/rotates `daily`/`weekly`/`monthly` mission lists without duplicating periods.
+- **Proposal Review Inbox (`/api/account/agent-proposals`) & Frontend UI (`AgentKeysCard.tsx`, `MissionsSection.tsx`, `LibrarianProposalsBanner.tsx`):** User-session `GET`, `POST /{id}/approve` (executes queued todo/calendar action), and `POST /{id}/dismiss`. In the UI, `Account -> AI Agents` mints one-time `endv_...` keys, toggles Review ↔ Free Range per key, and revokes keys via `ConfirmDialog`; `Lists` provides a `My Lists` | `✦ Missions` segmented switcher (`Daily` | `Weekly` | `Monthly` with plain-English period labels, Astral Gold 100% progress, expandable `Why:` Librarian reasoning, automatic Journal `## Activity Log` recording on check-off, `Library Log` deep-links to `?tab=wiki&page=missions/{cadence}`, and `✦ AI` badges on AI-created lists/tasks); and collapsible `✦ Librarian Proposals (N)` banners sit at the top of `Lists` and `Calendar` for 1-tap Approve/Dismiss with Hebrew+English BiDi support.
+
+### H. Frontend PWA & Single-Server Serving (`main.py`, `App.tsx`)
 - In `backend/app/main.py`, all `/api/*` routers are registered first. When `frontend/dist/index.html` exists, FastAPI mounts `/assets` and serves root static PWA files (`/manifest.json`, `/sw.js`, `/icon.svg` with `Cache-Control: no-cache` on `sw.js`, `manifest.json`, and `index.html`), falling back to `index.html` for client routes while ensuring unknown `/api/*` paths always return JSON `404`.
 - **Responsive Navigation:** Mobile (`< lg`) uses a fixed 5-tab bottom bar (`Lists` | `Calendar` | `Journal` | `Library` | `Account`) with iOS safe-area inset padding; desktop (`>= lg`) defaults to a 12-column **Split** view (`Lists` 7 cols + `Calendar` 5 cols) with header pills to switch between `Split`, `Lists`, `Calendar`, `Journal`, `Library`, and `Account`.
 
@@ -196,4 +210,4 @@ Three SQLModel tables power Endeavor:
 4. **Stay package-first & minimal:** Check current library docs before adding code; reuse existing packages (`date-fns`, `react-day-picker`, `lucide-react`, `sqlmodel`, `pwdlib`, `itsdangerous`, etc.) rather than writing custom utilities.
 5. **Preserve the Gray Fog & Crimson Star aesthetic and mobile smoothness:** Keep interactive elements cohesive with the `.crimson-*` tokens in `frontend/src/index.css`, maintain high text contrast, respect `prefers-reduced-motion`, and never add battery-heavy background shaders on mobile.
 6. **Verify both dev and prod builds:** After changes, confirm `npm run build` (`tsc -b && vite build`) passes cleanly and backend migrations/endpoints work on both fresh and pre-existing databases.
-7. **Keep `AGENTS.md` and `VISION.md` up to date (without wasting context):** Do **not** read `VISION.md` during routine bug fixes or minor tasks. Only when adding/changing user-facing features, architecture decisions, tables, or dependencies, make small targeted updates to `AGENTS.md` (technical reference) and the relevant section of `VISION.md` (user-facing capabilities & roadmap) at the end of the task.
+7. **Keep `AGENTS.md`, `VISION.md`, and `.agents/brain/` up to date (without wasting context):** Do **not** read `VISION.md` during routine bug fixes or minor tasks. Read `.agents/brain/index.md` and `.agents/brain/active-context.md` when starting substantial planning, coding, or reviews. Only when adding/changing user-facing features, architecture decisions, tables, gotchas, or dependencies, make small targeted updates to `AGENTS.md` (technical reference), the relevant section of `VISION.md` (user-facing capabilities & roadmap), and `.agents/brain/` (per `.agents/skills/project-second-brain/SKILL.md`) at the end of the task.

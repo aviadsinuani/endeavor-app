@@ -25,7 +25,7 @@ from .google_drive import (
 )
 from .migrations import run_migrations
 from .rate_limit import limiter
-from .routers import account, auth, calendar, journal, todos, wiki
+from .routers import account, agent, auth, calendar, journal, todos, wiki
 
 logger = logging.getLogger("endeavor.main")
 
@@ -139,6 +139,8 @@ app.add_middleware(
 # API routes always registered before static/SPA fallback
 app.include_router(auth.router)
 app.include_router(account.router)
+app.include_router(agent.router)
+app.include_router(agent.proposals_router)
 app.include_router(todos.router)
 app.include_router(calendar.router)
 app.include_router(journal.router)

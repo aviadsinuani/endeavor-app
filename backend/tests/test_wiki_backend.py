@@ -654,6 +654,28 @@ def test_compile_wiki_repairs_invalid_json_escapes_from_llm():
     assert r"C:\users\path" in parsed.updates[0].content
     assert "\nand line 2\nraw line 3\twith tab\x0bctrl\x1besc" in parsed.updates[0].content
 
+    # Unescaped double quotes inside JSON strings (Hebrew gershayim, English quotes,
+    # and unescaped YAML frontmatter arrays like sources: ["[[2026-12-27]]", "[[2026-12-28]]"])
+    raw_quotes = (
+        '{\n'
+        '  "updates": [\n'
+        '    {\n'
+        '      "path": "wiki/topics/quotes.md",\n'
+        '      "content": "---\\ntype: concept\\nsources: ["[[2026-12-27]]", "[[2026-12-28]]"]\\n---\\n'
+        'Served in צה"ל and read "Dune", then noted {"ok": "yes"}\\nDone.",\n'
+        '      "summary": "Handled unescaped quotes."\n'
+        '    }\n'
+        '  ],\n'
+        '  "log_entry": "Repaired unescaped quotes in wiki/topics/quotes.md.",\n'
+        '  "notes": null\n'
+        '}'
+    )
+    parsed_quotes = cw.parse_llm_output(raw_quotes)
+    assert len(parsed_quotes.updates) == 1
+    assert 'sources: ["[[2026-12-27]]", "[[2026-12-28]]"]' in parsed_quotes.updates[0].content
+    assert 'צה"ל' in parsed_quotes.updates[0].content
+    assert 'read "Dune", then noted {"ok": "yes"}' in parsed_quotes.updates[0].content
+
     # Genuinely invalid schema (unsafe path) must still fail Pydantic validation
     bad_path_raw = '{"updates": [{"path": "../evil.md", "content": "x"}], "log_entry": "bad"}'
     with pytest.raises(ValidationError):
@@ -1714,3 +1736,456 @@ def test_compile_wiki_skips_unconfigured_cross_provider_fallback_without_key_lea
     assert calls[1]["api_key"] == "gem-only-secret"
     stderr_out = capsys.readouterr().err
     assert "Skipping fallback model 'groq/llama-3.3-70b-versatile'" in stderr_out
+
+
+def _load_endeavor_client_module():
+    script_path = (
+        Path(__file__).resolve().parents[2]
+        / "wiki-vault-template"
+        / "scripts"
+        / "endeavor_client.py"
+    )
+    spec = importlib.util.spec_from_file_location("endeavor_client_under_test", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_endeavor_client_cold_start_retry_and_auth_fail_fast():
+    ec = _load_endeavor_client_module()
+
+    # Gracefully returns None when env vars are unset
+    assert ec.EndeavorClient.from_env({}) is None
+    assert ec.EndeavorClient.from_env({"ENDEAVOR_API_URL": "https://app.example.com"}) is None
+
+    client = ec.EndeavorClient.from_env(
+        {
+            "ENDEAVOR_API_URL": "https://endeavor.onrender.com/",
+            "ENDEAVOR_AGENT_KEY": "endv_test_key_1234567890",
+        }
+    )
+    assert client is not None
+    assert client.base_url == "https://endeavor.onrender.com"
+    assert client.timeout == 60.0
+
+    # Cold-start wake-up: 502 -> 503 -> 200 succeeds with [5, 15] backoff
+    sleeps: list[int] = []
+    req_calls: list[dict] = []
+
+    def _fake_request(**kwargs):
+        req_calls.append(kwargs)
+        if len(req_calls) == 1:
+            return _mock_response(502, {"detail": "Bad Gateway"})
+        if len(req_calls) == 2:
+            return _mock_response(503, {"detail": "Service waking up"})
+        return _mock_response(200, {"timezone": "Asia/Jerusalem", "todos": []})
+
+    with (
+        patch.object(ec, "_sleep", side_effect=sleeps.append),
+        patch.object(ec.requests, "request", side_effect=_fake_request),
+    ):
+        ctx = client.get_context()
+
+    assert ctx["timezone"] == "Asia/Jerusalem"
+    assert sleeps == [5, 15]
+    assert len(req_calls) == 3
+    assert req_calls[0]["timeout"] == 60.0
+    assert req_calls[0]["headers"]["Authorization"] == "Bearer endv_test_key_1234567890"
+    assert req_calls[0]["url"] == "https://endeavor.onrender.com/api/agent/context"
+
+    # 401 fails fast with zero retries and zero sleep
+    sleeps_401: list[int] = []
+    calls_401: list[dict] = []
+
+    def _fake_401(**kwargs):
+        calls_401.append(kwargs)
+        res = _mock_response(401, {"detail": "Revoked key"})
+        res.reason = "Unauthorized"
+        return res
+
+    with (
+        patch.object(ec, "_sleep", side_effect=sleeps_401.append),
+        patch.object(ec.requests, "request", side_effect=_fake_401),
+    ):
+        with pytest.raises(ec.EndeavorClientError) as exc_info:
+            client.get_context()
+    assert exc_info.value.status_code == 401
+    assert len(calls_401) == 1
+    assert sleeps_401 == []
+
+
+def test_resolve_mission_cadences_shabbat_saturday_and_monthly_day_one():
+    from datetime import datetime, timezone
+
+    cw = _load_compile_wiki_module()
+
+    # Monday Dec 28, 2026 -> daily only
+    mon = datetime(2026, 12, 28, 6, 0, tzinfo=timezone.utc)
+    assert cw.resolve_mission_cadences("auto", "Asia/Jerusalem", now_utc=mon) == [
+        ("daily", "2026-12-28")
+    ]
+
+    # Saturday (Shabbat) Dec 26, 2026 -> daily + weekly (shabbat-2026-12-26)
+    sat = datetime(2026, 12, 26, 6, 0, tzinfo=timezone.utc)
+    assert cw.resolve_mission_cadences("auto", "Asia/Jerusalem", now_utc=sat) == [
+        ("daily", "2026-12-26"),
+        ("weekly", "shabbat-2026-12-26"),
+    ]
+
+    # Timezone boundary: Friday 22:30 UTC is already Saturday 00:30 in Asia/Jerusalem (UTC+2)
+    fri_late_utc = datetime(2026, 12, 25, 22, 30, tzinfo=timezone.utc)
+    assert cw.resolve_mission_cadences("auto", "Asia/Jerusalem", now_utc=fri_late_utc) == [
+        ("daily", "2026-12-26"),
+        ("weekly", "shabbat-2026-12-26"),
+    ]
+
+    # 1st of month (Friday Jan 1, 2027) -> daily + monthly
+    jan1 = datetime(2027, 1, 1, 6, 0, tzinfo=timezone.utc)
+    assert cw.resolve_mission_cadences("auto", "Asia/Jerusalem", now_utc=jan1) == [
+        ("daily", "2027-01-01"),
+        ("monthly", "2027-01"),
+    ]
+
+    # Saturday that is also the 1st of the month (Aug 1, 2026) -> all three!
+    sat_first = datetime(2026, 8, 1, 6, 0, tzinfo=timezone.utc)
+    assert cw.resolve_mission_cadences("auto", "Asia/Jerusalem", now_utc=sat_first) == [
+        ("daily", "2026-08-01"),
+        ("weekly", "shabbat-2026-08-01"),
+        ("monthly", "2026-08"),
+    ]
+
+
+def test_compile_wiki_actions_and_missions_modes_validation_and_safe_updates(tmp_path):
+    from datetime import datetime, timezone
+
+    cw = _load_compile_wiki_module()
+
+    # 1. Strict Pydantic validation for actions and missions (including mission path sandbox)
+    with pytest.raises(ValidationError):
+        cw.parse_actions_output(
+            json.dumps({"actions": [{"type": "todo_create", "reason": "Missing title"}]})
+        )
+    with pytest.raises(ValidationError):
+        cw.parse_actions_output(
+            json.dumps({"actions": [{"type": "todo_delete", "reason": "Missing node_id"}]})
+        )
+    with pytest.raises(ValidationError):
+        cw.parse_missions_output(
+            json.dumps(
+                {
+                    "missions": [{"title": "Walk", "reason": "Health"}],
+                    "vault_updates": [
+                        {"path": "wiki/projects/hijack.md", "content": "Not allowed!"}
+                    ],
+                }
+            )
+        )
+
+    # 2. Seed vault for end-to-end actions + Shabbat missions tests
+    wiki = tmp_path / "wiki"
+    (wiki / "skills").mkdir(parents=True)
+    (wiki / "missions").mkdir(parents=True)
+    (wiki / "projects").mkdir(parents=True)
+    (wiki / "SCHEMA.md").write_text("# Schema\n", encoding="utf-8")
+    (wiki / "log.md").write_text("# Librarian Log\n", encoding="utf-8")
+    (wiki / "skills" / "actions.md").write_text("# Skill: Actions\n", encoding="utf-8")
+    (wiki / "skills" / "missions.md").write_text("# Skill: Missions\n", encoding="utf-8")
+    (wiki / "missions" / "daily.md").write_text("# Daily Missions\n", encoding="utf-8")
+    (wiki / "missions" / "weekly.md").write_text("# Weekly Missions\n", encoding="utf-8")
+    (wiki / "projects" / "endeavor.md").write_text(
+        "---\ntype: project\n---\n# Endeavor\nShip Phase 23B.\n", encoding="utf-8"
+    )
+
+    fake_client = MagicMock()
+    fake_client.get_context.return_value = {
+        "timezone": "Asia/Jerusalem",
+        "todos": [],
+        "missions": {
+            "daily": {"total_tasks": 0, "completed_tasks": 0, "tasks": []},
+            "weekly": {"total_tasks": 0, "completed_tasks": 0, "tasks": []},
+            "monthly": {"total_tasks": 0, "completed_tasks": 0, "tasks": []},
+        },
+        "calendar_connected": False,
+        "upcoming_events": [],
+        "pending_proposals": [],
+    }
+    fake_client.submit_actions.return_value = {
+        "applied": 1,
+        "pending": 1,
+        "failed": 0,
+        "results": [],
+    }
+    fake_client.push_missions.return_value = {
+        "created_count": 2,
+        "skipped_existing": False,
+        "rotated_count": 0,
+    }
+
+    def _make_resp(content: str):
+        return types.SimpleNamespace(
+            choices=[types.SimpleNamespace(message=types.SimpleNamespace(content=content))]
+        )
+
+    cfg = cw.resolve_ai_config({"GEMINI_API_KEY": "gem-key"})
+
+    # 3. Run --mode actions
+    actions_reply = json.dumps(
+        {
+            "actions": [
+                {
+                    "type": "todo_create",
+                    "title": "Librarian Follow-ups",
+                    "is_list": True,
+                    "reason": "Derived from [[wiki/projects/endeavor]]",
+                },
+                {
+                    "type": "calendar_create",
+                    "summary": "Review Phase 23B",
+                    "start": "2026-12-29T09:00:00+02:00",
+                    "end": "2026-12-29T10:00:00+02:00",
+                    "reason": "From [[wiki/projects/endeavor]]",
+                },
+            ],
+            "log_entry": "Proposed 2 Endeavor follow-ups",
+        }
+    )
+    with patch.dict(
+        sys.modules,
+        {"litellm": types.SimpleNamespace(completion=lambda **kw: _make_resp(actions_reply))},
+    ):
+        act_summary = cw.run_actions_mode(tmp_path, cfg=cfg, client=fake_client)
+
+    assert act_summary["submitted"] == 2
+    assert act_summary["applied"] == 1
+    assert act_summary["pending"] == 1
+    fake_client.submit_actions.assert_called_once()
+    assert "] actions |" in (wiki / "log.md").read_text(encoding="utf-8")
+
+    # 4. Run --mode missions --cadence auto on Shabbat (Saturday Dec 26, 2026) -> daily + weekly
+    mission_replies = [
+        json.dumps(
+            {
+                "missions": [
+                    {"title": "20m walk", "reason": "Health routine"},
+                    {"title": "Read 15 pages", "reason": "Learning habit"},
+                ],
+                "vault_updates": [
+                    {
+                        "path": "wiki/missions/daily.md",
+                        "content": "---\ntype: chronicle\nupdated: 2026-12-26\n---\n# Daily Missions\n\n## 2026-12-26\n- 20m walk\n- Read 15 pages\n",
+                        "summary": "Updated daily missions tracker",
+                    }
+                ],
+                "log_entry": "Generated daily missions for 2026-12-26",
+            }
+        ),
+        json.dumps(
+            {
+                "missions": [
+                    {"title": "Finish Phase 23", "reason": "From [[wiki/projects/endeavor]]"},
+                ],
+                "vault_updates": [
+                    {
+                        "path": "wiki/missions/weekly.md",
+                        "content": "---\ntype: chronicle\nupdated: 2026-12-26\n---\n# Weekly Missions\n\n## shabbat-2026-12-26\n- Finish Phase 23\n",
+                        "summary": "Updated Shabbat weekly tracker",
+                    }
+                ],
+                "log_entry": "Generated Shabbat weekly missions",
+            }
+        ),
+    ]
+    reply_iter = iter(mission_replies)
+    shabbat_utc = datetime(2026, 12, 26, 6, 0, tzinfo=timezone.utc)
+    with patch.dict(
+        sys.modules,
+        {"litellm": types.SimpleNamespace(completion=lambda **kw: _make_resp(next(reply_iter)))},
+    ):
+        written = cw.run_missions_mode(
+            tmp_path,
+            cfg=cfg,
+            client=fake_client,
+            cadence="auto",
+            now_utc=shabbat_utc,
+        )
+
+    assert "wiki/missions/daily.md" in written
+    assert "wiki/missions/weekly.md" in written
+    assert fake_client.push_missions.call_count == 2
+    first_call = fake_client.push_missions.call_args_list[0].args
+    second_call = fake_client.push_missions.call_args_list[1].args
+    assert (first_call[0], first_call[1]) == ("daily", "2026-12-26")
+    assert (second_call[0], second_call[1]) == ("weekly", "shabbat-2026-12-26")
+    assert "## 2026-12-26" in (wiki / "missions" / "daily.md").read_text(encoding="utf-8")
+    assert "## shabbat-2026-12-26" in (wiki / "missions" / "weekly.md").read_text(encoding="utf-8")
+    assert "] missions |" in (wiki / "log.md").read_text(encoding="utf-8")
+
+
+def test_endeavor_client_submit_actions_non_idempotent_no_retry_and_mission_drift_guards(
+    tmp_path,
+):
+    from datetime import datetime, timezone
+
+    ec = _load_endeavor_client_module()
+    cw = _load_compile_wiki_module()
+
+    # 1. Non-idempotent submit_actions must NOT retry on Timeout or HTTP 504
+    client = ec.EndeavorClient(
+        "https://endeavor.onrender.com",
+        "endv_non_idem_test_key",
+        max_retries=3,
+    )
+    sleeps: list[int] = []
+    calls: list[dict] = []
+
+    def _timeout_request(**kwargs):
+        calls.append(kwargs)
+        raise ec.requests.Timeout("read timed out")
+
+    with (
+        patch.object(ec, "_sleep", side_effect=sleeps.append),
+        patch.object(ec.requests, "request", side_effect=_timeout_request),
+    ):
+        with pytest.raises(ec.EndeavorClientError):
+            client.submit_actions(
+                [{"type": "todo_create", "title": "Once only", "reason": "No dup"}]
+            )
+    assert len(calls) == 1
+    assert sleeps == []
+
+    # 2. AgentActionPlanItem requires at least one update field, and run_actions_mode drops invalid items
+    with pytest.raises(ValidationError):
+        cw.parse_actions_output(
+            json.dumps(
+                {"actions": [{"type": "todo_update", "node_id": 5, "reason": "Empty update"}]}
+            )
+        )
+    with pytest.raises(ValidationError):
+        cw.parse_actions_output(
+            json.dumps(
+                {
+                    "actions": [
+                        {
+                            "type": "calendar_update",
+                            "event_id": "ev-1",
+                            "reason": "Empty cal update",
+                        }
+                    ]
+                }
+            )
+        )
+    filtered = cw.parse_actions_output(
+        json.dumps(
+            {
+                "actions": [
+                    {"type": "todo_update", "node_id": 5, "reason": "No fields"},
+                    {
+                        "type": "todo_create",
+                        "title": "Valid task",
+                        "reason": "Good action",
+                    },
+                ],
+                "log_entry": "Mixed batch",
+            }
+        ),
+        drop_invalid_actions=True,
+    )
+    assert len(filtered.actions) == 1
+    assert filtered.actions[0].title == "Valid task"
+
+    # 3. run_missions_mode skips redundant LLM call when period is already active in context,
+    #    and skips overwriting wiki/missions/*.md when push_missions returns skipped_existing=True
+    wiki = tmp_path / "wiki"
+    (wiki / "skills").mkdir(parents=True)
+    (wiki / "missions").mkdir(parents=True)
+    (wiki / "SCHEMA.md").write_text("# Schema\n", encoding="utf-8")
+    (wiki / "log.md").write_text("# Librarian Log\n", encoding="utf-8")
+    (wiki / "skills" / "missions.md").write_text("# Skill: Missions\n", encoding="utf-8")
+    daily_doc = wiki / "missions" / "daily.md"
+    daily_doc.write_text("# Original Daily Missions\n", encoding="utf-8")
+
+    cfg = cw.resolve_ai_config({"GEMINI_API_KEY": "gem-key"})
+    mon_utc = datetime(2026, 12, 28, 6, 0, tzinfo=timezone.utc)
+
+    # Case A: context already shows daily 2026-12-28 active -> LLM and push_missions not called
+    fake_client_active = MagicMock()
+    fake_client_active.get_context.return_value = {
+        "timezone": "Asia/Jerusalem",
+        "todos": [],
+        "missions": {
+            "daily": {
+                "mission_period": "2026-12-28",
+                "total_tasks": 3,
+                "completed_tasks": 1,
+                "tasks": [{"id": 1, "title": "Existing"}],
+            },
+            "weekly": {"mission_period": None, "total_tasks": 0, "tasks": []},
+            "monthly": {"mission_period": None, "total_tasks": 0, "tasks": []},
+        },
+        "calendar_connected": False,
+        "upcoming_events": [],
+        "pending_proposals": [],
+    }
+    llm_mock = MagicMock()
+    with patch.dict(sys.modules, {"litellm": types.SimpleNamespace(completion=llm_mock)}):
+        written_a = cw.run_missions_mode(
+            tmp_path,
+            cfg=cfg,
+            client=fake_client_active,
+            cadence="daily",
+            now_utc=mon_utc,
+        )
+    assert written_a == []
+    llm_mock.assert_not_called()
+    fake_client_active.push_missions.assert_not_called()
+    assert daily_doc.read_text(encoding="utf-8") == "# Original Daily Missions\n"
+
+    # Case B: race where push_missions returns skipped_existing=True -> do NOT overwrite wiki/missions/daily.md
+    fake_client_race = MagicMock()
+    fake_client_race.get_context.return_value = {
+        "timezone": "Asia/Jerusalem",
+        "todos": [],
+        "missions": {
+            "daily": {"mission_period": None, "total_tasks": 0, "tasks": []},
+            "weekly": {"mission_period": None, "total_tasks": 0, "tasks": []},
+            "monthly": {"mission_period": None, "total_tasks": 0, "tasks": []},
+        },
+        "calendar_connected": False,
+        "upcoming_events": [],
+        "pending_proposals": [],
+    }
+    fake_client_race.push_missions.return_value = {
+        "created_count": 0,
+        "skipped_existing": True,
+        "rotated_count": 0,
+    }
+    race_reply = json.dumps(
+        {
+            "missions": [{"title": "Stale race mission", "reason": "Race"}],
+            "vault_updates": [
+                {
+                    "path": "wiki/missions/daily.md",
+                    "content": "# OVERWRITTEN BY RACE\n",
+                }
+            ],
+            "log_entry": "Should not overwrite",
+        }
+    )
+    resp_obj = types.SimpleNamespace(
+        choices=[types.SimpleNamespace(message=types.SimpleNamespace(content=race_reply))]
+    )
+    with patch.dict(
+        sys.modules,
+        {"litellm": types.SimpleNamespace(completion=lambda **kw: resp_obj)},
+    ):
+        written_b = cw.run_missions_mode(
+            tmp_path,
+            cfg=cfg,
+            client=fake_client_race,
+            cadence="daily",
+            now_utc=mon_utc,
+        )
+    assert written_b == []
+    assert daily_doc.read_text(encoding="utf-8") == "# Original Daily Missions\n"

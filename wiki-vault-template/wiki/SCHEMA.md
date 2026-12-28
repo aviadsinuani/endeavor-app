@@ -13,7 +13,8 @@ wiki/
 ├── vault.json         # Data-driven archetype, glyph, color & folder registry
 ├── index.md           # Master catalog of every page in the vault
 ├── log.md             # Append-only chronological audit trail of Librarian runs
-├── skills/            # Modular Librarian instruction files (ingest, enrich, lint, synthesize)
+├── skills/            # Modular Librarian instruction files (ingest, enrich, lint, synthesize, actions, missions)
+├── missions/          # Routine mission hubs & completion trackers (index, daily, weekly, monthly)
 ├── projects/          # Ongoing projects, goals, systems, and endeavors
 ├── people/            # People, friends, family, collaborators, and dynamics
 ├── thoughts/          # Personal reflections, feelings, beliefs, questions, and inner themes

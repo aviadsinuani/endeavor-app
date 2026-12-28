@@ -77,6 +77,7 @@ function parseNavParams(search: string): {
   tab: AppTab;
   listId: number | null;
   journalDate: string | null;
+  wikiPage: string | null;
 } {
   const params = new URLSearchParams(search);
   const rawTab = params.get("tab");
@@ -94,7 +95,10 @@ function parseNavParams(search: string): {
   const rawDate = params.get("date");
   const journalDate =
     rawDate && /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : null;
-  return { tab, listId, journalDate };
+  const rawPage = params.get("page")?.trim() ?? "";
+  const wikiPage =
+    rawPage.length > 0 && rawPage.length <= 200 ? rawPage : null;
+  return { tab, listId, journalDate, wikiPage };
 }
 
 export default function App() {
@@ -115,11 +119,16 @@ export default function App() {
   });
   const [journalAutoSyncToken, setJournalAutoSyncToken] = useState(0);
 
-  const { tab, listId, journalDate } = parseNavParams(search);
+  const { tab, listId, journalDate, wikiPage } = parseNavParams(search);
 
   const navigateParams = useCallback(
     (
-      next: { tab?: AppTab; listId?: number | null; journalDate?: string | null },
+      next: {
+        tab?: AppTab;
+        listId?: number | null;
+        journalDate?: string | null;
+        wikiPage?: string | null;
+      },
       options?: { replace?: boolean }
     ) => {
       const current = parseNavParams(window.location.search);
@@ -128,11 +137,14 @@ export default function App() {
         next.listId !== undefined ? next.listId : current.listId;
       const targetDate =
         next.journalDate !== undefined ? next.journalDate : current.journalDate;
+      const targetWikiPage =
+        next.wikiPage !== undefined ? next.wikiPage : current.wikiPage;
 
       if (
         targetTab === current.tab &&
         targetListId === current.listId &&
-        targetDate === current.journalDate
+        targetDate === current.journalDate &&
+        targetWikiPage === current.wikiPage
       ) {
         return;
       }
@@ -148,6 +160,11 @@ export default function App() {
         params.set("date", targetDate);
       } else {
         params.delete("date");
+      }
+      if (targetWikiPage !== null && targetTab === "wiki") {
+        params.set("page", targetWikiPage);
+      } else {
+        params.delete("page");
       }
 
       const query = params.toString();
@@ -183,6 +200,18 @@ export default function App() {
 
   const clearJournalDateParam = useCallback(() => {
     navigateParams({ journalDate: null }, { replace: true });
+  }, [navigateParams]);
+
+  const openWikiPage = useCallback(
+    (pageId: string) => {
+      setDesktopLayout("wiki");
+      navigateParams({ tab: "wiki", wikiPage: pageId });
+    },
+    [navigateParams]
+  );
+
+  const clearWikiPageParam = useCallback(() => {
+    navigateParams({ wikiPage: null }, { replace: true });
   }, [navigateParams]);
 
   // Parse and strip OAuth redirect params (?calendar=... / ?journal=...) once at top level
@@ -527,6 +556,7 @@ export default function App() {
                         timezone={auth.user.timezone || "UTC"}
                         parentId={listId}
                         onSelectParent={setListId}
+                        onOpenWikiPage={openWikiPage}
                       />
                     </div>
                   )}
@@ -560,6 +590,8 @@ export default function App() {
                     <WikiPanel
                       userId={auth.user.id}
                       serverWikiPrefs={auth.user.wiki_prefs}
+                      requestedPage={wikiPage}
+                      onConsumeRequestedPage={clearWikiPageParam}
                       onOpenJournalDate={openJournalDate}
                       onOpenAccount={openAccountView}
                     />

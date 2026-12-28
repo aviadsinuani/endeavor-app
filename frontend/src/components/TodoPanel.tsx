@@ -17,12 +17,14 @@ import {
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
 import { toast } from "sonner";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, ListTree, Sparkles } from "lucide-react";
 import { ApiError, todosApi } from "../api";
 import { logCompletedTaskToJournal } from "../lib/journalActivityLog";
 import type { TodoNode, TodoViewResponse } from "../types";
+import { LibrarianProposalsBanner } from "./agent/LibrarianProposalsBanner";
 import { ConfirmDialog } from "./ui/ConfirmDialog";
 import { CrimsonStar } from "./ui/CrimsonStar";
+import { MissionsSection } from "./todos/MissionsSection";
 import { TodoBreadcrumbs } from "./todos/TodoBreadcrumbs";
 import { TodoComposer } from "./todos/TodoComposer";
 import { TodoListCard } from "./todos/TodoListCard";
@@ -36,6 +38,7 @@ interface TodoPanelProps {
     parentId: number | null,
     options?: { replace?: boolean }
   ) => void;
+  onOpenWikiPage?: (pageId: string) => void;
 }
 
 function sortTodoItems(items: TodoNode[]): TodoNode[] {
@@ -53,12 +56,27 @@ export function TodoPanel({
   timezone,
   parentId,
   onSelectParent,
+  onOpenWikiPage,
 }: TodoPanelProps) {
   const queryClient = useQueryClient();
+  const [subView, setSubView] = useState<"lists" | "missions">("lists");
   const [mutationError, setMutationError] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<TodoNode | null>(null);
 
   const queryKey = ["todos", parentId] as const;
+
+  const missionsQuery = useQuery({
+    queryKey: ["todos", "missions"],
+    queryFn: ({ signal }) => todosApi.getMissions(signal),
+    staleTime: 30_000,
+  });
+
+  // If URL drills into a specific list while on Missions, return to My Lists cleanly
+  useEffect(() => {
+    if (parentId !== null) {
+      setSubView("lists");
+    }
+  }, [parentId]);
 
   const sensors = useSensors(
     useSensor(PointerSensor, {
@@ -310,169 +328,291 @@ export function TodoPanel({
     });
   }
 
+  const missionsData = missionsQuery.data;
+  const missionsBadge = (() => {
+    if (!missionsData) return null;
+    if (missionsData.daily.total_tasks > 0) {
+      return {
+        completed: missionsData.daily.completed_tasks,
+        total: missionsData.daily.total_tasks,
+        complete: missionsData.daily.completion_percent === 100,
+      };
+    }
+    const total =
+      missionsData.daily.total_tasks +
+      missionsData.weekly.total_tasks +
+      missionsData.monthly.total_tasks;
+    if (total === 0) return null;
+    const completed =
+      missionsData.daily.completed_tasks +
+      missionsData.weekly.completed_tasks +
+      missionsData.monthly.completed_tasks;
+    return { completed, total, complete: completed === total };
+  })();
+
   return (
     <section className="flex flex-col gap-4">
-      <TodoBreadcrumbs
-        parentId={parentId}
-        breadcrumbs={view?.breadcrumbs ?? []}
-        onNavigate={(id) => onSelectParent(id)}
-      />
+      <LibrarianProposalsBanner targetType="todo" />
 
-      {current && (
-        <div className="sefirah-card rounded-2xl p-4">
-          <div className="flex items-start justify-between gap-3">
-            <div className="flex min-w-0 items-start gap-3">
-              <button
-                type="button"
-                onClick={() => onSelectParent(current.parent_id ?? null)}
-                aria-label="Go up one level"
-                className="crimson-pill flex h-11 w-11 shrink-0 items-center justify-center rounded-xl"
-              >
-                <ArrowLeft className="h-4 w-4 text-crimson-flare" />
-              </button>
-              <div className="min-w-0">
-                <h2
-                  dir="auto"
-                  className="font-mystic bidi-text line-clamp-2 break-words text-lg font-semibold leading-snug text-ink-parchment"
-                >
-                  {current.title}
-                </h2>
-                <p className="text-xs text-ink-silver tabular-nums">
-                  {current.total_tasks === 0
-                    ? "No descendant tasks yet"
-                    : `${current.completed_tasks} of ${current.total_tasks} tasks complete`}
-                </p>
-              </div>
-            </div>
+      {/* Segmented Switcher: My Lists | ✦ Missions */}
+      <div
+        role="tablist"
+        aria-label="Lists section"
+        className="sefirah-card grid grid-cols-2 gap-1.5 rounded-2xl p-1.5"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subView === "lists"}
+          onClick={() => setSubView("lists")}
+          className={`flex min-h-11 items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium transition ${
+            subView === "lists" ? "crimson-pill-active" : "crimson-pill"
+          }`}
+        >
+          <ListTree className="h-3.5 w-3.5" />
+          <span>My Lists</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subView === "missions"}
+          onClick={() => setSubView("missions")}
+          className={`flex min-h-11 items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium transition ${
+            subView === "missions" ? "crimson-pill-active" : "crimson-pill"
+          }`}
+        >
+          <Sparkles className="h-3.5 w-3.5 text-astral-gold" />
+          <span>✦ Missions</span>
+          {missionsBadge && (
             <span
-              className={`shrink-0 rounded-full border px-3 py-1 text-xs font-bold tabular-nums ${
-                currentComplete
-                  ? "border-astral-gold/55 bg-astral-gold/15 text-astral-gold"
-                  : "border-crimson-flare/45 bg-crimson-star/20 text-ink-parchment"
+              className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold tabular-nums ${
+                missionsBadge.complete
+                  ? "bg-astral-gold/20 text-astral-gold"
+                  : "bg-fog-abyss/60 text-ink-silver"
               }`}
             >
-              {current.completion_percent}%
+              {missionsBadge.completed}/{missionsBadge.total}
             </span>
-          </div>
+          )}
+        </button>
+      </div>
 
-          <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-fog-abyss/90 ring-1 ring-ink-silver/15">
-            <div
-              className={`h-full rounded-full transition-all duration-300 ${
-                currentComplete
-                  ? "bg-gradient-to-r from-astral-gold/75 via-astral-gold to-ink-parchment shadow-[0_0_12px_rgba(200,169,110,0.55)]"
-                  : "progress-crimson-fill"
-              }`}
-              style={{ width: `${current.completion_percent}%` }}
-            />
-          </div>
-        </div>
-      )}
+      {subView === "missions" ? (
+        <MissionsSection
+          userId={userId}
+          timezone={timezone}
+          missions={missionsQuery.data}
+          isLoading={missionsQuery.isLoading}
+          error={missionsQuery.error}
+          onOpenWikiPage={onOpenWikiPage}
+        />
+      ) : (
+        <>
+          <TodoBreadcrumbs
+            parentId={parentId}
+            breadcrumbs={view?.breadcrumbs ?? []}
+            onNavigate={(id) => onSelectParent(id)}
+          />
 
-      <TodoComposer
-        parentId={parentId}
-        submitting={createMutation.isPending}
-        onCreate={async (payload) => {
-          await createMutation.mutateAsync(payload);
-        }}
-      />
-
-      {visibleError && (
-        <div className="rounded-xl border border-crimson-flare/50 bg-crimson-deep/65 px-4 py-2.5 text-xs text-ink-parchment">
-          {visibleError}
-        </div>
-      )}
-
-      <div key={parentId ?? "root"} className="mist-emerge">
-        {isLoading ? (
-          <div className="sefirah-card flex items-center justify-center gap-2.5 rounded-2xl py-12 text-sm text-ink-silver">
-            <CrimsonStar size={14} pulse />
-            <span>Summoning constellations...</span>
-          </div>
-        ) : items.length === 0 ? (
-          <div className="sefirah-card flex flex-col items-center justify-center gap-3 rounded-2xl px-6 py-12 text-center">
-            <div className="flex w-36 items-center gap-2">
-              <span className="h-px flex-1 bg-gradient-to-r from-transparent via-ink-silver/30 to-transparent" />
-              <CrimsonStar size={16} pulse />
-              <span className="h-px flex-1 bg-gradient-to-r from-transparent via-ink-silver/30 to-transparent" />
-            </div>
-            <p className="font-mystic text-sm font-medium text-ink-parchment">
-              {parentId === null
-                ? "No constellations above the gray fog"
-                : "This chamber is empty"}
-            </p>
-            <p className="text-xs text-ink-ash">
-              {parentId === null
-                ? "Ignite your first crimson star list above."
-                : "Add a task or nest a sub-list to any depth."}
-            </p>
-          </div>
-        ) : (
-          <div className="flex flex-col gap-3">
-            {lists.length > 0 && (
-              <div className="flex flex-col gap-2.5">
-                {parentId !== null && (
-                  <p className="px-1 text-[11px] font-semibold uppercase tracking-widest text-ink-ash tabular-nums">
-                    Sub-lists ({lists.length})
-                  </p>
-                )}
-                <DndContext
-                  sensors={sensors}
-                  collisionDetection={closestCenter}
-                  onDragEnd={(event) => handleGroupDragEnd(lists, event)}
-                >
-                  <SortableContext
-                    items={lists.map((item) => item.id)}
-                    strategy={verticalListSortingStrategy}
+          {current && (
+            <div className="sefirah-card rounded-2xl p-4">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex min-w-0 items-start gap-3">
+                  <button
+                    type="button"
+                    onClick={() => onSelectParent(current.parent_id ?? null)}
+                    aria-label="Go up one level"
+                    className="crimson-pill flex h-11 w-11 shrink-0 items-center justify-center rounded-xl"
                   >
-                    <div className="flex flex-col gap-2.5">
-                      {lists.map((node) => (
-                        <TodoListCard
-                          key={node.id}
-                          node={node}
-                          draggable={lists.length > 1}
-                          busy={
-                            updateMutation.isPending || deleteMutation.isPending
-                          }
-                          onOpen={(id) => onSelectParent(id)}
-                          onRename={async (id, title) => {
-                            await updateMutation.mutateAsync({
-                              id,
-                              payload: { title },
-                            });
-                          }}
-                          onRequestDelete={handleRequestDelete}
-                        />
-                      ))}
+                    <ArrowLeft className="h-4 w-4 text-crimson-flare" />
+                  </button>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2
+                        dir="auto"
+                        className="font-mystic bidi-text line-clamp-2 break-words text-lg font-semibold leading-snug text-ink-parchment"
+                      >
+                        {current.title}
+                      </h2>
+                      {current.created_by === "agent" && (
+                        <span
+                          title="Managed by AI Librarian"
+                          className="shrink-0 rounded-full border border-astral-gold/40 bg-astral-gold/12 px-2 py-0.5 text-[10px] font-semibold text-astral-gold"
+                        >
+                          ✦ AI
+                        </span>
+                      )}
                     </div>
-                  </SortableContext>
-                </DndContext>
+                    <p className="text-xs text-ink-silver tabular-nums">
+                      {current.total_tasks === 0
+                        ? "No descendant tasks yet"
+                        : `${current.completed_tasks} of ${current.total_tasks} tasks complete`}
+                    </p>
+                  </div>
+                </div>
+                <span
+                  className={`shrink-0 rounded-full border px-3 py-1 text-xs font-bold tabular-nums ${
+                    currentComplete
+                      ? "border-astral-gold/55 bg-astral-gold/15 text-astral-gold"
+                      : "border-crimson-flare/45 bg-crimson-star/20 text-ink-parchment"
+                  }`}
+                >
+                  {current.completion_percent}%
+                </span>
               </div>
-            )}
 
-            {allTasks.length > 0 && (
-              <div className="flex flex-col gap-2">
-                <p className="px-1 text-[11px] font-semibold uppercase tracking-widest text-ink-ash tabular-nums">
-                  Tasks ({allTasks.length})
+              <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-fog-abyss/90 ring-1 ring-ink-silver/15">
+                <div
+                  className={`h-full rounded-full transition-all duration-300 ${
+                    currentComplete
+                      ? "bg-gradient-to-r from-astral-gold/75 via-astral-gold to-ink-parchment shadow-[0_0_12px_rgba(200,169,110,0.55)]"
+                      : "progress-crimson-fill"
+                  }`}
+                  style={{ width: `${current.completion_percent}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          <TodoComposer
+            parentId={parentId}
+            submitting={createMutation.isPending}
+            onCreate={async (payload) => {
+              await createMutation.mutateAsync(payload);
+            }}
+          />
+
+          {visibleError && (
+            <div className="rounded-xl border border-crimson-flare/50 bg-crimson-deep/65 px-4 py-2.5 text-xs text-ink-parchment">
+              {visibleError}
+            </div>
+          )}
+
+          <div key={parentId ?? "root"} className="mist-emerge">
+            {isLoading ? (
+              <div className="sefirah-card flex items-center justify-center gap-2.5 rounded-2xl py-12 text-sm text-ink-silver">
+                <CrimsonStar size={14} pulse />
+                <span>Summoning constellations...</span>
+              </div>
+            ) : items.length === 0 ? (
+              <div className="sefirah-card flex flex-col items-center justify-center gap-3 rounded-2xl px-6 py-12 text-center">
+                <div className="flex w-36 items-center gap-2">
+                  <span className="h-px flex-1 bg-gradient-to-r from-transparent via-ink-silver/30 to-transparent" />
+                  <CrimsonStar size={16} pulse />
+                  <span className="h-px flex-1 bg-gradient-to-r from-transparent via-ink-silver/30 to-transparent" />
+                </div>
+                <p className="font-mystic text-sm font-medium text-ink-parchment">
+                  {parentId === null
+                    ? "No constellations above the gray fog"
+                    : "This chamber is empty"}
                 </p>
-
-                {activeTasks.length > 0 && (
-                  <DndContext
-                    sensors={sensors}
-                    collisionDetection={closestCenter}
-                    onDragEnd={(event) =>
-                      handleGroupDragEnd(activeTasks, event)
-                    }
-                  >
-                    <SortableContext
-                      items={activeTasks.map((item) => item.id)}
-                      strategy={verticalListSortingStrategy}
+                <p className="text-xs text-ink-ash">
+                  {parentId === null
+                    ? "Ignite your first crimson star list above."
+                    : "Add a task or nest a sub-list to any depth."}
+                </p>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-3">
+                {lists.length > 0 && (
+                  <div className="flex flex-col gap-2.5">
+                    {parentId !== null && (
+                      <p className="px-1 text-[11px] font-semibold uppercase tracking-widest text-ink-ash tabular-nums">
+                        Sub-lists ({lists.length})
+                      </p>
+                    )}
+                    <DndContext
+                      sensors={sensors}
+                      collisionDetection={closestCenter}
+                      onDragEnd={(event) => handleGroupDragEnd(lists, event)}
                     >
+                      <SortableContext
+                        items={lists.map((item) => item.id)}
+                        strategy={verticalListSortingStrategy}
+                      >
+                        <div className="flex flex-col gap-2.5">
+                          {lists.map((node) => (
+                            <TodoListCard
+                              key={node.id}
+                              node={node}
+                              draggable={lists.length > 1}
+                              busy={
+                                updateMutation.isPending ||
+                                deleteMutation.isPending
+                              }
+                              onOpen={(id) => onSelectParent(id)}
+                              onRename={async (id, title) => {
+                                await updateMutation.mutateAsync({
+                                  id,
+                                  payload: { title },
+                                });
+                              }}
+                              onRequestDelete={handleRequestDelete}
+                            />
+                          ))}
+                        </div>
+                      </SortableContext>
+                    </DndContext>
+                  </div>
+                )}
+
+                {allTasks.length > 0 && (
+                  <div className="flex flex-col gap-2">
+                    <p className="px-1 text-[11px] font-semibold uppercase tracking-widest text-ink-ash tabular-nums">
+                      Tasks ({allTasks.length})
+                    </p>
+
+                    {activeTasks.length > 0 && (
+                      <DndContext
+                        sensors={sensors}
+                        collisionDetection={closestCenter}
+                        onDragEnd={(event) =>
+                          handleGroupDragEnd(activeTasks, event)
+                        }
+                      >
+                        <SortableContext
+                          items={activeTasks.map((item) => item.id)}
+                          strategy={verticalListSortingStrategy}
+                        >
+                          <div className="flex flex-col gap-2">
+                            {activeTasks.map((task) => (
+                              <TodoTaskRow
+                                key={task.id}
+                                task={task}
+                                draggable={activeTasks.length > 1}
+                                busy={
+                                  (toggleMutation.isPending &&
+                                    toggleMutation.variables?.id === task.id) ||
+                                  updateMutation.isPending ||
+                                  deleteMutation.isPending
+                                }
+                                onToggle={(t) => toggleMutation.mutate(t)}
+                                onUpdate={async (id, payload) => {
+                                  await updateMutation.mutateAsync({
+                                    id,
+                                    payload,
+                                  });
+                                }}
+                                onRequestDelete={handleRequestDelete}
+                              />
+                            ))}
+                          </div>
+                        </SortableContext>
+                      </DndContext>
+                    )}
+
+                    {completedTasks.length > 0 && (
                       <div className="flex flex-col gap-2">
-                        {activeTasks.map((task) => (
+                        {activeTasks.length > 0 && (
+                          <p className="mt-1 px-1 text-[10px] font-semibold uppercase tracking-widest text-ink-ash/80 tabular-nums">
+                            Completed ({completedTasks.length})
+                          </p>
+                        )}
+                        {completedTasks.map((task) => (
                           <TodoTaskRow
                             key={task.id}
                             task={task}
-                            draggable={activeTasks.length > 1}
+                            draggable={false}
                             busy={
                               (toggleMutation.isPending &&
                                 toggleMutation.variables?.id === task.id) ||
@@ -487,42 +627,14 @@ export function TodoPanel({
                           />
                         ))}
                       </div>
-                    </SortableContext>
-                  </DndContext>
-                )}
-
-                {completedTasks.length > 0 && (
-                  <div className="flex flex-col gap-2">
-                    {activeTasks.length > 0 && (
-                      <p className="mt-1 px-1 text-[10px] font-semibold uppercase tracking-widest text-ink-ash/80 tabular-nums">
-                        Completed ({completedTasks.length})
-                      </p>
                     )}
-                    {completedTasks.map((task) => (
-                      <TodoTaskRow
-                        key={task.id}
-                        task={task}
-                        draggable={false}
-                        busy={
-                          (toggleMutation.isPending &&
-                            toggleMutation.variables?.id === task.id) ||
-                          updateMutation.isPending ||
-                          deleteMutation.isPending
-                        }
-                        onToggle={(t) => toggleMutation.mutate(t)}
-                        onUpdate={async (id, payload) => {
-                          await updateMutation.mutateAsync({ id, payload });
-                        }}
-                        onRequestDelete={handleRequestDelete}
-                      />
-                    ))}
                   </div>
                 )}
               </div>
             )}
           </div>
-        )}
-      </div>
+        </>
+      )}
 
       <ConfirmDialog
         open={pendingDelete !== null}

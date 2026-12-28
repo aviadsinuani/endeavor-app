@@ -21,7 +21,8 @@ frontend/dist/
 frontend/.env*
 !frontend/.env.example
 
-# OS / IDE
+# OS / IDE / Local Agent Tooling
 .DS_Store
 Thumbs.db
 .vscode/
+.agents/

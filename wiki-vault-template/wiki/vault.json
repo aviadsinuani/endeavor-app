@@ -88,6 +88,11 @@
       "label": "Summaries",
       "defaultType": "chronicle",
       "color": "#d4a373"
+    },
+    "wiki/missions": {
+      "label": "Missions",
+      "defaultType": "chronicle",
+      "color": "#c8a96e"
     }
   }
 }

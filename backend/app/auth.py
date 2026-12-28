@@ -1,14 +1,17 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
+import hashlib
 import hmac
-from typing import Any, Optional
+import json
+import secrets
+from typing import Any, Callable, Optional
 
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Depends, HTTPException, Request, Response, status
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from pwdlib import PasswordHash
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from .config import (
     get_session_secret,
@@ -16,7 +19,7 @@ from .config import (
     settings,
 )
 from .database import get_session
-from .models import User
+from .models import AgentApiKey, User
 
 _password_hasher = PasswordHash.recommended()
 
@@ -303,3 +306,110 @@ def clear_oauth_state_cookie(
         secure=is_secure_request(request),
         path="/",
     )
+
+
+# --- Scoped AI Agent Bearer Authentication ---
+
+AGENT_KEY_PREFIX = "endv_"
+
+
+def hash_agent_api_key(raw_key: str) -> str:
+    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+
+
+def generate_agent_api_key() -> tuple[str, str, str]:
+    """Return `(raw_plaintext_key, display_prefix, sha256_hex_digest)`."""
+    raw_key = f"{AGENT_KEY_PREFIX}{secrets.token_urlsafe(32)}"
+    key_prefix = raw_key[:13]  # "endv_" + first 8 chars
+    key_hash = hash_agent_api_key(raw_key)
+    return raw_key, key_prefix, key_hash
+
+
+def parse_agent_scopes(raw: str) -> list[str]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return [str(item) for item in parsed if isinstance(item, str)]
+    except (ValueError, TypeError):
+        pass
+    return []
+
+
+def get_agent_auth(
+    request: Request,
+    session: Session = Depends(get_session),
+) -> tuple[User, AgentApiKey]:
+    """Authenticate an AI agent strictly via `Authorization: Bearer endv_...`.
+
+    Never accepts session cookies and intentionally omits `X-App-Auth-Required`
+    on 401 so agent auth errors never trigger app-level logout semantics.
+    """
+    auth_header = (request.headers.get("authorization") or "").strip()
+    parts = auth_header.split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing or invalid Bearer agent API key",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    raw_token = parts[1].strip()
+    if not raw_token.startswith(AGENT_KEY_PREFIX) or len(raw_token) < 20:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid agent API key format",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    candidate_hash = hash_agent_api_key(raw_token)
+    key_row = session.exec(
+        select(AgentApiKey).where(AgentApiKey.key_hash == candidate_hash)
+    ).first()
+    if (
+        key_row is None
+        or key_row.is_revoked
+        or not hmac.compare_digest(key_row.key_hash, candidate_hash)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or revoked agent API key",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    user = session.get(User, key_row.user_id)
+    if user is None or user.id is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Agent API key owner not found",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    key_row.last_used_at = datetime.now(timezone.utc)
+    session.add(key_row)
+    session.commit()
+    session.refresh(key_row)
+    return user, key_row
+
+
+def require_agent_scopes(
+    *required_scopes: str,
+) -> Callable[[tuple[User, AgentApiKey]], tuple[User, AgentApiKey]]:
+    """Dependency factory verifying the authenticated AgentApiKey has all required scopes."""
+
+    def _dependency(
+        agent_auth: tuple[User, AgentApiKey] = Depends(get_agent_auth),
+    ) -> tuple[User, AgentApiKey]:
+        user, key_row = agent_auth
+        granted = set(parse_agent_scopes(key_row.scopes))
+        missing = [scope for scope in required_scopes if scope not in granted]
+        if missing:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Agent API key missing required scope(s): {', '.join(missing)}",
+                headers={"Cache-Control": "no-store"},
+            )
+        return user, key_row
+
+    return _dependency

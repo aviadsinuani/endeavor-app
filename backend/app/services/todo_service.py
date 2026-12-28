@@ -128,6 +128,11 @@ def serialize_node(
         position=node.position,
         created_at=ensure_utc(node.created_at),
         completed_at=ensure_utc(node.completed_at) if node.completed_at else None,
+        created_by=node.created_by,
+        is_mission_root=node.is_mission_root,
+        mission_cadence=node.mission_cadence,
+        mission_period=node.mission_period,
+        agent_reason=node.agent_reason,
         total_tasks=total,
         completed_tasks=completed,
         child_count=len(direct_children),
@@ -191,6 +196,11 @@ def build_export_tree(nodes: list[TodoNode]) -> list[dict[str, Any]]:
                     if item.completed_at
                     else None
                 ),
+                "created_by": item.created_by,
+                "is_mission_root": item.is_mission_root,
+                "mission_cadence": item.mission_cadence,
+                "mission_period": item.mission_period,
+                "agent_reason": item.agent_reason,
             }
             if item.is_list:
                 entry["children"] = _build_subtree(item.id)
