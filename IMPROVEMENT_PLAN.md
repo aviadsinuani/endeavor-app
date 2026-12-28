@@ -1220,5 +1220,119 @@ Goal: Strip remaining dead code, reduce bundle bloat, and replace hand-rolled ut
   - Fix typo `"cross-provider fallovers"` → `"cross-provider failovers"` in `SETUP_WIKI.md`.
 - [x] Run backend `pytest -v` with zero errors and check off 22.5 in `IMPROVEMENT_PLAN.md`.
 
+---
+
+## Phase 23: AI Agent Access, Librarian Task/Calendar Actions & Daily/Weekly/Monthly Routine Missions
+
+> **Goal:** Enable AI agents—specifically the Wiki Librarian—to read Endeavor context, add/edit/delete tasks and Google Calendar entries from vault conclusions, and generate **Daily / Weekly (Shabbat) / Monthly Routine Missions** in a dedicated **`✦ Missions`** subsection inside **Lists** while maintaining readable mission-tracking documents inside `wiki/missions/`.
+
+### Phase 23A: Backend — Scoped Agent API Keys, Review/Free-Range Engine & Mission Data Model
+- [x] **Database Models & Migration (`backend/app/models.py`, `backend/alembic/versions/0008_agent_keys_proposals_and_missions.py`):**
+  - Extend `TodoNode` with lightweight provenance & mission columns (batch-safe defaults for existing rows):
+    - `created_by: str = Field(default="user", max_length=32)` (`"user"` | `"agent"` — server-enforced; any node created inside an `"agent"` parent list or via agent list creation is tracked accurately).
+    - `is_mission_root: bool = Field(default=False)` (marks the 3 system-managed `daily` / `weekly` / `monthly` mission container lists so they stay cleanly excluded from regular `My Lists` root view and appear in the dedicated `✦ Missions` subsection!).
+    - `mission_cadence: Optional[str] = Field(default=None, max_length=16)` (`"daily"` | `"weekly"` | `"monthly"`).
+    - `mission_period: Optional[str] = Field(default=None, max_length=32)` (e.g., `"2026-12-28"`, `"2026-W53"`, `"2026-12"` for idempotent period rotation).
+    - `agent_reason: Optional[str] = Field(default=None, sa_column=Column(Text, nullable=True))` (short 1-line explanation + vault citation of why the Librarian created this task/mission).
+  - Add **`AgentApiKey`** table (`agent_api_keys`):
+    - `id`, `user_id` (FK `users.id` ON DELETE CASCADE, indexed), `name` (e.g., `"Wiki Librarian"`), `key_prefix` (`endv_xxxxxxxx`), `key_hash` (SHA-256 hex digest, unique, indexed — raw secret is NEVER stored!), `scopes` (JSON list: `["todos:read", "todos:write", "calendar:read", "calendar:write", "missions:write"]`), `require_review: bool = True` (**toggleable per key**: `True` = auto-apply inside AI-created lists & Missions, queue non-AI lists & Calendar for user approval; `False` = Free Range direct execution!), `is_revoked: bool = False`, `last_used_at`, `created_at`.
+  - Add **`AgentActionProposal`** table (`agent_action_proposals`):
+    - `id`, `user_id` (FK `users.id` ON DELETE CASCADE, indexed), `agent_key_id` (nullable FK `agent_api_keys.id` ON DELETE SET NULL), `agent_name`, `target_type` (`"todo"` | `"calendar"`), `action` (`"create"` | `"update"` | `"delete"`), `payload_json` (validated structured JSON for the target operation), `reason` (Librarian's explanation & vault references), `status` (`"pending"` | `"approved"` | `"dismissed"` | `"applied"` | `"failed"`), `error_detail` (nullable), `created_at`, `resolved_at`.
+  - Create batch-safe Alembic migration `0008_agent_keys_proposals_and_missions.py` (works on SQLite & PostgreSQL).
+- [x] **Agent Bearer Auth & Key Management (`backend/app/auth.py`, `backend/app/routers/account.py`, `backend/app/schemas.py`):**
+  - Add `get_agent_auth` FastAPI dependency authenticating `Authorization: Bearer endv_...` via constant-time SHA-256 lookup against non-revoked `AgentApiKey` rows, updating `last_used_at`, enforcing required scopes, and returning `(User, AgentApiKey)` (never accepting session cookies on `/api/agent/*` endpoints and returning `401` without `X-App-Auth-Required: 1`).
+  - Add user-session endpoints under `/api/account/agent-keys` (`Cache-Control: no-store`):
+    - `GET /api/account/agent-keys` — list user's keys (prefix, name, scopes, `require_review`, `last_used_at`, never raw key).
+    - `POST /api/account/agent-keys` — mint a new key and return the plaintext `api_key` **once**.
+    - `PATCH /api/account/agent-keys/{key_id}` — toggle `require_review` (`True` ↔ `False` Free Range) or update `name`/`scopes`.
+    - `DELETE /api/account/agent-keys/{key_id}` — revoke/delete key immediately.
+- [x] **Exclude Mission Roots From Regular Root Lists + Dedicated Missions Read Endpoint (`backend/app/routers/todos.py`, `backend/app/services/todo_service.py`):**
+  - When `GET /api/todos` is called with `parent_id=None`, exclude `is_mission_root == True` lists so regular `My Lists` stays clean.
+  - Add `GET /api/todos/missions` (`Depends(get_current_user)`): ensures/returns the user's 3 mission buckets (`daily`, `weekly`, `monthly`) with their tasks, completion percentages, `mission_period`, and `agent_reason`.
+- [x] **Agent Context, Actions, Proposals & Missions Router (`backend/app/routers/agent.py`, `backend/app/services/agent_service.py`, `backend/app/main.py`):**
+  - Register `/api/agent` (rate-limited via `slowapi`, `Cache-Control: no-store`):
+    - `GET /api/agent/context` (Bearer agent key): returns a compact snapshot of the user's `timezone`, full task/list tree (tagging `created_by: "user" | "agent"` and `is_mission_root`), active `missions` (`daily`/`weekly`/`monthly` with completion state), upcoming 7-day Google Calendar events (if connected, gracefully omitted if not), and currently pending proposals (so the agent avoids proposing duplicates!).
+    - `POST /api/agent/actions` (Bearer agent key): accepts a batch of validated `AgentActionItem` operations (`todo_create`, `todo_update`, `todo_delete`, `calendar_create`, `calendar_update`, `calendar_delete`, each with `reason: str`).
+      - **Enforcement of the User's Exact Sandbox Rule:**
+        - Determine whether a target is **AI-owned**: a `todo_create` creating a new list (`is_list=True` at root or inside an AI-created list) OR a `todo_create`/`todo_update`/`todo_delete` targeting a node whose `created_by == "agent"` (and for creates, whose parent list has `created_by == "agent"`).
+        - If `agent_key.require_review is True`:
+          - **AI-owned todo operations** → execute immediately (`status="applied"`, recorded in `agent_action_proposals` for transparent auditability!).
+          - **Non-AI (user-created) todo operations & ALL Google Calendar operations** → queue as `status="pending"` in `agent_action_proposals` for 1-tap user approval!
+        - If `agent_key.require_review is False` (**Free Range mode**):
+          - Execute all validated todo and Google Calendar operations immediately (`status="applied"`), enforcing safe per-request caps (e.g., max `15` total actions and max `5` deletes per call; never cascade-delete a non-empty user list without explicit `allow_non_empty_list_delete: true`).
+    - `POST /api/agent/missions` (Bearer agent key, requires `missions:write`): accepts `{ cadence: "daily" | "weekly" | "monthly", period: str, missions: [{ title, reason, due_date? }], replace_previous: bool = True }`. Idempotently finds/creates the user's `is_mission_root=True, mission_cadence=cadence, created_by="agent"` list, rotates out previous periods' missions cleanly without duplicating if `period` already exists, and creates the new mission tasks tagged `created_by="agent"`, `mission_cadence`, `mission_period`, `agent_reason`.
+  - User-session proposal review endpoints under `/api/account/agent-proposals` (`Depends(get_current_user)`):
+    - `GET /api/account/agent-proposals?status=pending` (plus recent applied/resolved audit history).
+    - `POST /api/account/agent-proposals/{proposal_id}/approve` — executes the queued todo or Google Calendar action immediately (verifying ownership and handling missing target gracefully) and marks `"approved"`.
+    - `POST /api/account/agent-proposals/{proposal_id}/dismiss` — marks `"dismissed"`.
+- [x] **Phase 23A Tests (`backend/tests/test_agent_api.py`):**
+  - Test key generation (SHA-256 hash stored, plaintext returned once), Bearer auth + scope enforcement + revoke, `require_review=True` auto-applying inside AI-created lists while queuing user-created lists & Calendar events, toggling `require_review=False` (Free Range) executing directly with delete safety caps, proposal approve/dismiss execution, `POST /api/agent/missions` idempotency & period rotation, `GET /api/todos` hiding `is_mission_root` from regular root lists, `GET /api/todos/missions`, and migration `0008`. Run `pytest -v`.
+
+### Phase 23B: Librarian Vault Skills, Dedicated Mission Tracking Docs & GitHub Actions Routines
+- [x] **Dedicated Vault Mission Documents (`wiki-vault-template/wiki/missions/`):**
+  - Add starter templates inside `wiki-vault-template/wiki/missions/` (registered in `wiki/vault.json` and `wiki/SCHEMA.md`):
+    - `wiki/missions/index.md` (`type: hub`) — Overview of active routines, focus areas, Shabbat weekly cadence, and links to the 3 trackers.
+    - `wiki/missions/daily.md` (`type: chronicle`) — Current Daily Missions + Librarian reasoning (`[[wikilinks]]`) + rolling recent completion history (synced from Endeavor's live completion stats so the Librarian learns what sticks and avoids stale repeats).
+    - `wiki/missions/weekly.md` (`type: chronicle`) — Current Weekly Missions (generated every Shabbat) + recent weekly completion retro.
+    - `wiki/missions/monthly.md` (`type: chronicle`) — Current Monthly Missions + monthly reflection & milestone tracking.
+- [x] **New Modular Librarian Skills (`wiki-vault-template/wiki/skills/actions.md`, `wiki-vault-template/wiki/skills/missions.md`):**
+  - `wiki/skills/actions.md`: Instructs the Librarian how to inspect the vault + Endeavor's current tasks, calendar, and pending proposals, conclude concrete task/calendar add/edit/delete actions grounded in vault facts (avoiding duplicates, preserving Hebrew/English, respecting `#no-wiki`), and explain every action with a concise `reason` citing `[[wiki/...]]` pages.
+  - `wiki/skills/missions.md`: Instructs the Librarian how to generate achievable, realistic **Daily** (3–5), **Weekly** (3–5, refreshed during Shabbat), and **Monthly** (2–4) missions from the user's vault + current workload/calendar + previous completion history in `wiki/missions/*.md`, AND how to update `wiki/missions/index.md`, `daily.md`, `weekly.md`, and `monthly.md` cleanly so both the Librarian and the user can track progress over time.
+- [x] **Endeavor Agent Client & Compiler Modes (`wiki-vault-template/scripts/endeavor_client.py`, `compile_wiki.py`, `.github/workflows/nightly-wiki.yml`, `SETUP_WIKI.md`):**
+  - Create `scripts/endeavor_client.py` talking to `ENDEAVOR_API_URL` with `Authorization: Bearer $ENDEAVOR_AGENT_KEY`, including automatic Render cold-start wake-up retry (60s timeout + backoff on 502/503/504).
+  - Add `--mode actions` and `--mode missions --cadence auto|daily|weekly|monthly` to `compile_wiki.py` (reusing Phase 22's `_run_with_retry_and_failover` resilient BYOK `litellm` engine!):
+    - `--cadence auto` uses the user's timezone from `/api/agent/context`: always runs `daily`, runs `weekly` on **Shabbat (Saturday, `weekday() == 5`)**, and runs `monthly` on the **1st of the month (`day == 1`)** (compute ISO/Shabbat-anchored week period string cleanly so Saturday runs don't collide with prior weeks!).
+    - In `--mode missions`, read `wiki/missions/*.md` + `/api/agent/context` + relevant vault index/projects, ask the LLM for structured `{ missions, vault_updates, log_entry }`, push missions to `POST /api/agent/missions`, and write the updated `wiki/missions/*.md` + `wiki/log.md` back to the vault!
+    - In `--mode actions`, fetch `/api/agent/context`, analyze recent vault changes + existing tasks/calendar, submit validated actions to `POST /api/agent/actions`, and log applied vs queued-for-review actions in `wiki/log.md`.
+  - Update `.github/workflows/nightly-wiki.yml` (or add a dedicated `.github/workflows/librarian-routines.yml`):
+    - Add a daily morning cron (`cron: '30 3 * * *'` UTC ≈ `05:30 UTC+2`) + Shabbat weekly window (`Saturday`) + manual `workflow_dispatch` options (`actions`, `missions-daily`, `missions-weekly`, `missions-monthly`) passing `ENDEAVOR_API_URL` and `ENDEAVOR_AGENT_KEY` (gracefully no-oping if `ENDEAVOR_AGENT_KEY` is unset so existing vaults keep working!).
+  - Update `SETUP_WIKI.md` documenting how to generate an Agent API Key in Endeavor and set `ENDEAVOR_API_URL` + `ENDEAVOR_AGENT_KEY` in GitHub Actions.
+- [x] **Phase 23B Tests (`backend/tests/test_wiki_backend.py`):**
+  - Test `endeavor_client.py` cold-start retry, `--cadence auto` triggering `weekly` specifically on Saturday (Shabbat) and `monthly` on day 1, `--mode actions` & `--mode missions` strict Pydantic output validation, and updating `wiki/missions/*.md` safely inside `wiki/`. Run `pytest -v`.
+
+### Phase 23C: Frontend UI — AI Agent Keys, Librarian Proposals Inbox & `✦ Missions` Subsection
+- [x] **Account → AI Agents Management (`frontend/src/components/account/AgentKeysCard.tsx`, `AccountPanel.tsx`, `api.ts`, `types.ts`):**
+  - Add an **AI Agents** card in `Account` letting users:
+    - Generate a named Agent API Key (shows raw `endv_...` key once with 1-click Copy button + setup hint).
+    - Toggle **Require review for user lists & Calendar** ON / OFF (**Free Range mode** with a clear explanation of what each mode allows!).
+    - View `last_used_at` and revoke/delete any key in 1 click (with `ConfirmDialog`).
+- [x] **Dedicated `✦ Missions` Subsection inside the `Lists` Tab (`frontend/src/components/TodoPanel.tsx`, `frontend/src/components/todos/MissionsSection.tsx`):**
+  - Add a clean top segmented switcher inside the **Lists** tab: **`My Lists`** | **`✦ Missions`** (showing a compact active completion indicator).
+  - Inside **`✦ Missions`**, display **3 cadence tabs (`Daily` | `Weekly` | `Monthly`)** with progress bar (turning **Astral Gold** at 100%), the current period label (e.g., `Dec 28, 2026`, `Week of Dec 27`, `December 2026`), checkboxes wired to the exact same `TodoNode` toggle mutation (so completing a mission automatically logs to the Journal's `## Activity Log`!), subtle expandable 1-line Librarian reasoning (`Why: ...`), and an optional shortcut link straight to `wiki/missions/daily.md` / `weekly.md` / `monthly.md` in the **Library** tab!
+  - Regular AI-created lists (if any outside Missions) display a subtle `✦ AI` badge so users always know which lists are AI-managed vs user-created.
+- [x] **Librarian Proposals Approval Inbox (`frontend/src/components/agent/LibrarianProposalsBanner.tsx`, `TodoPanel.tsx`, `CalendarPanel.tsx`):**
+  - Whenever `pending` proposals exist for Tasks or Calendar, display a sleek collapsible **"✦ Librarian Proposals (N)"** card at the top of `Lists` (todo proposals) and `Calendar` (calendar proposals) showing:
+    - Action badge (`Add` / `Edit` / `Delete`), target title/date/time, and the Librarian's 1-line `reason` (with Hebrew/English BiDi support).
+    - 1-tap **Approve** (executes immediately & refreshes `todos`/`calendar` queries via TanStack Query) and **Dismiss** buttons.
+- [x] **Phase 23C Verification & Doc Sync:**
+  - Run `pytest -v`, `npm --prefix frontend run test`, and `npm --prefix frontend run build` (`tsc -b && vite build`) with zero errors.
+  - Smoke-verify creating an Agent Key, toggling Review vs Free Range, approving/dismissing Task & Calendar proposals, switching between `My Lists` and `✦ Missions` (`Daily` / `Weekly` / `Monthly`), checking off a mission and seeing it logged in the Journal's `## Activity Log`, and reading `wiki/missions/*.md` in the Library tab.
+  - Update `AGENTS.md`, `VISION.md`, and check off Phase 23A/23B/23C in `IMPROVEMENT_PLAN.md` per Rule #7.
+
+### Phase 23D: Phase 23 Review Fixes (Sandbox Hardening, Proposal Locking, Idempotency & Frontend Polish)
+- [x] **Close sandbox & mission-root escapes (`backend/app/services/agent_service.py`, `backend/app/routers/todos.py`):**
+  - On `todo_delete` (in both `_is_ai_owned_todo_action` and `execute_todo_payload`), inspect the entire subtree (`_collect_subtree_ids`): if ANY descendant has `created_by != "agent"`, treat it as user-owned (queue for review in Review mode, and require `allow_non_empty_list_delete=True` in Free Range mode) so an agent can never silently cascade-delete user-created tasks inside an AI-created list.
+  - Reject `/api/agent/actions` operations targeting or writing into `is_mission_root` lists (`todo_create` with `parent.is_mission_root`, `todo_update` targeting `node.is_mission_root` or moving a node into `is_mission_root`), and reject moving an `is_mission_root` to a non-null `parent_id` in both `execute_todo_payload` and `backend/app/routers/todos.py` (`PATCH /api/todos/{node_id}`).
+- [x] **Atomic proposal approval lock & transient Calendar retry safety (`backend/app/services/agent_service.py`):**
+  - Before executing an approved proposal in `approve_proposal`, atomically claim it via a conditional `UPDATE agent_action_proposals SET status = 'processing' WHERE id = :id AND user_id = :uid AND status = 'pending'` (returning `409 Conflict` if `rowcount != 1`) to prevent double-execution on concurrent clicks.
+  - On transient Calendar errors (`GoogleCalendarNotAuthenticatedError`, `GoogleCalendarNotConfiguredError`, or transient Google `HttpError` 5xx/429), revert `proposal.status` back to `"pending"` while storing `error_detail` so the user can retry approval after reconnecting instead of permanently locking the proposal as `"failed"`. Keep marking `"failed"` on permanent payload/404/400 errors.
+- [x] **Prevent non-idempotent duplicate retries on `POST /api/agent/actions` (`wiki-vault-template/scripts/endeavor_client.py`):**
+  - Add an `idempotent: bool = True` parameter to `EndeavorClient._request` and pass `idempotent=False` in `submit_actions(...)` (since `get_context()` has already woken Render immediately prior), avoiding duplicate task/event/proposal execution on read timeouts or `504` after request submission.
+- [x] **Clean up agent context, soft-revocation, rate limits & single-commit missions (`agent_service.py`, `account.py`, `agent.py`):**
+  - In `build_agent_context`, exclude `is_mission_root` subtrees from `context.todos` (so missions are not duplicated inside `todos` or targeted by `--mode actions`) and cap `pending_proposals` with `.limit(100)`.
+  - In `backend/app/routers/account.py` (`revoke_agent_key`), soft-revoke (`key_row.is_revoked = True`) instead of `session.delete(key_row)` so historical `AgentActionProposal.agent_key_id` audit links remain intact.
+  - Add `@limiter.limit("10/minute")` + a per-user active key cap (e.g., max `20` active keys) on `POST /api/account/agent-keys`, and `@limiter.limit("30/minute")` on `POST /api/account/agent-proposals/{proposal_id}/approve`.
+  - In `push_agent_missions`, use `session.flush()` instead of an intermediate `session.commit()` when creating a new mission root so root creation + initial missions commit atomically.
+- [x] **Prevent mission tracker drift & batch-422 drops in compiler (`wiki-vault-template/scripts/compile_wiki.py`):**
+  - In `run_missions_mode`, pre-check whether `context["missions"][target_cadence]` already matches `period` with active tasks (skipping the redundant LLM call) and skip overwriting `wiki/missions/*.md` if `push_res.get("skipped_existing")` is `True`.
+  - Mirror the backend's "at least one update field" validation for `todo_update` and `calendar_update` inside `AgentActionPlanItem` (or filter invalid actions with a warning before calling `submit_actions`) so one malformed LLM action does not reject the entire batch with HTTP 422.
+- [x] **Frontend polish (`LibrarianProposalsBanner.tsx`, `AgentKeysCard.tsx`):**
+  - In `LibrarianProposalsBanner.tsx`, track in-flight proposal IDs in a `Set<number>` (instead of a single `busyId: number | null`) so approving one proposal while another is in flight never re-enables the first row's button.
+  - In `AgentKeysCard.tsx`, store the `copied` reset timeout in a ref and clear it on re-copy / unmount.
+- [x] **Repo hygiene & regression tests (`.gitignore`, `test_agent_api.py`, `test_wiki_backend.py`):**
+  - Add `.agents/` to `.gitignore` (unless intentionally tracked).
+  - Add unit tests covering: (a) cascade-deleting an AI list containing a user-created task requires review / `allow_non_empty_list_delete`, (b) `todos:write` cannot mutate/create inside `is_mission_root`, (c) `approve_proposal` reverts to `"pending"` on `GoogleCalendarNotAuthenticatedError`, (d) soft-revocation preserves `agent_key_id` on proposals while blocking Bearer auth, (e) `context.todos` excludes mission roots, (f) `EndeavorClient.submit_actions` does not retry non-idempotent POST timeouts, and (g) `run_missions_mode` skips redundant LLM/file overwrite when the period is already active.
+- [x] Run backend `pytest -v`, `npm --prefix frontend run test`, and `npm --prefix frontend run build` with zero errors, and check off Phase 23D in `IMPROVEMENT_PLAN.md`.
+
 ### Future Polish Backlog
 - [ ] **Iterative Journal Design Improvements:** Ongoing visual refinement of all 5 journal styles (material realism, mobile touch ergonomics, animation polish, contrast tuning, and potential future themes) as daily usage highlights improvements.

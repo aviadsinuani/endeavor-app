@@ -1,3 +1,5 @@
+export type MissionCadence = "daily" | "weekly" | "monthly";
+
 export interface TodoNode {
   id: number;
   parent_id: number | null;
@@ -8,10 +10,32 @@ export interface TodoNode {
   position: number;
   created_at: string;
   completed_at: string | null;
+  created_by?: string;
+  is_mission_root?: boolean;
+  mission_cadence?: MissionCadence | null;
+  mission_period?: string | null;
+  agent_reason?: string | null;
   total_tasks: number;
   completed_tasks: number;
   child_count: number;
   completion_percent: number;
+}
+
+export interface MissionBucket {
+  cadence: MissionCadence;
+  list_id: number | null;
+  title: string;
+  mission_period: string | null;
+  total_tasks: number;
+  completed_tasks: number;
+  completion_percent: number;
+  tasks: TodoNode[];
+}
+
+export interface MissionsResponse {
+  daily: MissionBucket;
+  weekly: MissionBucket;
+  monthly: MissionBucket;
 }
 
 export interface TodoActivityItem {
@@ -158,4 +182,53 @@ export interface AuthMeResponse {
   authenticated: boolean;
   invite_required: boolean;
   user: User | null;
+}
+
+export type AgentScope =
+  | "todos:read"
+  | "todos:write"
+  | "calendar:read"
+  | "calendar:write"
+  | "missions:write";
+
+export interface AgentApiKey {
+  id: number;
+  name: string;
+  key_prefix: string;
+  scopes: string[];
+  require_review: boolean;
+  is_revoked: boolean;
+  last_used_at: string | null;
+  created_at: string;
+}
+
+export interface AgentApiKeyCreated extends AgentApiKey {
+  api_key: string;
+}
+
+export type ProposalStatus =
+  | "pending"
+  | "processing"
+  | "approved"
+  | "dismissed"
+  | "applied"
+  | "failed";
+
+export interface AgentProposal {
+  id: number;
+  agent_key_id: number | null;
+  agent_name: string;
+  target_type: "todo" | "calendar";
+  action: "create" | "update" | "delete";
+  payload: Record<string, unknown>;
+  reason: string;
+  status: ProposalStatus;
+  error_detail: string | null;
+  created_at: string;
+  resolved_at: string | null;
+}
+
+export interface AgentProposalActionResponse {
+  proposal: AgentProposal;
+  result: Record<string, unknown> | null;
 }

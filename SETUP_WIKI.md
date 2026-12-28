@@ -81,6 +81,22 @@ Open the **Actions** tab in `endeavor-wiki` -> **Nightly AI Wiki Librarian** -> 
 
 ---
 
+## Step 5: Optional AI Agent Routines (Tasks, Calendar & Daily/Weekly/Monthly Missions)
+
+If you want the AI Librarian to read your live Endeavor tasks & calendar, propose/apply task and Google Calendar updates from your vault, and generate **Daily / Weekly (Shabbat) / Monthly Routine Missions** inside **Lists -> ✦ Missions** (while maintaining `wiki/missions/*.md` trackers):
+
+1. In Endeavor, open **Account -> AI Agents** and generate a new Agent API Key (e.g., `"Wiki Librarian"`).
+   - **Review Mode (default, `require_review: true`):** The Librarian can create/edit/delete tasks inside its own AI-managed lists & Missions automatically, while any change to your personal lists or Google Calendar is queued for 1-tap approval.
+   - **Free Range Mode (`require_review: false`):** Allows direct execution across your lists and Google Calendar (still protected by per-request safety caps).
+2. Copy the raw `endv_...` key shown once.
+3. In your **`endeavor-wiki`** repository -> **Settings -> Secrets and variables -> Actions**:
+   - Under **Secrets**, add **`ENDEAVOR_AGENT_KEY`** = your `endv_...` key.
+   - Under **Variables**, add **`ENDEAVOR_API_URL`** = your deployed Endeavor base URL (e.g., `https://your-endeavor.onrender.com`).
+4. `.github/workflows/librarian-routines.yml` runs automatically every morning (`03:30 UTC` ≈ `05:30 UTC+2`), refreshing **Daily** missions every day, **Weekly** missions every **Shabbat (Saturday)**, and **Monthly** missions on the **1st of each month** (based on your Endeavor account timezone). You can also trigger `actions`, `missions-daily`, `missions-weekly`, or `missions-monthly` manually from the **Actions** tab.
+   *(If `ENDEAVOR_AGENT_KEY` is unset, the workflow safely no-ops so vaults without agent access continue working unchanged.)*
+
+---
+
 ## Customizing Archetypes & Graph Icons (`wiki/vault.json`)
 
 Edit `wiki/vault.json` in your repo to add custom page types (e.g., `recipe`, `course`, `book`, `decision`) with custom colors, folders, and glyphs — both the AI Librarian and Endeavor's Graph View pick them up automatically with zero code changes.

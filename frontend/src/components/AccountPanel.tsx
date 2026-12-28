@@ -1,5 +1,6 @@
 import { LogOut } from "lucide-react";
 import type { User } from "../types";
+import { AgentKeysCard } from "./account/AgentKeysCard";
 import { DangerZoneCard } from "./account/DangerZoneCard";
 import { IntegrationsCard } from "./account/IntegrationsCard";
 import { ProfileCard } from "./account/ProfileCard";
@@ -51,6 +52,7 @@ export function AccountPanel({
 
       <ProfileCard user={user} onUserUpdated={onUserUpdated} />
       <IntegrationsCard user={user} onUserUpdated={onUserUpdated} />
+      <AgentKeysCard />
       <SecurityCard onSignedOutAll={onSessionRevoked} />
       <DangerZoneCard userId={user.id} onAccountDeleted={onSessionRevoked} />
     </section>

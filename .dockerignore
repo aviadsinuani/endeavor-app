@@ -1,5 +1,6 @@
 .git
 .gitignore
+.agents
 README.md
 SETUP_GOOGLE.md
 IMPROVEMENT_PLAN.md

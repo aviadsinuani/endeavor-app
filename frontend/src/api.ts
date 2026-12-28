@@ -1,4 +1,9 @@
 import type {
+  AgentApiKey,
+  AgentApiKeyCreated,
+  AgentProposal,
+  AgentProposalActionResponse,
+  AgentScope,
   AuthMeResponse,
   CalendarEvent,
   CalendarEventInput,
@@ -8,6 +13,8 @@ import type {
   JournalPreferencesUpdate,
   JournalStatus,
   JournalToken,
+  MissionsResponse,
+  ProposalStatus,
   TodoActivityResponse,
   TodoNode,
   TodoViewResponse,
@@ -215,6 +222,10 @@ export const todosApi = {
     });
   },
 
+  getMissions(signal?: AbortSignal): Promise<MissionsResponse> {
+    return request<MissionsResponse>("/api/todos/missions", { signal });
+  },
+
   getActivity(
     date: string,
     signal?: AbortSignal
@@ -369,5 +380,66 @@ export const wikiApi = {
     return request<GitHubToken>("/api/wiki/github/token", {
       method: "POST",
     });
+  },
+};
+
+export const agentApi = {
+  listKeys(signal?: AbortSignal): Promise<AgentApiKey[]> {
+    return request<AgentApiKey[]>("/api/account/agent-keys", { signal });
+  },
+
+  createKey(payload: {
+    name: string;
+    scopes?: AgentScope[];
+    require_review?: boolean;
+  }): Promise<AgentApiKeyCreated> {
+    return request<AgentApiKeyCreated>("/api/account/agent-keys", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateKey(
+    keyId: number,
+    payload: {
+      name?: string;
+      scopes?: AgentScope[];
+      require_review?: boolean;
+    }
+  ): Promise<AgentApiKey> {
+    return request<AgentApiKey>(`/api/account/agent-keys/${keyId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  revokeKey(keyId: number): Promise<void> {
+    return request<void>(`/api/account/agent-keys/${keyId}`, {
+      method: "DELETE",
+    });
+  },
+
+  listProposals(
+    status?: ProposalStatus,
+    signal?: AbortSignal
+  ): Promise<AgentProposal[]> {
+    const query = status ? `?status=${encodeURIComponent(status)}` : "";
+    return request<AgentProposal[]>(`/api/account/agent-proposals${query}`, {
+      signal,
+    });
+  },
+
+  approveProposal(proposalId: number): Promise<AgentProposalActionResponse> {
+    return request<AgentProposalActionResponse>(
+      `/api/account/agent-proposals/${proposalId}/approve`,
+      { method: "POST" }
+    );
+  },
+
+  dismissProposal(proposalId: number): Promise<AgentProposal> {
+    return request<AgentProposal>(
+      `/api/account/agent-proposals/${proposalId}/dismiss`,
+      { method: "POST" }
+    );
   },
 };

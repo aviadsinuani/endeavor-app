@@ -27,6 +27,9 @@ Master catalog of every knowledge page in this vault. Maintained automatically b
 ## Summaries & Chronicles
 - *(No periodic summaries yet.)*
 
+## Routine Missions
+- [[missions/index|Routine Missions Hub]] — Daily, Weekly (Shabbat), and Monthly routine trackers.
+
 ---
 
 - Vault rules: [[SCHEMA]]

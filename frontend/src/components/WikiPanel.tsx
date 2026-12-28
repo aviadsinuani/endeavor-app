@@ -76,6 +76,8 @@ function formatRelativeTime(iso: string): string | null {
 interface WikiPanelProps {
   userId: number;
   serverWikiPrefs?: WikiPreferences;
+  requestedPage?: string | null;
+  onConsumeRequestedPage?: () => void;
   onOpenJournalDate: (dateStr: string) => void;
   onOpenAccount?: () => void;
 }
@@ -83,6 +85,8 @@ interface WikiPanelProps {
 export function WikiPanel({
   userId,
   serverWikiPrefs,
+  requestedPage,
+  onConsumeRequestedPage,
   onOpenJournalDate,
   onOpenAccount,
 }: WikiPanelProps) {
@@ -246,6 +250,48 @@ export function WikiPanel({
     });
     setViewMode("reader");
   }, []);
+
+  // Deep-link support (e.g. ?tab=wiki&page=missions/daily from Missions subsection)
+  useEffect(() => {
+    if (!requestedPage || loadingCache) return;
+    const normalized = requestedPage
+      .replace(/^wiki\//i, "")
+      .replace(/\.md$/i, "");
+
+    if (vaultGraph.pages.length > 0) {
+      const direct = vaultGraph.pageById.get(normalized);
+      if (direct) {
+        navigateToPage(direct.id);
+        onConsumeRequestedPage?.();
+        return;
+      }
+      const resolved = vaultGraph.resolveTarget(normalized);
+      if (resolved.kind === "page") {
+        navigateToPage(resolved.pageId);
+        onConsumeRequestedPage?.();
+        return;
+      }
+      if (!syncMutation.isPending) {
+        toast.info(
+          `Page "wiki/${normalized}.md" is not in your synced Wiki Vault yet.`
+        );
+        onConsumeRequestedPage?.();
+      }
+      return;
+    }
+
+    if (!syncMutation.isPending && !statusQuery.isLoading) {
+      onConsumeRequestedPage?.();
+    }
+  }, [
+    requestedPage,
+    loadingCache,
+    vaultGraph,
+    navigateToPage,
+    onConsumeRequestedPage,
+    syncMutation.isPending,
+    statusQuery.isLoading,
+  ]);
 
   const handleGoBack = useCallback(() => {
     setNav((prev) => ({ ...prev, index: Math.max(0, prev.index - 1) }));

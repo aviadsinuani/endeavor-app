@@ -1,0 +1,106 @@
+name: Endeavor Librarian Routines (Actions & Missions)
+
+on:
+  schedule:
+    # Daily morning run at 03:30 UTC (~05:30 UTC+2 / 06:30 UTC+3).
+    # `--cadence auto` refreshes Daily every morning, Weekly on Shabbat (Saturday),
+    # and Monthly on the 1st of the month using your Endeavor account timezone.
+    - cron: '30 3 * * *'
+  workflow_dispatch:
+    inputs:
+      routine:
+        description: 'Routine to execute'
+        required: true
+        default: 'all-morning'
+        type: choice
+        options:
+          - all-morning
+          - actions
+          - missions-auto
+          - missions-daily
+          - missions-weekly
+          - missions-monthly
+
+permissions:
+  contents: write
+
+concurrency:
+  group: wiki-librarian
+  cancel-in-progress: false
+
+jobs:
+  run-routines:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout wiki vault repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: scripts/requirements.txt
+
+      - name: Install compiler dependencies
+        run: pip install -r scripts/requirements.txt
+
+      - name: Run Endeavor Agent Routines
+        env:
+          ROUTINE_MODE: ${{ inputs.routine || 'all-morning' }}
+          ENDEAVOR_API_URL: ${{ vars.ENDEAVOR_API_URL || secrets.ENDEAVOR_API_URL }}
+          ENDEAVOR_AGENT_KEY: ${{ secrets.ENDEAVOR_AGENT_KEY }}
+          AI_MODEL: ${{ vars.AI_MODEL || secrets.AI_MODEL || 'gemini/gemini-3.5-flash-lite' }}
+          AI_FALLBACK_MODELS: ${{ vars.AI_FALLBACK_MODELS || secrets.AI_FALLBACK_MODELS }}
+          AI_MAX_RETRIES: ${{ vars.AI_MAX_RETRIES }}
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          AI_API_BASE: ${{ vars.AI_API_BASE || secrets.AI_API_BASE }}
+          AI_MAX_CONTEXT_CHARS: ${{ vars.AI_MAX_CONTEXT_CHARS }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          if [ -z "${ENDEAVOR_AGENT_KEY}" ] || [ -z "${ENDEAVOR_API_URL}" ]; then
+            echo "ENDEAVOR_API_URL or ENDEAVOR_AGENT_KEY is not set; skipping Endeavor routines cleanly."
+            exit 0
+          fi
+
+          case "$ROUTINE_MODE" in
+            all-morning)
+              python scripts/compile_wiki.py --mode missions --cadence auto
+              python scripts/compile_wiki.py --mode actions || echo "::warning::Actions routine failed; keeping mission updates."
+              ;;
+            actions)
+              python scripts/compile_wiki.py --mode actions
+              ;;
+            missions-auto)
+              python scripts/compile_wiki.py --mode missions --cadence auto
+              ;;
+            missions-daily)
+              python scripts/compile_wiki.py --mode missions --cadence daily
+              ;;
+            missions-weekly)
+              python scripts/compile_wiki.py --mode missions --cadence weekly
+              ;;
+            missions-monthly)
+              python scripts/compile_wiki.py --mode missions --cadence monthly
+              ;;
+          esac
+
+      - name: Commit updated mission trackers & log
+        env:
+          ROUTINE_MODE: ${{ inputs.routine || 'all-morning' }}
+        run: |
+          git config user.name "Endeavor Wiki Librarian"
+          git config user.email "wiki-librarian@users.noreply.github.com"
+          git add wiki/
+          if git diff --cached --quiet; then
+            echo "No wiki mission or log changes to commit."
+            exit 0
+          fi
+          git commit -m "wiki(${ROUTINE_MODE}): update routines $(date -u +%Y-%m-%d) [skip ci]"
+          git push

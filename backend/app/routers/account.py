@@ -1,13 +1,15 @@
 from datetime import datetime, timezone
+import json
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from sqlalchemy import delete, update
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from ..auth import (
     SessionInfo,
     clear_session_cookie,
+    generate_agent_api_key,
     get_current_session,
     get_current_user,
     hash_password,
@@ -16,15 +18,20 @@ from ..auth import (
     verify_password,
 )
 from ..database import get_session
+from ..services.agent_service import serialize_agent_key
 from ..services.github_pat import GITHUB_WIKI_PROVIDER_KEY, disconnect_github
 from ..google_calendar import disconnect_calendar
 from ..google_drive import disconnect_drive
-from ..models import OAuthToken, TodoNode, User
+from ..models import AgentActionProposal, AgentApiKey, OAuthToken, TodoNode, User
 from ..rate_limit import limiter
 from ..schemas import (
     AccountDeleteRequest,
     AccountPasswordChange,
     AccountProfileUpdate,
+    AgentApiKeyCreate,
+    AgentApiKeyCreatedResponse,
+    AgentApiKeyRead,
+    AgentApiKeyUpdate,
     JournalPreferences,
     JournalPreferencesUpdate,
     UserRead,
@@ -197,7 +204,11 @@ def delete_account(
     disconnect_github(session, user_id)
     disconnect_github(session, user_id, provider_key=GITHUB_WIKI_PROVIDER_KEY)
 
-    # Remove any remaining tokens & break self-referencing links before bulk-deleting todos
+    # Remove agent keys, proposals, OAuth tokens & break self-referencing links before deleting todos
+    session.exec(
+        delete(AgentActionProposal).where(AgentActionProposal.user_id == user_id)  # type: ignore[arg-type]
+    )
+    session.exec(delete(AgentApiKey).where(AgentApiKey.user_id == user_id))  # type: ignore[arg-type]
     session.exec(delete(OAuthToken).where(OAuthToken.user_id == user_id))  # type: ignore[arg-type]
     session.exec(
         update(TodoNode)
@@ -208,3 +219,127 @@ def delete_account(
     session.delete(current_user)
     session.commit()
     clear_session_cookie(response, request)
+
+
+# --- User-Session AI Agent API Key Management ---
+
+MAX_ACTIVE_AGENT_KEYS_PER_USER = 20
+
+
+def _set_no_store(response: Response) -> None:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
+
+@router.get("/agent-keys", response_model=list[AgentApiKeyRead])
+def list_agent_keys(
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> list[AgentApiKeyRead]:
+    _set_no_store(response)
+    user_id = require_user_id(current_user)
+    rows = list(
+        session.exec(
+            select(AgentApiKey)
+            .where(AgentApiKey.user_id == user_id, AgentApiKey.is_revoked == False)  # noqa: E712
+            .order_by(AgentApiKey.created_at.desc())  # type: ignore[union-attr]
+        ).all()
+    )
+    return [serialize_agent_key(row) for row in rows]
+
+
+@router.post(
+    "/agent-keys",
+    response_model=AgentApiKeyCreatedResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+@limiter.limit("10/minute")
+def create_agent_key(
+    payload: AgentApiKeyCreate,
+    request: Request,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> AgentApiKeyCreatedResponse:
+    _set_no_store(response)
+    user_id = require_user_id(current_user)
+    active_keys = list(
+        session.exec(
+            select(AgentApiKey.id).where(
+                AgentApiKey.user_id == user_id,
+                AgentApiKey.is_revoked == False,  # noqa: E712
+            )
+        ).all()
+    )
+    if len(active_keys) >= MAX_ACTIVE_AGENT_KEYS_PER_USER:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Maximum of {MAX_ACTIVE_AGENT_KEYS_PER_USER} active Agent API keys reached. Revoke an unused key first.",
+        )
+
+    raw_key, key_prefix, key_hash = generate_agent_api_key()
+    key_row = AgentApiKey(
+        user_id=user_id,
+        name=payload.name,
+        key_prefix=key_prefix,
+        key_hash=key_hash,
+        scopes=json.dumps(list(payload.scopes)),
+        require_review=payload.require_review,
+        is_revoked=False,
+        created_at=datetime.now(timezone.utc),
+    )
+    session.add(key_row)
+    session.commit()
+    session.refresh(key_row)
+    base = serialize_agent_key(key_row)
+    return AgentApiKeyCreatedResponse(**base.model_dump(), api_key=raw_key)
+
+
+@router.patch("/agent-keys/{key_id}", response_model=AgentApiKeyRead)
+def update_agent_key(
+    key_id: int,
+    payload: AgentApiKeyUpdate,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> AgentApiKeyRead:
+    _set_no_store(response)
+    user_id = require_user_id(current_user)
+    key_row = session.get(AgentApiKey, key_id)
+    if key_row is None or key_row.user_id != user_id or key_row.is_revoked:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Agent API key not found"
+        )
+
+    updates = payload.model_dump(exclude_unset=True)
+    if "name" in updates and updates["name"] is not None:
+        key_row.name = updates["name"]
+    if "scopes" in updates and updates["scopes"] is not None:
+        key_row.scopes = json.dumps(list(updates["scopes"]))
+    if "require_review" in updates and updates["require_review"] is not None:
+        key_row.require_review = bool(updates["require_review"])
+
+    session.add(key_row)
+    session.commit()
+    session.refresh(key_row)
+    return serialize_agent_key(key_row)
+
+
+@router.delete("/agent-keys/{key_id}", status_code=status.HTTP_204_NO_CONTENT)
+def revoke_agent_key(
+    key_id: int,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> None:
+    _set_no_store(response)
+    user_id = require_user_id(current_user)
+    key_row = session.get(AgentApiKey, key_id)
+    if key_row is None or key_row.user_id != user_id or key_row.is_revoked:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Agent API key not found"
+        )
+    key_row.is_revoked = True
+    session.add(key_row)
+    session.commit()

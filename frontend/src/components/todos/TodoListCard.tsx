@@ -147,6 +147,14 @@ export function TodoListCard({
                   >
                     {node.title}
                   </span>
+                  {node.created_by === "agent" && (
+                    <span
+                      title="Managed by AI Librarian"
+                      className="mt-0.5 shrink-0 rounded-full border border-astral-gold/40 bg-astral-gold/12 px-1.5 py-0.5 text-[10px] font-semibold tracking-wide text-astral-gold"
+                    >
+                      ✦ AI
+                    </span>
+                  )}
                 </div>
                 <div className="mt-1 flex items-center gap-3 text-xs text-ink-silver tabular-nums">
                   <span>

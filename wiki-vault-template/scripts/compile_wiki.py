@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping
-from datetime import date as date_type, datetime, timezone
+from datetime import date as date_type, datetime, timedelta, timezone
 import importlib.util
 import json
 import os
@@ -28,8 +28,9 @@ import subprocess
 import sys
 import time
 from typing import Any, Callable, Literal, Optional, TypeVar
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 try:
     import frontmatter as fm_lib  # type: ignore[import-untyped]
@@ -152,10 +153,19 @@ def validate_wiki_output_path(vault_root: Path, rel_path: str) -> Path:
     return target
 
 
+def _none_to_empty_str(value: Any) -> Any:
+    return "" if value is None else value
+
+
 class WikiFileUpdate(BaseModel):
     path: str = Field(min_length=6, max_length=260)
     content: str = Field(min_length=1)
     summary: str = Field(default="", max_length=300)
+
+    @field_validator("summary", mode="before")
+    @classmethod
+    def _coerce_summary_none(cls, value: Any) -> Any:
+        return _none_to_empty_str(value)
 
     @field_validator("path")
     @classmethod
@@ -168,10 +178,20 @@ class WikiCompileOutput(BaseModel):
     log_entry: str = Field(default="", max_length=1000)
     notes: str = Field(default="", max_length=2000)
 
+    @field_validator("log_entry", "notes", mode="before")
+    @classmethod
+    def _coerce_optional_str_none(cls, value: Any) -> Any:
+        return _none_to_empty_str(value)
+
 
 class EnrichQueryPlan(BaseModel):
     queries: list[str] = Field(default_factory=list)
     skip_reason: str = Field(default="", max_length=300)
+
+    @field_validator("skip_reason", mode="before")
+    @classmethod
+    def _coerce_skip_reason_none(cls, value: Any) -> Any:
+        return _none_to_empty_str(value)
 
     @field_validator("queries")
     @classmethod
@@ -195,6 +215,134 @@ class EnrichAnnotationOutput(BaseModel):
     annotations: str = Field(default="")
     summary: str = Field(default="", max_length=300)
     skip_reason: str = Field(default="", max_length=300)
+
+    @field_validator("annotations", "summary", "skip_reason", mode="before")
+    @classmethod
+    def _coerce_optional_str_none(cls, value: Any) -> Any:
+        return _none_to_empty_str(value)
+
+
+class AgentActionPlanItem(BaseModel):
+    type: Literal[
+        "todo_create",
+        "todo_update",
+        "todo_delete",
+        "calendar_create",
+        "calendar_update",
+        "calendar_delete",
+    ]
+    reason: str = Field(min_length=1, max_length=1000)
+
+    node_id: Optional[int] = None
+    parent_id: Optional[int] = None
+    title: Optional[str] = Field(default=None, min_length=1, max_length=1000)
+    is_list: Optional[bool] = None
+    is_completed: Optional[bool] = None
+    due_date: Optional[str] = None
+    position: Optional[int] = None
+    allow_non_empty_list_delete: bool = False
+
+    event_id: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    summary: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    description: Optional[str] = None
+    location: Optional[str] = None
+    start: Optional[str] = None
+    end: Optional[str] = None
+    all_day: Optional[bool] = None
+
+    @field_validator("due_date")
+    @classmethod
+    def _validate_due_date(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not str(value).strip():
+            return None
+        cleaned = str(value).strip()
+        date_type.fromisoformat(cleaned)
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_required_fields(self) -> "AgentActionPlanItem":
+        if self.type == "todo_create" and not (self.title and self.title.strip()):
+            raise ValueError("todo_create requires a non-empty title")
+        if self.type == "todo_update":
+            if self.node_id is None:
+                raise ValueError("todo_update requires node_id")
+            provided = self.model_fields_set & {
+                "parent_id",
+                "title",
+                "is_completed",
+                "due_date",
+                "position",
+            }
+            if not provided:
+                raise ValueError("todo_update requires at least one field to update")
+        if self.type == "todo_delete" and self.node_id is None:
+            raise ValueError("todo_delete requires node_id")
+        if self.type == "calendar_create" and not (self.summary and self.start and self.end):
+            raise ValueError("calendar_create requires summary, start, and end")
+        if self.type == "calendar_update":
+            if not self.event_id:
+                raise ValueError("calendar_update requires event_id")
+            provided_cal = self.model_fields_set & {
+                "summary",
+                "description",
+                "location",
+                "start",
+                "end",
+                "all_day",
+            }
+            if not provided_cal:
+                raise ValueError("calendar_update requires at least one field to update")
+        if self.type == "calendar_delete" and not self.event_id:
+            raise ValueError("calendar_delete requires event_id")
+        return self
+
+
+class AgentActionsOutput(BaseModel):
+    actions: list[AgentActionPlanItem] = Field(default_factory=list, max_length=15)
+    log_entry: str = Field(default="", max_length=1000)
+    notes: str = Field(default="", max_length=2000)
+
+    @field_validator("log_entry", "notes", mode="before")
+    @classmethod
+    def _coerce_optional_str_none(cls, value: Any) -> Any:
+        return _none_to_empty_str(value)
+
+
+class MissionPlanItem(BaseModel):
+    title: str = Field(min_length=1, max_length=1000)
+    reason: str = Field(min_length=1, max_length=1000)
+    due_date: Optional[str] = None
+
+    @field_validator("due_date")
+    @classmethod
+    def _validate_due_date(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not str(value).strip():
+            return None
+        cleaned = str(value).strip()
+        date_type.fromisoformat(cleaned)
+        return cleaned
+
+
+class MissionCadenceOutput(BaseModel):
+    missions: list[MissionPlanItem] = Field(default_factory=list, max_length=10)
+    vault_updates: list[WikiFileUpdate] = Field(default_factory=list)
+    log_entry: str = Field(default="", max_length=1000)
+    notes: str = Field(default="", max_length=2000)
+
+    @field_validator("vault_updates")
+    @classmethod
+    def _validate_mission_paths(cls, updates: list[WikiFileUpdate]) -> list[WikiFileUpdate]:
+        for item in updates:
+            if not item.path.lower().startswith("wiki/missions/"):
+                raise UnsafeWikiPathError(
+                    f"Mission mode may only write inside 'wiki/missions/': {item.path!r}"
+                )
+        return updates
+
+    @field_validator("log_entry", "notes", mode="before")
+    @classmethod
+    def _coerce_optional_str_none(cls, value: Any) -> Any:
+        return _none_to_empty_str(value)
 
 
 def _extract_raw_frontmatter(normalized: str) -> Optional[tuple[str, str]]:
@@ -907,30 +1055,141 @@ _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 _VALID_JSON_ESCAPES = frozenset('"\\/bfnrt')
 
 
+def _skip_ws(text: str, idx: int) -> int:
+    n = len(text)
+    while idx < n and text[idx] in " \t\r\n":
+        idx += 1
+    return idx
+
+
+def _looks_like_json_object_key_start(text: str, idx: int) -> bool:
+    """Return True if `text[idx:]` starts a valid JSON `"key":` member."""
+    n = len(text)
+    if idx >= n or text[idx] != '"':
+        return False
+    j = idx + 1
+    while j < n:
+        ch = text[j]
+        if ch == "\\":
+            j += 2
+            continue
+        if ch == '"':
+            k = _skip_ws(text, j + 1)
+            return k < n and text[k] == ":"
+        if ch in "\r\n":
+            return False
+        j += 1
+    return False
+
+
+def _looks_like_json_value_start(text: str, idx: int) -> bool:
+    n = len(text)
+    if idx >= n:
+        return True
+    ch = text[idx]
+    if ch in ('"', "{", "[", "}", "]", "-") or ch.isdigit():
+        return True
+    for lit in ("true", "false", "null"):
+        if text.startswith(lit, idx):
+            end = idx + len(lit)
+            if end >= n or text[end] in " \t\r\n,}]":
+                return True
+    return False
+
+
+def _is_closing_json_quote(
+    text: str,
+    quote_idx: int,
+    *,
+    container: Optional[str],
+    expecting_key: bool,
+) -> bool:
+    """Heuristic check for whether `text[quote_idx]` closes the current JSON string
+    or is an unescaped inner quote (e.g. Hebrew gershayim `צה\"ל` or Markdown quotes)."""
+    n = len(text)
+    j = _skip_ws(text, quote_idx + 1)
+    if j >= n:
+        return True
+    nxt = text[j]
+
+    if expecting_key:
+        return nxt == ":"
+
+    if container == "{":
+        if nxt == "}":
+            after_brace = _skip_ws(text, j + 1)
+            return after_brace >= n or text[after_brace] in (",", "}", "]")
+        if nxt == ",":
+            after_comma = _skip_ws(text, j + 1)
+            return after_comma >= n or text[after_comma] == "}" or _looks_like_json_object_key_start(text, after_comma)
+        return False
+
+    if container == "[":
+        if nxt == "]":
+            after_bracket = _skip_ws(text, j + 1)
+            return after_bracket >= n or text[after_bracket] in (",", "}", "]")
+        if nxt == ",":
+            after_comma = _skip_ws(text, j + 1)
+            return _looks_like_json_value_start(text, after_comma)
+        return False
+
+    return nxt in (":", ",", "}", "]")
+
+
 def _repair_llm_json(text: str) -> str:
-    """Repair common LLM JSON glitches (invalid backslash escapes, raw newlines in strings,
-    or surrounding prose) without altering valid JSON strings."""
+    """Repair common LLM JSON glitches (invalid backslash escapes, unescaped inner quotes,
+    raw newlines/control chars in strings, or surrounding prose) without altering valid JSON strings."""
     first_brace = text.find("{")
     last_brace = text.rfind("}")
     if first_brace != -1 and last_brace > first_brace:
         text = text[first_brace : last_brace + 1]
 
     out: list[str] = []
+    stack: list[str] = []
+    expecting_key = False
     in_str = False
+    str_is_key = False
     i = 0
     n = len(text)
     while i < n:
         ch = text[i]
         if not in_str:
             out.append(ch)
-            if ch == '"':
+            if ch == "{":
+                stack.append("{")
+                expecting_key = True
+            elif ch == "[":
+                stack.append("[")
+                expecting_key = False
+            elif ch in ("}", "]"):
+                if stack:
+                    stack.pop()
+                expecting_key = False
+            elif ch == ":":
+                expecting_key = False
+            elif ch == ",":
+                expecting_key = bool(stack and stack[-1] == "{")
+            elif ch == '"':
                 in_str = True
+                str_is_key = expecting_key
             i += 1
             continue
 
         if ch == '"':
-            out.append(ch)
-            in_str = False
+            top = stack[-1] if stack else None
+            if _is_closing_json_quote(
+                text,
+                i,
+                container=top,
+                expecting_key=str_is_key,
+            ):
+                out.append(ch)
+                in_str = False
+                if str_is_key:
+                    expecting_key = False
+                str_is_key = False
+            else:
+                out.append('\\"')
             i += 1
             continue
 
@@ -1751,15 +2010,355 @@ def run_enrich_mode(
     return apply_updates(vault_root, combined, mode="enrich", dry_run=dry_run)
 
 
+def _load_endeavor_client_module() -> Any:
+    """Import sibling `endeavor_client.py` cleanly whether invoked via CLI or importlib."""
+    existing = sys.modules.get("endeavor_client")
+    if existing is not None:
+        return existing
+    sibling = Path(__file__).resolve().parent / "endeavor_client.py"
+    spec = importlib.util.spec_from_file_location("endeavor_client", sibling)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not locate endeavor_client module at {sibling}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["endeavor_client"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _strip_json_fences(raw_response: str) -> str:
+    text = raw_response.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    return text
+
+
+def parse_actions_output(
+    raw_response: str,
+    *,
+    drop_invalid_actions: bool = False,
+) -> AgentActionsOutput:
+    text = _strip_json_fences(raw_response)
+    try:
+        return AgentActionsOutput.model_validate_json(text)
+    except ValidationError:
+        repaired = _repair_llm_json(text)
+        if repaired != text:
+            try:
+                return AgentActionsOutput.model_validate_json(repaired)
+            except ValidationError:
+                if not drop_invalid_actions:
+                    raise
+                text = repaired
+        elif not drop_invalid_actions:
+            raise
+
+        # Resilient per-action filtering so one malformed LLM action does not drop the entire batch
+        raw_obj = json.loads(text)
+        if not isinstance(raw_obj, dict):
+            raise
+        raw_actions = raw_obj.get("actions")
+        if not isinstance(raw_actions, list):
+            return AgentActionsOutput.model_validate(raw_obj)
+        valid_actions: list[AgentActionPlanItem] = []
+        for idx, raw_item in enumerate(raw_actions):
+            if len(valid_actions) >= 15:
+                break
+            try:
+                valid_actions.append(AgentActionPlanItem.model_validate(raw_item))
+            except ValidationError as item_exc:
+                print(
+                    f"Warning: Dropping invalid planned action at index {idx}: {item_exc}",
+                    file=sys.stderr,
+                )
+        return AgentActionsOutput(
+            actions=valid_actions,
+            log_entry=_none_to_empty_str(raw_obj.get("log_entry")),
+            notes=_none_to_empty_str(raw_obj.get("notes")),
+        )
+
+
+def parse_missions_output(raw_response: str) -> MissionCadenceOutput:
+    text = _strip_json_fences(raw_response)
+    try:
+        return MissionCadenceOutput.model_validate_json(text)
+    except ValidationError:
+        repaired = _repair_llm_json(text)
+        if repaired == text:
+            raise
+        return MissionCadenceOutput.model_validate_json(repaired)
+
+
+def resolve_mission_cadences(
+    cadence_arg: Literal["auto", "daily", "weekly", "monthly"],
+    tz_name: Optional[str],
+    *,
+    now_utc: Optional[datetime] = None,
+) -> list[tuple[Literal["daily", "weekly", "monthly"], str]]:
+    """Resolve due mission `(cadence, period)` pairs in the user's local timezone.
+
+    In `auto` mode:
+      - `daily` runs every day (`YYYY-MM-DD`)
+      - `weekly` runs specifically on Shabbat (Saturday, `weekday() == 5`, `shabbat-YYYY-MM-DD`)
+      - `monthly` runs on the 1st of the month (`YYYY-MM`)
+    """
+    utc_now = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    if utc_now.tzinfo is None:
+        utc_now = utc_now.replace(tzinfo=timezone.utc)
+    try:
+        tz: Any = ZoneInfo((tz_name or "UTC").strip() or "UTC")
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        tz = timezone.utc
+
+    local_dt = utc_now.astimezone(tz)
+    local_day = local_dt.date()
+
+    daily_period = local_day.isoformat()
+    days_since_shabbat = (local_day.weekday() - 5) % 7
+    shabbat_anchor = local_day - timedelta(days=days_since_shabbat)
+    weekly_period = f"shabbat-{shabbat_anchor.isoformat()}"
+    monthly_period = local_day.strftime("%Y-%m")
+
+    if cadence_arg == "daily":
+        return [("daily", daily_period)]
+    if cadence_arg == "weekly":
+        return [("weekly", weekly_period)]
+    if cadence_arg == "monthly":
+        return [("monthly", monthly_period)]
+
+    due: list[tuple[Literal["daily", "weekly", "monthly"], str]] = [
+        ("daily", daily_period)
+    ]
+    if local_day.weekday() == 5:  # Saturday (Shabbat)
+        due.append(("weekly", weekly_period))
+    if local_day.day == 1:
+        due.append(("monthly", monthly_period))
+    return due
+
+
+def _load_mission_docs(vault_root: Path) -> dict[str, str]:
+    missions_dir = vault_root / "wiki" / "missions"
+    docs: dict[str, str] = {}
+    if not missions_dir.is_dir():
+        return docs
+    for p in sorted(missions_dir.glob("*.md")):
+        if p.is_file():
+            rel = p.relative_to(vault_root).as_posix()
+            docs[rel] = p.read_text(encoding="utf-8")
+    return docs
+
+
+def run_actions_mode(
+    vault_root: Path,
+    *,
+    cfg: dict[str, Any],
+    client: Any,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Inspect vault + Endeavor `/api/agent/context` and submit validated task/calendar actions."""
+    context = client.get_context()
+    schema_text = _read_text_if_exists(vault_root / "wiki" / "SCHEMA.md")
+    skill_text = _read_text_if_exists(vault_root / "wiki" / "skills" / "actions.md")
+    wiki_context = _load_existing_wiki_context(vault_root, "actions")
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    system_prompt = (
+        "You are the Endeavor AI Librarian analyzing the user's Obsidian wiki vault and live "
+        "Endeavor tasks/calendar state to propose high-signal task or calendar actions.\n"
+        "Respond ONLY with a valid JSON object matching this exact schema:\n"
+        '{"actions": [{"type": "todo_create|todo_update|todo_delete|calendar_create|calendar_update|calendar_delete", '
+        '"reason": "concise reason citing [[wiki/...]]", ...fields}], '
+        '"log_entry": "one-line summary", "notes": ""}\n'
+        "Hard rules:\n"
+        "- Emit at most 15 actions and avoid duplicating existing todos, events, or pending_proposals.\n"
+        "- If nothing genuinely actionable is needed, return `\"actions\": []`.\n"
+        "- Preserve Hebrew and English naturally; skip anything `#no-wiki`.\n"
+        f"- Today's UTC date is {today_str}.\n\n"
+        f"=== VAULT CONSTITUTION (wiki/SCHEMA.md) ===\n{schema_text}\n\n"
+        f"=== ACTIVE SKILL (wiki/skills/actions.md) ===\n{skill_text}\n"
+    )
+
+    user_parts = [
+        "=== LIVE ENDEAVOR CONTEXT (/api/agent/context) ===",
+        json.dumps(context, ensure_ascii=False, indent=2),
+        "=== EXISTING WIKI FILES ===",
+    ]
+    for rel, content in wiki_context.items():
+        if rel in ("wiki/SCHEMA.md", "wiki/vault.json"):
+            continue
+        user_parts.append(f"--- FILE: {rel} ---\n{content}")
+
+    raw_reply = _call_llm_json(system_prompt, "\n\n".join(user_parts), cfg=cfg)
+    parsed = parse_actions_output(raw_reply, drop_invalid_actions=True)
+
+    action_payloads = [
+        item.model_dump(mode="json", exclude_none=True) for item in parsed.actions
+    ]
+    if not action_payloads:
+        summary = parsed.log_entry.strip() or "No new task or calendar actions needed"
+        if not dry_run:
+            append_log_entry(vault_root, "actions", summary, [])
+        return {"applied": 0, "pending": 0, "failed": 0, "submitted": 0}
+
+    if dry_run:
+        return {
+            "applied": 0,
+            "pending": 0,
+            "failed": 0,
+            "submitted": len(action_payloads),
+            "planned_actions": action_payloads,
+        }
+
+    api_result = client.submit_actions(action_payloads)
+    applied = int(api_result.get("applied", 0))
+    pending = int(api_result.get("pending", 0))
+    failed = int(api_result.get("failed", 0))
+    headline = (
+        parsed.log_entry.strip()
+        or f"Submitted {len(action_payloads)} action(s) to Endeavor"
+    )
+    append_log_entry(
+        vault_root,
+        "actions",
+        f"{headline} (applied={applied}, queued={pending}, failed={failed})",
+        [],
+    )
+    return {
+        "applied": applied,
+        "pending": pending,
+        "failed": failed,
+        "submitted": len(action_payloads),
+        "api_result": api_result,
+    }
+
+
+def run_missions_mode(
+    vault_root: Path,
+    *,
+    cfg: dict[str, Any],
+    client: Any,
+    cadence: Literal["auto", "daily", "weekly", "monthly"] = "auto",
+    dry_run: bool = False,
+    now_utc: Optional[datetime] = None,
+) -> list[str]:
+    """Generate due Daily/Weekly(Shabbat)/Monthly routine missions, push to Endeavor, and update `wiki/missions/`."""
+    context = client.get_context()
+    tz_name = str(context.get("timezone") or "UTC")
+    due_cadences = resolve_mission_cadences(cadence, tz_name, now_utc=now_utc)
+
+    schema_text = _read_text_if_exists(vault_root / "wiki" / "SCHEMA.md")
+    skill_text = _read_text_if_exists(vault_root / "wiki" / "skills" / "missions.md")
+    wiki_context = _load_existing_wiki_context(vault_root, "missions")
+
+    all_written: list[str] = []
+    missions_ctx = context.get("missions") if isinstance(context.get("missions"), dict) else {}
+    for target_cadence, period in due_cadences:
+        existing_bucket = missions_ctx.get(target_cadence)
+        if (
+            isinstance(existing_bucket, dict)
+            and existing_bucket.get("mission_period") == period
+            and int(existing_bucket.get("total_tasks") or 0) > 0
+        ):
+            print(
+                f"Skipping {target_cadence} missions for {period}: already active in Endeavor.",
+                file=sys.stderr,
+            )
+            continue
+
+        mission_docs = _load_mission_docs(vault_root)
+        system_prompt = (
+            "You are the Endeavor AI Librarian planning achievable routine missions and "
+            "updating readable mission tracker pages inside `wiki/missions/`.\n"
+            "Respond ONLY with a valid JSON object matching this exact schema:\n"
+            '{"missions": [{"title": "...", "reason": "concise reason citing [[wiki/...]]", "due_date": "YYYY-MM-DD or null"}], '
+            '"vault_updates": [{"path": "wiki/missions/...", "content": "...", "summary": "..."}], '
+            '"log_entry": "one-line summary", "notes": ""}\n'
+            "Hard rules:\n"
+            f"- Target cadence: `{target_cadence}`, period: `{period}`, user timezone: `{tz_name}`.\n"
+            "- Daily: 3-5 missions. Weekly (Shabbat): 3-5 missions. Monthly: 2-4 missions.\n"
+            "- Every path in `vault_updates` MUST be strictly inside `wiki/missions/` and end with `.md`.\n"
+            "- Never write to `wiki/SCHEMA.md`, `wiki/log.md`, `wiki/skills/*`, or outside `wiki/missions/`.\n"
+            "- Preserve Hebrew and English naturally; skip `#no-wiki` content.\n\n"
+            f"=== VAULT CONSTITUTION (wiki/SCHEMA.md) ===\n{schema_text}\n\n"
+            f"=== ACTIVE SKILL (wiki/skills/missions.md) ===\n{skill_text}\n"
+        )
+
+        user_parts = [
+            f"Target Cadence: {target_cadence} | Period: {period}",
+            "=== LIVE ENDEAVOR CONTEXT (/api/agent/context) ===",
+            json.dumps(context, ensure_ascii=False, indent=2),
+            "=== CURRENT MISSION TRACKING DOCS (wiki/missions/) ===",
+        ]
+        for rel, content in mission_docs.items():
+            user_parts.append(f"--- FILE: {rel} ---\n{content}")
+        user_parts.append("=== VAULT CONTEXT ===")
+        for rel, content in wiki_context.items():
+            if rel in ("wiki/SCHEMA.md", "wiki/vault.json") or rel.startswith("wiki/missions/"):
+                continue
+            user_parts.append(f"--- FILE: {rel} ---\n{content}")
+
+        raw_reply = _call_llm_json(system_prompt, "\n\n".join(user_parts), cfg=cfg)
+        parsed = parse_missions_output(raw_reply)
+
+        # Upfront path validation strictly inside wiki/missions/
+        for upd in parsed.vault_updates:
+            validate_wiki_output_path(vault_root, upd.path)
+
+        mission_items = [
+            item.model_dump(mode="json", exclude_none=True) for item in parsed.missions
+        ]
+        pushed_summary = ""
+        if mission_items and not dry_run:
+            push_res = client.push_missions(
+                target_cadence,
+                period,
+                mission_items,
+                replace_previous=True,
+            )
+            if push_res.get("skipped_existing"):
+                print(
+                    f"Skipping wiki/missions/ update for {target_cadence} ({period}): "
+                    "period already active in Endeavor.",
+                    file=sys.stderr,
+                )
+                continue
+            pushed_summary = (
+                f" (pushed {push_res.get('created_count', len(mission_items))}, "
+                f"rotated {push_res.get('rotated_count', 0)})"
+            )
+
+        headline = (
+            parsed.log_entry.strip()
+            or f"Planned {len(mission_items)} {target_cadence} mission(s) for {period}"
+        ) + pushed_summary
+
+        compile_out = WikiCompileOutput(
+            updates=parsed.vault_updates,
+            log_entry=headline,
+        )
+        written = apply_updates(
+            vault_root, compile_out, mode="missions", dry_run=dry_run
+        )
+        all_written.extend(written)
+
+    return all_written
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Compile raw Endeavor journal entries into an Obsidian-compatible wiki."
     )
     parser.add_argument(
         "--mode",
-        choices=("ingest", "enrich", "lint", "synthesize"),
+        choices=("ingest", "enrich", "lint", "synthesize", "actions", "missions"),
         default="ingest",
         help="Librarian skill to run (default: ingest).",
+    )
+    parser.add_argument(
+        "--cadence",
+        choices=("auto", "daily", "weekly", "monthly"),
+        default="auto",
+        help="Mission cadence for `--mode missions` (default: auto).",
     )
     parser.add_argument(
         "--source-dir",
@@ -1793,6 +2392,34 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     vault_root = args.vault_dir.resolve()
     cfg = resolve_ai_config()
+
+    if args.mode in ("actions", "missions"):
+        ec = _load_endeavor_client_module()
+        client = ec.EndeavorClient.from_env()
+        if client is None:
+            print(
+                f"Skipping --mode {args.mode}: ENDEAVOR_API_URL or ENDEAVOR_AGENT_KEY is not configured."
+            )
+            return 0
+        if args.mode == "actions":
+            summary = run_actions_mode(
+                vault_root, cfg=cfg, client=client, dry_run=args.dry_run
+            )
+            print(
+                f"Actions run complete: submitted={summary['submitted']}, "
+                f"applied={summary['applied']}, pending={summary['pending']}, failed={summary['failed']}."
+            )
+            return 0
+        written = run_missions_mode(
+            vault_root,
+            cfg=cfg,
+            client=client,
+            cadence=args.cadence,
+            dry_run=args.dry_run,
+        )
+        action_word = "Would write" if args.dry_run else "Wrote"
+        print(f"{action_word} {len(written)} wiki file(s): {', '.join(written) or '(none)'}")
+        return 0
 
     if args.mode == "enrich":
         max_pages = _resolve_enrich_max_pages(args.max_pages)

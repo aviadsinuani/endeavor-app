@@ -9,6 +9,7 @@ from ..auth import get_current_user, require_user_id
 from ..database import get_session
 from ..models import TodoNode, User
 from ..schemas import (
+    MissionsResponse,
     TodoActivityItem,
     TodoActivityResponse,
     TodoNodeCreate,
@@ -17,6 +18,7 @@ from ..schemas import (
     TodoReorderRequest,
     TodoViewResponse,
 )
+from ..services.agent_service import build_missions_response
 from ..services.todo_service import (
     build_breadcrumbs,
     build_list_path,
@@ -62,6 +64,7 @@ def list_todos(
     items = [
         serialize_node(node, children_map, memo)
         for node in children_map.get(parent_id, [])
+        if parent_id is not None or not node.is_mission_root
     ]
 
     return TodoViewResponse(
@@ -73,6 +76,17 @@ def list_todos(
         breadcrumbs=build_breadcrumbs(current_node, by_id),
         items=items,
     )
+
+
+@router.get("/missions", response_model=MissionsResponse)
+def get_missions(
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> MissionsResponse:
+    """Return the user's Daily, Weekly, and Monthly routine missions buckets."""
+    user_id = require_user_id(current_user)
+    all_nodes = load_user_nodes(session, user_id)
+    return build_missions_response(all_nodes)
 
 
 @router.get("/activity", response_model=TodoActivityResponse)
@@ -269,6 +283,11 @@ def update_todo(
     all_nodes: Optional[list[TodoNode]] = None
     if "parent_id" in updates:
         new_parent_id = updates["parent_id"]
+        if node.is_mission_root and new_parent_id is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="System mission root lists cannot be moved under another list",
+            )
         if new_parent_id == node_id:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,

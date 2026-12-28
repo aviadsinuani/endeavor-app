@@ -83,6 +83,11 @@ class TodoNodeRead(BaseModel):
     position: int
     created_at: datetime
     completed_at: Optional[datetime] = None
+    created_by: str = "user"
+    is_mission_root: bool = False
+    mission_cadence: Optional[str] = None
+    mission_period: Optional[str] = None
+    agent_reason: Optional[str] = None
     total_tasks: int = 0
     completed_tasks: int = 0
     child_count: int = 0
@@ -420,3 +425,270 @@ class AccountPasswordChange(BaseModel):
 
 class AccountDeleteRequest(BaseModel):
     password: str = Field(min_length=1, max_length=256)
+
+
+# --- AI Agent API Keys, Proposals & Missions Schemas ---
+
+MissionCadence = Literal["daily", "weekly", "monthly"]
+AgentScope = Literal[
+    "todos:read",
+    "todos:write",
+    "calendar:read",
+    "calendar:write",
+    "missions:write",
+]
+DEFAULT_AGENT_SCOPES: list[AgentScope] = [
+    "todos:read",
+    "todos:write",
+    "calendar:read",
+    "calendar:write",
+    "missions:write",
+]
+AgentActionType = Literal[
+    "todo_create",
+    "todo_update",
+    "todo_delete",
+    "calendar_create",
+    "calendar_update",
+    "calendar_delete",
+]
+ProposalStatus = Literal[
+    "pending", "processing", "approved", "dismissed", "applied", "failed"
+]
+
+
+class MissionBucketRead(BaseModel):
+    cadence: MissionCadence
+    list_id: Optional[int] = None
+    title: str
+    mission_period: Optional[str] = None
+    total_tasks: int = 0
+    completed_tasks: int = 0
+    completion_percent: int = 0
+    tasks: list[TodoNodeRead] = Field(default_factory=list)
+
+
+class MissionsResponse(BaseModel):
+    daily: MissionBucketRead
+    weekly: MissionBucketRead
+    monthly: MissionBucketRead
+
+
+class AgentApiKeyCreate(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    name: str = Field(min_length=1, max_length=120)
+    scopes: list[AgentScope] = Field(
+        default_factory=lambda: list(DEFAULT_AGENT_SCOPES),
+        min_length=1,
+    )
+    require_review: bool = True
+
+    @field_validator("scopes", mode="after")
+    @classmethod
+    def _dedupe_scopes(cls, value: list[AgentScope]) -> list[AgentScope]:
+        seen: set[str] = set()
+        out: list[AgentScope] = []
+        for item in value:
+            if item not in seen:
+                seen.add(item)
+                out.append(item)
+        return out
+
+
+class AgentApiKeyUpdate(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    scopes: Optional[list[AgentScope]] = Field(default=None, min_length=1)
+    require_review: Optional[bool] = None
+
+    @field_validator("scopes", mode="after")
+    @classmethod
+    def _dedupe_scopes(
+        cls, value: Optional[list[AgentScope]]
+    ) -> Optional[list[AgentScope]]:
+        if value is None:
+            return None
+        seen: set[str] = set()
+        out: list[AgentScope] = []
+        for item in value:
+            if item not in seen:
+                seen.add(item)
+                out.append(item)
+        return out
+
+
+class AgentApiKeyRead(BaseModel):
+    id: int
+    name: str
+    key_prefix: str
+    scopes: list[str]
+    require_review: bool
+    is_revoked: bool
+    last_used_at: Optional[datetime] = None
+    created_at: datetime
+
+
+class AgentApiKeyCreatedResponse(AgentApiKeyRead):
+    api_key: str
+
+
+class AgentActionItem(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    type: AgentActionType
+    reason: str = Field(min_length=1, max_length=1000)
+
+    # Todo fields
+    node_id: Optional[int] = None
+    parent_id: Optional[int] = None
+    title: Optional[str] = Field(default=None, min_length=1, max_length=1000)
+    is_list: Optional[bool] = None
+    is_completed: Optional[bool] = None
+    due_date: Optional[date] = None
+    position: Optional[int] = None
+    allow_non_empty_list_delete: bool = False
+
+    # Calendar fields
+    event_id: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    summary: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    description: Optional[str] = None
+    location: Optional[str] = None
+    start: Optional[str] = None
+    end: Optional[str] = None
+    all_day: Optional[bool] = None
+
+    @model_validator(mode="after")
+    def _validate_by_action_type(self) -> "AgentActionItem":
+        if self.type == "todo_create":
+            if not self.title:
+                raise ValueError("todo_create requires a non-empty title")
+        elif self.type == "todo_update":
+            if self.node_id is None:
+                raise ValueError("todo_update requires node_id")
+            provided = self.model_fields_set & {
+                "parent_id",
+                "title",
+                "is_completed",
+                "due_date",
+                "position",
+            }
+            if not provided:
+                raise ValueError("todo_update requires at least one field to update")
+        elif self.type == "todo_delete":
+            if self.node_id is None:
+                raise ValueError("todo_delete requires node_id")
+        elif self.type == "calendar_create":
+            if not self.summary or not self.start or not self.end:
+                raise ValueError("calendar_create requires summary, start, and end")
+            validated = CalendarEventPayload(
+                summary=self.summary,
+                description=self.description,
+                location=self.location,
+                start=self.start,
+                end=self.end,
+                all_day=bool(self.all_day) if self.all_day is not None else False,
+            )
+            self.summary = validated.summary
+            self.start = validated.start
+            self.end = validated.end
+            self.all_day = validated.all_day
+        elif self.type == "calendar_update":
+            if not self.event_id:
+                raise ValueError("calendar_update requires event_id")
+            update_fields = self.model_fields_set & {
+                "summary",
+                "description",
+                "location",
+                "start",
+                "end",
+                "all_day",
+            }
+            if not update_fields:
+                raise ValueError("calendar_update requires at least one field to update")
+            validated_u = CalendarEventUpdate(
+                **{k: getattr(self, k) for k in update_fields}
+            )
+            for k in update_fields:
+                setattr(self, k, getattr(validated_u, k))
+        elif self.type == "calendar_delete":
+            if not self.event_id:
+                raise ValueError("calendar_delete requires event_id")
+        return self
+
+
+class AgentActionsRequest(BaseModel):
+    actions: list[AgentActionItem] = Field(min_length=1, max_length=15)
+
+
+class AgentActionResultItem(BaseModel):
+    index: int
+    type: AgentActionType
+    status: Literal["applied", "pending", "failed"]
+    proposal_id: Optional[int] = None
+    result: Optional[dict[str, Any]] = None
+    error: Optional[str] = None
+
+
+class AgentActionsResponse(BaseModel):
+    applied: int = 0
+    pending: int = 0
+    failed: int = 0
+    results: list[AgentActionResultItem] = Field(default_factory=list)
+
+
+class AgentProposalRead(BaseModel):
+    id: int
+    agent_key_id: Optional[int] = None
+    agent_name: str
+    target_type: Literal["todo", "calendar"]
+    action: Literal["create", "update", "delete"]
+    payload: dict[str, Any]
+    reason: str
+    status: ProposalStatus
+    error_detail: Optional[str] = None
+    created_at: datetime
+    resolved_at: Optional[datetime] = None
+
+
+class AgentProposalActionResponse(BaseModel):
+    proposal: AgentProposalRead
+    result: Optional[dict[str, Any]] = None
+
+
+class AgentMissionItem(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    title: str = Field(min_length=1, max_length=1000)
+    reason: str = Field(min_length=1, max_length=1000)
+    due_date: Optional[date] = None
+
+
+class AgentMissionsPushRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    cadence: MissionCadence
+    period: str = Field(min_length=1, max_length=32)
+    missions: list[AgentMissionItem] = Field(min_length=1, max_length=20)
+    replace_previous: bool = True
+
+
+class AgentMissionsPushResponse(BaseModel):
+    cadence: MissionCadence
+    period: str
+    list_id: int
+    created_count: int
+    skipped_existing: bool
+    rotated_count: int
+    bucket: MissionBucketRead
+
+
+class AgentContextResponse(BaseModel):
+    timezone: str
+    generated_at: datetime
+    todos: list[dict[str, Any]] = Field(default_factory=list)
+    missions: MissionsResponse
+    calendar_connected: bool = False
+    upcoming_events: list[CalendarEventRead] = Field(default_factory=list)
+    pending_proposals: list[AgentProposalRead] = Field(default_factory=list)

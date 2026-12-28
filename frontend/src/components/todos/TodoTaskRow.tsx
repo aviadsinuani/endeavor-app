@@ -236,11 +236,23 @@ export function TodoTaskRow({
             >
               {task.title}
             </p>
-            {dueLabel && (
-              <span className="mt-1 inline-flex items-center gap-1 text-[11px] text-astral-gold tabular-nums">
-                <CalendarIcon className="h-3 w-3" />
-                {dueLabel}
-              </span>
+            {(dueLabel || task.created_by === "agent") && (
+              <div className="mt-1 flex flex-wrap items-center gap-2">
+                {dueLabel && (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-astral-gold tabular-nums">
+                    <CalendarIcon className="h-3 w-3" />
+                    {dueLabel}
+                  </span>
+                )}
+                {task.created_by === "agent" && (
+                  <span
+                    title={task.agent_reason ?? "Created by AI Librarian"}
+                    className="inline-flex items-center rounded-full border border-astral-gold/35 bg-astral-gold/10 px-1.5 py-0.5 text-[10px] font-semibold text-astral-gold"
+                  >
+                    ✦ AI
+                  </span>
+                )}
+              </div>
             )}
           </div>
 

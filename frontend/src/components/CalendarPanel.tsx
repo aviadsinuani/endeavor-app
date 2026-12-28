@@ -14,6 +14,7 @@ import {
 import { CalendarPlus } from "lucide-react";
 import { calendarApi } from "../api";
 import type { CalendarEvent, CalendarEventInput } from "../types";
+import { LibrarianProposalsBanner } from "./agent/LibrarianProposalsBanner";
 import { ConfirmDialog } from "./ui/ConfirmDialog";
 import { CalendarEventCard } from "./calendar/CalendarEventCard";
 import { CalendarEventForm } from "./calendar/CalendarEventForm";
@@ -234,6 +235,8 @@ export function CalendarPanel({ timezone, onOpenAccount }: CalendarPanelProps) {
 
   return (
     <section className="flex flex-col gap-4">
+      <LibrarianProposalsBanner targetType="calendar" />
+
       <CalendarStatusBanner
         status={status}
         loading={statusQuery.isFetching || eventsQuery.isFetching}
