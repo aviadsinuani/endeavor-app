@@ -19,6 +19,7 @@ import {
 } from "../lib/githubWiki";
 import { createRetryableLazy, type RetryableLazy } from "../lib/lazyRetry";
 import {
+  WIKI_LOCAL_UPDATED_EVENT,
   getCachedWikiMeta,
   listCachedWikiFiles,
   type CachedWikiFile,
@@ -134,6 +135,32 @@ export function WikiPanel({
       });
     return () => {
       active = false;
+    };
+  }, [userId]);
+
+  // Reload cached vault if another surface (e.g., Librarian Chat) writes to the Wiki Vault
+  useEffect(() => {
+    let active = true;
+    const onLocalUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<{ userId?: number }>).detail;
+      if (detail?.userId !== userId) return;
+      void Promise.all([
+        listCachedWikiFiles(userId),
+        getCachedWikiMeta(userId),
+      ])
+        .then(([cachedFiles, cachedMeta]) => {
+          if (!active) return;
+          setFiles(cachedFiles);
+          setMeta(cachedMeta);
+        })
+        .catch(() => {
+          // Best-effort refresh from IndexedDB
+        });
+    };
+    window.addEventListener(WIKI_LOCAL_UPDATED_EVENT, onLocalUpdated);
+    return () => {
+      active = false;
+      window.removeEventListener(WIKI_LOCAL_UPDATED_EVENT, onLocalUpdated);
     };
   }, [userId]);
 

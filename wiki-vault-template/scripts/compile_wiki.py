@@ -85,6 +85,7 @@ _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _PROTECTED_WIKI_PATHS = frozenset(
     {
         "wiki/schema.md",
+        "wiki/instructions.md",
         "wiki/log.md",
         "wiki/.state.json",
     }
@@ -962,7 +963,7 @@ def _load_existing_wiki_context(
         if (
             rel in files
             or rel.startswith("wiki/skills/")
-            or rel.lower() == "wiki/schema.md"
+            or rel.lower() in ("wiki/schema.md", "wiki/instructions.md")
             or rel == "wiki/.state.json"
         ):
             continue
@@ -981,6 +982,19 @@ def _load_existing_wiki_context(
         used_chars += len(text)
 
     return files
+
+
+def _load_user_instructions_block(vault_root: Path) -> str:
+    """Read optional `wiki/INSTRUCTIONS.md` and format a system-prompt rulebook section."""
+    raw = _read_text_if_exists(vault_root / "wiki" / "INSTRUCTIONS.md").strip()
+    if not raw:
+        return ""
+    return (
+        "\n=== USER LIBRARIAN INSTRUCTIONS (wiki/INSTRUCTIONS.md) ===\n"
+        "Follow these persistent user instructions whenever they do not conflict with "
+        "hard `#no-wiki` / `#no-enrich` privacy, path-safety, or JSON-schema rules:\n"
+        f"{raw}\n"
+    )
 
 
 def _web_search_status_line(enable_web_search: bool) -> str:
@@ -1008,6 +1022,7 @@ def _build_prompt(
 ) -> tuple[str, str]:
     schema_text = _read_text_if_exists(vault_root / "wiki" / "SCHEMA.md")
     skill_text = _read_text_if_exists(vault_root / "wiki" / "skills" / f"{mode}.md")
+    instructions_block = _load_user_instructions_block(vault_root)
     vault_json = _read_text_if_exists(vault_root / "wiki" / "vault.json")
     wiki_context = _load_existing_wiki_context(vault_root, mode)
 
@@ -1021,7 +1036,7 @@ def _build_prompt(
         '"log_entry": "one-line summary for wiki/log.md", "notes": "optional notes"}\n'
         "Hard rules:\n"
         "- Every `path` MUST start with `wiki/` and end with `.md` (or be `wiki/vault.json`).\n"
-        "- NEVER write to `wiki/SCHEMA.md`, `wiki/log.md`, `wiki/skills/*`, `wiki/.state.json`, or anything outside `wiki/`. Record your run summary ONLY in the `log_entry` JSON field.\n"
+        "- NEVER write to `wiki/SCHEMA.md`, `wiki/INSTRUCTIONS.md`, `wiki/log.md`, `wiki/skills/*`, `wiki/.state.json`, or anything outside `wiki/`. Record your run summary ONLY in the `log_entry` JSON field.\n"
         "- Preserve Hebrew and English naturally; never force-translate names or quotes.\n"
         "- Skip anything related to `#no-wiki`.\n"
         "- Strictly separate user-sourced journal facts (cited with `[[YYYY-MM-DD]]`) from Librarian external knowledge, which MUST live inside `> [!librarian] Librarian Annotation` callouts (public topics only; never fabricate personal facts).\n"
@@ -1029,6 +1044,7 @@ def _build_prompt(
         f"- Today's UTC date is {today_str}.\n\n"
         f"=== VAULT CONSTITUTION (wiki/SCHEMA.md) ===\n{schema_text}\n\n"
         f"=== ACTIVE SKILL (wiki/skills/{mode}.md) ===\n{skill_text}\n"
+        f"{instructions_block}"
     )
 
     user_parts: list[str] = [
@@ -1731,6 +1747,7 @@ def plan_enrich_queries(
     raw_content: str,
     *,
     cfg: dict[str, Any],
+    instructions_block: str = "",
 ) -> EnrichQueryPlan:
     """Pass 1: Generate 1-3 concise, strictly impersonal public web search queries in JSON mode."""
     _title, topic_summary = _extract_page_title_and_topic_summary(rel_path, raw_content)
@@ -1747,6 +1764,7 @@ def plan_enrich_queries(
         "- If the page contains no public topics worth web research, return an empty `queries` "
         "list and explain briefly in `skip_reason`.\n"
         "- Keep Hebrew terms in Hebrew and English terms in English when helpful."
+        f"{instructions_block}"
     )
     user_prompt = f"Page path: {rel_path}\n\n{topic_summary}"
     raw_reply = _call_llm_json(system_prompt, user_prompt, cfg=cfg)
@@ -1889,10 +1907,18 @@ def enrich_single_page(
     enrich_skill_text: str,
     today_str: str,
     search_fn: Optional[Callable[[list[str]], list[Any]]] = None,
+    instructions_block: Optional[str] = None,
 ) -> Optional[WikiFileUpdate]:
     """Run the 2-step tool-free enrich pipeline for a single eligible public wiki page."""
     validate_wiki_output_path(vault_root, rel_path)
-    plan = plan_enrich_queries(rel_path, raw_content, cfg=cfg)
+    resolved_instructions = (
+        instructions_block
+        if instructions_block is not None
+        else _load_user_instructions_block(vault_root)
+    )
+    plan = plan_enrich_queries(
+        rel_path, raw_content, cfg=cfg, instructions_block=resolved_instructions
+    )
     if not plan.queries:
         return None
 
@@ -1916,6 +1942,7 @@ def enrich_single_page(
         "- If the search results add no meaningful value to this page, return `annotations: \"\"` and explain in `skip_reason`.\n\n"
         f"=== VAULT CONSTITUTION (wiki/SCHEMA.md) ===\n{schema_text}\n\n"
         f"=== ACTIVE SKILL (wiki/skills/enrich.md) ===\n{enrich_skill_text}\n"
+        f"{resolved_instructions}"
     )
     user_prompt = (
         f"=== TARGET PAGE: {rel_path} ===\n{raw_content}\n\n"
@@ -1958,6 +1985,7 @@ def run_enrich_mode(
 
     schema_text = _read_text_if_exists(vault_root / "wiki" / "SCHEMA.md")
     enrich_skill_text = _read_text_if_exists(vault_root / "wiki" / "skills" / "enrich.md")
+    instructions_block = _load_user_instructions_block(vault_root)
     today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     updates: list[WikiFileUpdate] = []
@@ -1973,6 +2001,7 @@ def run_enrich_mode(
                 enrich_skill_text=enrich_skill_text,
                 today_str=today_str,
                 search_fn=search_fn,
+                instructions_block=instructions_block,
             )
             if updated is not None:
                 updates.append(updated)
@@ -2159,6 +2188,7 @@ def run_actions_mode(
     context = client.get_context()
     schema_text = _read_text_if_exists(vault_root / "wiki" / "SCHEMA.md")
     skill_text = _read_text_if_exists(vault_root / "wiki" / "skills" / "actions.md")
+    instructions_block = _load_user_instructions_block(vault_root)
     wiki_context = _load_existing_wiki_context(vault_root, "actions")
     today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
@@ -2176,6 +2206,7 @@ def run_actions_mode(
         f"- Today's UTC date is {today_str}.\n\n"
         f"=== VAULT CONSTITUTION (wiki/SCHEMA.md) ===\n{schema_text}\n\n"
         f"=== ACTIVE SKILL (wiki/skills/actions.md) ===\n{skill_text}\n"
+        f"{instructions_block}"
     )
 
     user_parts = [
@@ -2248,6 +2279,7 @@ def run_missions_mode(
 
     schema_text = _read_text_if_exists(vault_root / "wiki" / "SCHEMA.md")
     skill_text = _read_text_if_exists(vault_root / "wiki" / "skills" / "missions.md")
+    instructions_block = _load_user_instructions_block(vault_root)
     wiki_context = _load_existing_wiki_context(vault_root, "missions")
 
     all_written: list[str] = []
@@ -2277,10 +2309,11 @@ def run_missions_mode(
             f"- Target cadence: `{target_cadence}`, period: `{period}`, user timezone: `{tz_name}`.\n"
             "- Daily: 3-5 missions. Weekly (Shabbat): 3-5 missions. Monthly: 2-4 missions.\n"
             "- Every path in `vault_updates` MUST be strictly inside `wiki/missions/` and end with `.md`.\n"
-            "- Never write to `wiki/SCHEMA.md`, `wiki/log.md`, `wiki/skills/*`, or outside `wiki/missions/`.\n"
+            "- Never write to `wiki/SCHEMA.md`, `wiki/INSTRUCTIONS.md`, `wiki/log.md`, `wiki/skills/*`, or outside `wiki/missions/`.\n"
             "- Preserve Hebrew and English naturally; skip `#no-wiki` content.\n\n"
             f"=== VAULT CONSTITUTION (wiki/SCHEMA.md) ===\n{schema_text}\n\n"
             f"=== ACTIVE SKILL (wiki/skills/missions.md) ===\n{skill_text}\n"
+            f"{instructions_block}"
         )
 
         user_parts = [

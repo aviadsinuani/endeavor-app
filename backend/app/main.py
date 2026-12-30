@@ -15,6 +15,10 @@ from .services.github_pat import (
     GitHubJournalNotAuthenticatedError,
     GitHubJournalValidationError,
 )
+from .services.llm_chat_broker import (
+    LlmChatNotConfiguredError,
+    LlmChatValidationError,
+)
 from .google_calendar import (
     GoogleCalendarNotAuthenticatedError,
     GoogleCalendarNotConfiguredError,
@@ -25,7 +29,7 @@ from .google_drive import (
 )
 from .migrations import run_migrations
 from .rate_limit import limiter
-from .routers import account, agent, auth, calendar, journal, todos, wiki
+from .routers import account, agent, auth, calendar, chat, journal, todos, wiki
 
 logger = logging.getLogger("endeavor.main")
 
@@ -116,6 +120,29 @@ async def _handle_github_validation_error(
     )
 
 
+@app.exception_handler(LlmChatNotConfiguredError)
+async def _handle_llm_chat_not_configured(
+    _request: Request, exc: LlmChatNotConfiguredError
+) -> JSONResponse:
+    # Intentionally omits X-App-Auth-Required so unconnected BYOK AI 401 never logs the user out
+    return JSONResponse(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        content={"detail": str(exc)},
+        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+    )
+
+
+@app.exception_handler(LlmChatValidationError)
+async def _handle_llm_chat_validation_error(
+    _request: Request, exc: LlmChatValidationError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        content={"detail": str(exc)},
+        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+    )
+
+
 @app.exception_handler(HttpError)
 async def _handle_google_http_error(
     _request: Request, exc: HttpError
@@ -143,6 +170,7 @@ app.include_router(agent.router)
 app.include_router(agent.proposals_router)
 app.include_router(todos.router)
 app.include_router(calendar.router)
+app.include_router(chat.router)
 app.include_router(journal.router)
 app.include_router(wiki.router)
 

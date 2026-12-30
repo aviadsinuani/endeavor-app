@@ -8,6 +8,10 @@ import type {
   CalendarEvent,
   CalendarEventInput,
   CalendarStatus,
+  ChatPreferencesUpdate,
+  ChatProviderConnectInput,
+  ChatProviderStatus,
+  ChatProviderToken,
   GitHubStatus,
   GitHubToken,
   JournalPreferencesUpdate,
@@ -135,6 +139,13 @@ export const accountApi = {
 
   updateWikiPreferences(payload: WikiPreferencesUpdate): Promise<User> {
     return request<User>("/api/account/wiki-preferences", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateChatPreferences(payload: ChatPreferencesUpdate): Promise<User> {
+    return request<User>("/api/account/chat-preferences", {
       method: "PATCH",
       body: JSON.stringify(payload),
     });
@@ -441,5 +452,32 @@ export const agentApi = {
       `/api/account/agent-proposals/${proposalId}/dismiss`,
       { method: "POST" }
     );
+  },
+};
+
+export const chatApi = {
+  getProviderStatus(signal?: AbortSignal): Promise<ChatProviderStatus> {
+    return request<ChatProviderStatus>("/api/chat/provider/status", { signal });
+  },
+
+  connectProvider(
+    payload: ChatProviderConnectInput
+  ): Promise<ChatProviderStatus> {
+    return request<ChatProviderStatus>("/api/chat/provider/connect", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  disconnectProvider(): Promise<ChatProviderStatus> {
+    return request<ChatProviderStatus>("/api/chat/provider", {
+      method: "DELETE",
+    });
+  },
+
+  mintProviderToken(): Promise<ChatProviderToken> {
+    return request<ChatProviderToken>("/api/chat/provider/token", {
+      method: "POST",
+    });
   },
 };

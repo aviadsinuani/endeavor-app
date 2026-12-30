@@ -1334,5 +1334,156 @@ Goal: Strip remaining dead code, reduce bundle bloat, and replace hand-rolled ut
   - Add unit tests covering: (a) cascade-deleting an AI list containing a user-created task requires review / `allow_non_empty_list_delete`, (b) `todos:write` cannot mutate/create inside `is_mission_root`, (c) `approve_proposal` reverts to `"pending"` on `GoogleCalendarNotAuthenticatedError`, (d) soft-revocation preserves `agent_key_id` on proposals while blocking Bearer auth, (e) `context.todos` excludes mission roots, (f) `EndeavorClient.submit_actions` does not retry non-idempotent POST timeouts, and (g) `run_missions_mode` skips redundant LLM/file overwrite when the period is already active.
 - [x] Run backend `pytest -v`, `npm --prefix frontend run test`, and `npm --prefix frontend run build` with zero errors, and check off Phase 23D in `IMPROVEMENT_PLAN.md`.
 
+## Phase 24: Direct BYOK Librarian Chat, Inline Actions & Shared Vault Rulebook
+
+> **Goal:** Enable direct, real-time conversation with the AI Librarian from any tab in Endeavor so users can (1) ask questions grounded in their Wiki Vault, Journal, Tasks/Missions, and Google Calendar, (2) delegate task & calendar actions via 1-tap Inline Action Cards, and (3) give persistent behavioral instructions stored in a shared `wiki/INSTRUCTIONS.md` rulebook obeyed by both live Chat and automated GitHub Actions Librarian runs — strictly preserving Endeavor's **zero-server privacy** (browser-direct BYOK LLM calls + per-user IndexedDB chat threads, 0 bytes of chat/wiki/journal prose in Neon/Render) and shipping the **9 approved smooth Messenger styles** from `.agents/design-previews/librarian-chat-v5.html`.
+
+### Phase 24A: Backend BYOK AI Broker, Chat Preferences & Vault Compiler `wiki/INSTRUCTIONS.md`
+- [x] **Alembic Migration `0009_user_chat_prefs.py` (`backend/alembic/versions/0009_user_chat_prefs.py`):**
+  - Revision ID `0009_user_chat_prefs` (`<= 32` chars, `down_revision = "0008_agent_keys_missions"`, `render_as_batch=True`).
+  - Add nullable `chat_prefs: Optional[str]` (`Text`) column to `users` storing ONLY lightweight non-secret UI/fallback settings: `{ theme: "default" | "medieval" | "monk" | "reinette" | "crane" | "azik" | "doll" | "hela" | "lantern", stage_collapsed: bool, auto_apply_safe: bool, fallback_instructions: str }` (zero chat prose).
+  - Update `backend/app/models.py` (`User.chat_prefs`), `backend/app/schemas.py` (`ChatTheme`, `ChatPreferences`, `ChatPreferencesUpdate`, `resolve_chat_prefs`, `UserRead.chat_prefs`, plus `LlmProvider`, `ChatProviderConnectRequest`, `ChatProviderStatusResponse`, `ChatProviderTokenResponse`), `backend/app/routers/account.py` (`PATCH /api/account/chat-preferences` + include `chat_prefs` in `/api/account/export`), and `backend/app/routers/auth.py` (automatically included via `UserRead`).
+- [x] **Encrypted BYOK LLM Credential Broker (`backend/app/services/llm_chat_broker.py`, `backend/app/routers/chat.py`, `backend/app/main.py`):**
+  - Reuse `OAuthToken` table with `provider = "llm_chat"` (Fernet-encrypted JSON `{ provider, api_key, model, fallback_model, api_base }`; automatically cleaned up on `DELETE /api/account`).
+  - Validate provider (`"gemini" | "groq" | "openrouter" | "openai" | "custom"`), non-empty `api_key` (accepting all real key formats including Gemini `AQ.` keys — never reject by `AIza` regex!), valid `model`, optional `fallback_model`, and safe `api_base` (`https://` required for custom base URLs, permitting `http://localhost` / `http://127.0.0.1` for local servers; reject control chars / non-HTTP schemes).
+  - Register `routers/chat.py` under `/api/chat`:
+    - `GET /api/chat/provider/status` (`Cache-Control: no-store`, returns `{ connected, provider, model, fallback_model, api_base, key_hint }` — never echoes full API key).
+    - `POST /api/chat/provider/connect` (`@limiter.limit("10/minute")`, `Cache-Control: no-store`, encrypts & saves).
+    - `DELETE /api/chat/provider` (`Cache-Control: no-store`, deletes `llm_chat` credential).
+    - `POST /api/chat/provider/token` (`@limiter.limit("30/minute")`, `Cache-Control: no-store`, returns RAM-only `{ provider, api_key, model, fallback_model, api_base }`; returns `401` **without** `X-App-Auth-Required: 1` when unconnected so it never logs the user out of Endeavor).
+  - Register custom exception handlers (`LlmChatNotConfiguredError` -> `401` without `X-App-Auth-Required`, `LlmChatValidationError` -> `400`) in `backend/app/main.py`.
+- [x] **Shared Vault Rulebook (`wiki-vault-template/wiki/INSTRUCTIONS.md`, `wiki/SCHEMA.md`, `scripts/compile_wiki.py`, `SETUP_WIKI.md`):**
+  - Add starter `wiki-vault-template/wiki/INSTRUCTIONS.md` (with YAML frontmatter `type: hub` and clear sections for `## General Behavior`, `## Missions & Actions`, `## Style & Language`).
+  - Document `wiki/INSTRUCTIONS.md` in `wiki-vault-template/wiki/SCHEMA.md` and note optional `Contents: Read and write` permission on the Library GitHub PAT in `SETUP_WIKI.md` so live Chat can commit rulebook edits & saved chat notes.
+  - Update `wiki-vault-template/scripts/compile_wiki.py`:
+    - Add `"wiki/instructions.md"` to `_PROTECTED_WIKI_PATHS` so automated Librarian runs NEVER overwrite or erase user rules.
+    - Read `wiki/INSTRUCTIONS.md` (when present) and inject `=== USER LIBRARIAN INSTRUCTIONS (wiki/INSTRUCTIONS.md) ===` into all Librarian prompts (`ingest`, `enrich`, `lint`, `synthesize`, `actions`, `missions`), directing the LLM to follow user rules while strictly preserving `#no-wiki` privacy and path-safety invariants.
+- [x] **Phase 24A Tests (`backend/tests/test_chat_broker.py` + `backend/tests/test_wiki_backend.py`):**
+  - Test migration `0009_user_chat_prefs` on fresh & pre-existing DBs, Fernet encryption at rest, `Cache-Control: no-store`, `401` omitting `X-App-Auth-Required`, Gemini `AQ.` key acceptance, custom `api_base` URL scheme validation, cross-user isolation, `PATCH /api/account/chat-preferences`, account deletion cleanup of `llm_chat`, and `compile_wiki.py` reading `wiki/INSTRUCTIONS.md` while refusing writes to it. Run `pytest -v`.
+
+### Phase 24B: Browser-Direct BYOK Engine, Local IndexedDB Threads, Context Assembler & Vault Writer
+- [x] **Token Cache, Types & API Client (`frontend/src/lib/journalTokenCache.ts`, `frontend/src/types.ts`, `frontend/src/api.ts`, `frontend/src/hooks/useChatPreferences.ts`):**
+  - Add `"llm_chat"` to `JournalTokenProvider` in `journalTokenCache.ts` so logout / 401 / disconnect / account deletion clears the RAM-only LLM key immediately.
+  - Add TypeScript types for `ChatTheme` (all 9 styles), `ChatPreferences`, `LlmProvider`, `ChatProviderStatus`, `ChatProviderToken`, `ChatThread`, `ChatMessage`, `ChatProposedAction`, and `chatApi` methods in `api.ts`.
+  - Add `useChatPreferences.ts` (reusing `useSyncedPreferences` pattern, defaulting to `theme: "default"`, `stage_collapsed: false`, `auto_apply_safe: false`, `fallback_instructions: ""`).
+- [x] **Per-User On-Device Chat Persistence (`frontend/src/lib/chatDb.ts`):**
+  - Store multi-thread chat history strictly in per-user namespaced IndexedDB (`endeavor:chat:v1:{userId}:...`) via `idb-keyval` with helpers (`listChatThreads`, `getChatThread`, `saveChatThread`, `deleteChatThread`, `clearUserChatData`), wired into account deletion cleanup alongside `clearUserJournalData` / `clearUserWikiData`.
+- [x] **Direct Browser-to-AI Client (`frontend/src/lib/directLlmClient.ts`):**
+  - Hold minted provider token strictly in JS RAM (cleared via `registerJournalTokenClearer("llm_chat", ...)`).
+  - Talk **directly** from the browser to the user's configured provider (zero server proxy):
+    - `gemini`: `POST https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent` using `x-goog-api-key` header (never putting API key in URL query params!).
+    - `groq` (`https://api.groq.com/openai/v1/chat/completions`), `openrouter` (`https://openrouter.ai/api/v1/chat/completions`), `openai` (`https://api.openai.com/v1/chat/completions`), and `custom` (`{api_base}/chat/completions`) using `Authorization: Bearer ...`.
+  - Support automatic failover to `fallback_model` on `429`/`503`/transient errors, `AbortSignal` cancellation, and resilient structured output parsing returning `{ reply: string, actions: ChatProposedAction[] }` (gracefully falling back to plain Markdown reply if the model emits plain text without actions).
+- [x] **Local Grounded Context Assembler (`frontend/src/lib/chatContext.ts`):**
+  - Build a compact, privacy-filtered system prompt & context bundle strictly client-side based on active source toggles (`vault`, `journal`, `tasks`, `calendar`):
+    - **Wiki Vault:** Always load `wiki/INSTRUCTIONS.md` (plus `fallback_instructions` if set), `wiki/index.md`, and top relevant wiki pages ranked by bilingual Hebrew/English keyword overlap within a clean char budget.
+    - **Journal (7d):** Load recent entries from `journalDb.ts` and **strip `#no-wiki` entries/sections/paragraphs before sending to the AI** (mirroring `compile_wiki.py`'s privacy guardrail).
+    - **Live Tasks & Missions:** Fetch root lists/sub-lists + active Missions via `todoApi` (graceful partial fallback on error).
+    - **Upcoming Calendar (7d):** Fetch via `calendarApi` when Calendar is connected (gracefully omitted if unconnected).
+  - Instruct the model to preserve Hebrew/English naturally, cite vault pages as `[[Page Name]]` and journal dates as `[[YYYY-MM-DD]]`, and emit structured inline actions (`todo_create`, `todo_update`, `todo_delete`, `calendar_create`, `calendar_update`, `calendar_delete`, `rulebook_append`) only when genuinely requested or high-signal.
+- [x] **Direct Browser-to-GitHub Vault Writer & Action Executor (`frontend/src/lib/githubWiki.ts`, `frontend/src/lib/chatActions.ts`):**
+  - Add `writeWikiVaultFile(userId, relPath, content, commitMessage)` in `githubWiki.ts` (strict `wiki/` path validation, GitHub Contents API `GET` sha + `PUT` UTF-8 base64, immediate IndexedDB `wikiDb.ts` cache update, and typed `WikiReadOnlyTokenError` on HTTP `403`).
+  - Add `appendVaultInstructions(userId, ruleLines, fallbackUpdater)` in `chatActions.ts`: appends cleanly under `wiki/INSTRUCTIONS.md` in GitHub when write access is available; if the Library PAT is read-only or unconnected, gracefully offers/saves into synced `chat_prefs.fallback_instructions` with a clear actionable note about enabling `Contents: Read and write` for GitHub Actions sync.
+  - Add `saveChatNoteToWiki(userId, title, markdown)` saving to `wiki/chats/<slug>.md` with valid Obsidian YAML frontmatter (`type: reference`, `updated: YYYY-MM-DD`).
+  - Execute approved task & calendar actions directly via existing `todoApi` & `calendarApi` endpoints and invalidate `["todos"]`, `["calendar"]`, and `["wiki"]` TanStack Query caches. Enforce safety boundary: **Auto-apply** only auto-executes non-destructive `todo_create` and `calendar_create`; deletes and `rulebook_append` ALWAYS require explicit user tap!
+- [x] **Phase 24B Unit Tests (`frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - Test `#no-wiki` stripping, structured JSON + fallback reply parsing, Gemini vs OpenAI-compatible request formatting (including no API key in Gemini URL), per-user `chatDb` isolation, `writeWikiVaultFile` path-traversal rejection & `WikiReadOnlyTokenError`, and auto-apply safety guards. Run `npm.cmd --prefix frontend run test` & `npm.cmd --prefix frontend run build`.
+
+### Phase 24C: Anywhere Messenger Drawer UI (All 9 Approved Styles), Account BYOK Setup & App Wiring
+- [x] **Account BYOK AI Provider Card (`frontend/src/components/account/ChatProviderCard.tsx`, `frontend/src/components/AccountPanel.tsx`):**
+  - Add a clean **Direct Librarian Chat (BYOK AI)** card inside `Account -> AI Agents` (alongside `AgentKeysCard`) with provider selector (`Gemini`, `Groq`, `OpenRouter`, `OpenAI`, `Custom`), model preset & custom input (defaulting Gemini to `gemini-2.5-flash` or `gemini-3.5-flash-lite`), optional fallback model, optional custom base URL, masked API key input, Connect / Update / Disconnect with `ConfirmDialog`, and a concise privacy badge (*"Direct browser-to-AI — zero chat text passes through Endeavor's server"*).
+- [x] **Smooth 9-Style Anywhere Messenger Drawer (`frontend/src/components/chat/`, `frontend/src/styles/chat-messenger.css`, `frontend/vite.config.ts`):**
+  - Match the exact smooth, low-glare aesthetic approved in `.agents/design-previews/librarian-chat-v5.html` across all **9 selectable styles**:
+    1. `default` (**Default Clean** — plain calm chat, zero stage/mascot/decorations; default for new users)
+    2. `medieval` (**Archive Keeper** — Medieval Librarian)
+    3. `monk` (**Cloister Scribe** — Old Monk Scribe)
+    4. `reinette` (**Reinette Tinekerr** — Miss Messenger)
+    5. `crane` (**Will's Paper Crane**)
+    6. `azik` (**Azik's Skeleton Messenger**)
+    7. `doll` (**Fors's Doll Messenger**)
+    8. `hela` (**Hela's Silver Skull**)
+    9. `lantern` (**Vanna's Sea Lantern**)
+  - Split cleanly into maintainable modules:
+    - `components/chat/messengerCatalog.ts` — metadata, calm color tokens, labels, whispers, send labels, and courier reactions for all 9 styles.
+    - `components/chat/messengerArt.tsx` — lazy-loaded bespoke SVG 154px scenic stage illustrations, perched composer companions, and floating FAB icons (excluded from upfront Workbox precache in `vite.config.ts` as `chat-messenger-art-*` with `CacheFirst` runtime caching!).
+    - `components/chat/ChatActionCard.tsx` — silky low-elevation inline action cards for Task, Calendar, and `wiki/INSTRUCTIONS.md` Shared Rulebook diffs with 1-tap `Apply`/`Save Rule`, `Dismiss`, loading/error/retry, and `Undo` for applied actions where supported.
+    - `components/chat/ChatThreadsOverlay.tsx` — clean local multi-thread switcher (`Back`, `+ New Chat`, thread list with Hebrew/English BiDi, 2-step delete + drawer-level `Undo` toast above `z-index` of overlay).
+    - `components/chat/LibrarianChatDrawer.tsx` — lazy-loaded main Anywhere Drawer (desktop floating rounded slide-over `min(540px, calc(100%-24px))`, mobile full-height sheet with `16px` input font & `44px+` touch targets, collapsible 154px dissolving Messenger Stage, spacious Markdown message stream with `react-markdown` + `remark-gfm` and **NO `rehype-raw`**, clickable `[[wikilink]]` & `[[YYYY-MM-DD]]` citations jumping to Library/Journal, `Save to Wiki` & `Copy` hover/tap tools, Context & Controls popover with click-outside & composer-focus auto-dismiss + live 9-style picker, unconfigured BYOK onboarding prompt linking straight to `Account`, and `prefers-reduced-motion` support).
+    - `components/chat/LibrarianFab.tsx` — lightweight floating **Anywhere Trigger** button mounted in `App.tsx` (desktop bottom-right, mobile cleanly above the 5-tab bottom bar with `env(safe-area-inset-bottom)` — never adding a 6th tab!).
+- [x] **Wire into `App.tsx` & `AccountPanel.tsx`:**
+  - Mount `LibrarianFab` + lazy `Suspense`-wrapped `LibrarianChatDrawer` inside `App.tsx` (passing `user`, `onOpenWikiPage`, `onOpenJournalDate`, `onOpenAccount`), clearing `"llm_chat"` RAM token on logout/401 and clearing IndexedDB chat data on account delete.
+- [x] **Verification & Living Docs (Rule #7):**
+  - Run `Push-Location backend; .\.venv\Scripts\python.exe -m pytest -v; Pop-Location`, `npm.cmd --prefix frontend run test`, `npm.cmd --prefix frontend run build`, and `git diff --check` with zero errors.
+  - Update `AGENTS.md` and `VISION.md` (moving Phase 24 capabilities into Current Capabilities) and check off Phase 24A–24C in `IMPROVEMENT_PLAN.md`.
+
+### 24A.R1 Review Fixes
+- [x] **Handle malformed IPv6 URLs and invalid/out-of-range ports in `_validate_api_base` (`backend/app/services/llm_chat_broker.py`, `backend/tests/test_chat_broker.py`):**
+  - Wrap `urlsplit(clean)` and `parsed.port` (plus hostname access) in `try ... except ValueError` raising `LlmChatValidationError("API base URL is malformed or has an invalid port.")`, and reject `port is not None and port < 1`.
+  - Add regression tests for `http://[::1:11434/v1`, `https://example.com:abc/v1`, `https://example.com:99999/v1`, `https://example.com:0/v1`, and valid `http://[::1]:11434/v1`.
+- [x] **Reject non-ASCII characters and internal whitespace in `_validate_api_key` (`backend/app/services/llm_chat_broker.py`, `backend/tests/test_chat_broker.py`):**
+  - Require visible ASCII characters without spaces (`0x21 <= ord(ch) <= 0x7E`) so masked `key_hint` values containing `…` (U+2026) and pasted keys with internal spaces fail fast with HTTP 400 while preserving all valid key formats (`AQ.*`, `AIza*`, Groq, OpenRouter, OpenAI, custom).
+  - Add regression tests for `AQ.A…9988` and keys containing internal spaces.
+
+### 24B.R1 Review Fixes
+- [x] **Close `#no-wiki` privacy leaks in Journal titles and `wiki/INSTRUCTIONS.md` (`frontend/src/lib/chatContext.ts`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - Skip any Journal entry in `formatJournalContext` when `lineHasNoWikiTag(entry.title)` is true before processing `entry.content`.
+  - Pass `instrFile.content` through `stripNoWikiContent(instrFile.content)` in `assembleLibrarianContext` (preserving inline-code mentions such as `` `#no-wiki` ``).
+  - Add regression tests covering `#no-wiki` in Journal `title` and unquoted `#no-wiki` sections/paragraphs in `wiki/INSTRUCTIONS.md`.
+- [x] **Fix in-flight RAM token race and provider HTTP 401 stale-key stickiness (`frontend/src/lib/directLlmClient.ts`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - Add a monotonic `tokenGeneration` counter incremented in `clearLlmChatToken()` (and on `forceRefresh`), gating `cachedLlmToken` writes on `gen === tokenGeneration` and `inFlightLlmTokenPromise = null` on `inFlightLlmTokenPromise === pending`.
+  - Clear `cachedLlmToken` in `sendLibrarianChatMessage` when `!params.tokenOverride && err instanceof LlmProviderApiError && err.status === 401` before rethrowing (without failing over).
+  - Add regression tests for mid-flight `clearLlmChatToken()` and provider HTTP 401 cache invalidation.
+- [x] **Harden `normalizeProposedAction` validation for `parent_id` and ISO `due_date` (`frontend/src/lib/directLlmClient.ts`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - Add `asIsoDate(value)` validating `/^\d{4}-\d{2}-\d{2}$/` and real calendar date validity; use it in `todo_create` and `todo_update`.
+  - In `todo_update`, only include `parent_id` when `obj.parent_id === null` or `asOptionalInt(obj.parent_id) !== null`, only include `due_date` when `obj.due_date === null || obj.due_date === ""` or `asIsoDate(obj.due_date) !== null`, and compute `hasUpdate` strictly from accepted fields.
+  - Add regression tests covering malformed `parent_id`, invalid `due_date`, explicit clears, and valid dates.
+- [x] **Protect `wiki/SCHEMA.md` & `wiki/log.md` and prevent same-day `saveChatNoteToWiki` overwrites (`frontend/src/lib/githubWiki.ts`, `frontend/src/lib/chatActions.ts`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - Reject `wiki/schema.md` and `wiki/log.md` inside `validateWikiWritePath` with `UnsafeWikiWritePathError`.
+  - Add collision-safe `createOnly` support in `writeWikiVaultFile` (`WikiFileAlreadyExistsError`) and update `saveChatNoteToWiki` (when `options.slug` is omitted) to check cached/remote paths and append `-2`, `-3`, etc. on collision instead of overwriting earlier notes.
+  - Add regression tests for protected path rejection and non-destructive duplicate-title saves.
+- [x] **Scope `wiki/missions/*` boost in `rankWikiFilesForQuery` to mission/schedule queries (`frontend/src/lib/chatContext.ts`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - Only apply the `+0.5` `missions/` boost when the query matches EN/HE mission/schedule/routine keywords so general or unrelated queries are not crowded out by `wiki/missions/*.md`.
+  - Add unit tests confirming general/unrelated queries rank other vault pages without mission hijacking, while mission queries still boost `wiki/missions/*`.
+- [x] **Sanitize multi-line rulebook text and reuse validated `effectiveTz` for Calendar context (`frontend/src/lib/chatActions.ts`, `frontend/src/lib/chatContext.ts`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - Collapse `/[\r\n]+/g` to a single space in `normalizeRuleBullet` and `targetSection` so multi-line LLM strings cannot inject Markdown headings into `wiki/INSTRUCTIONS.md`.
+  - Have `todayInTimezone` return `{ today, effectiveTz }` (falling back to `"UTC"` for invalid timezones) and reuse `effectiveTz` in the system prompt date line, Journal window, and Calendar `TZDate` bounds.
+  - Add regression tests for newline sanitization and invalid `userTimezone` Calendar fallback.
+
+### 24C.R1 Review Fixes
+- [x] **Exclude shared 173.74 kB Markdown engine chunk from upfront Workbox precache (`frontend/vite.config.ts`):**
+  - Detect the shared lazy Markdown chunk (`react-markdown`, `remark-gfm`, `remark-wiki-link`) in `build.rollupOptions.output.chunkFileNames` and name it `assets/journal-markdown-core-[hash].js`.
+  - Add `**/journal-markdown-core-*.{js,css}` to `workbox.globIgnores`, update `endeavor-journal-markdown` runtimeCaching pattern to `/\/assets\/journal-markdown-(?:preview|core|math|highlight)-.*\.(?:js|css)$/`, and confirm `dist/sw.js` excludes the ~174 kB Markdown chunk from `precacheAndRoute`.
+- [x] **Refresh mounted `WikiPanel` immediately after browser-direct vault writes (`frontend/src/lib/wikiDb.ts`, `frontend/src/lib/githubWiki.ts`, `frontend/src/components/WikiPanel.tsx`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - Export `WIKI_LOCAL_UPDATED_EVENT` (and `notifyLocalWikiUpdated`) from `wikiDb.ts`, dispatch it at the end of `writeWikiVaultFile` after `saveCachedWikiFiles(...)`, listen in `WikiPanel.tsx` to reload `listCachedWikiFiles(userId)` and `getCachedWikiMeta(userId)` when `detail?.userId === userId`, and add a regression unit test verifying the event fires on vault writes.
+- [x] **Fix async races in `LibrarianChatDrawer` `handleSend` (`frontend/src/components/chat/LibrarianChatDrawer.tsx`):**
+  - Track `prefs.auto_apply_safe` via `autoApplySafeRef` (synced immediately on toggle and via effect), capture `const persisted = persistThreadUpdate(...)` and gate auto-apply on `persisted && !controller.signal.aborted && autoApplySafeRef.current`, check `controller.signal.aborted` / `autoApplySafeRef.current` / thread existence before each `await handleApplyAction(...)`, and gate both `handleSend` and the Send button's `disabled` state on `threadsLoaded`.
+- [x] **Make hidden `ChatThreadsOverlay` non-focusable (`frontend/src/components/chat/ChatThreadsOverlay.tsx`):**
+  - Add `inert={!open}` to the root `.chat-threads-overlay` container so off-screen buttons inside the `aria-hidden="true"` subtree cannot receive keyboard focus.
+- [x] **Ensure 44px mobile touch targets across chat controls and `ChatProviderCard` (`frontend/src/components/chat/LibrarianChatDrawer.tsx`, `frontend/src/styles/chat-messenger.css`, `frontend/src/components/account/ChatProviderCard.tsx`):**
+  - Remove `!min-h-[30px]` / `!min-h-[28px]` `!important` utility classes from drawer toast buttons and Context popover `Done` button, moving desktop sizing to non-`!important` classes in `chat-messenger.css` so `@media (max-width: 780px)` enforces `min-height: 44px`.
+  - Add `.chat-bot-tools button` to the `@media (max-width: 780px)` `min-height: 44px` rule in `chat-messenger.css`.
+  - Update `ChatProviderCard.tsx` model preset buttons to `min-h-11 sm:min-h-9` and the Show/Hide API key button to `h-11 w-11`.
+
+### 24C.R2 Review Fixes
+- [x] **Exclude `LibrarianChatDrawer` chunk + CSS from upfront Workbox precache (`frontend/vite.config.ts`):**
+  - Map `LibrarianChatDrawer` in `CHUNK_NAME_MAP` and `LibrarianChatDrawer` / `chat-messenger` in `ASSET_PREFIX_MAP` to `chat-drawer`.
+  - Add `**/chat-drawer-*.{js,css}` to `workbox.globIgnores` and add a matching `CacheFirst` runtimeCaching rule (or extend the existing chat runtime cache pattern to `/\/assets\/chat-(?:messenger-art|drawer)-.*\.(?:js|css)$/`), bringing PWA precache back well under 1 MiB.
+- [x] **Reuse TanStack Query cache when assembling chat task & calendar context (`frontend/src/lib/chatContext.ts`, `frontend/src/components/chat/LibrarianChatDrawer.tsx`):**
+  - Accept an optional `queryClient?: QueryClient` in `assembleLibrarianContext` (passed from `LibrarianChatDrawer`) and resolve `todosApi.getView(null)`, `todosApi.getMissions()`, list-children `todosApi.getView(list.id)`, and `calendarApi.listEvents(startIso, endIso)` via `queryClient.fetchQuery({ queryKey, queryFn, staleTime: 45_000 })` (falling back to direct API calls when `queryClient` is omitted in tests) so rapid chat turns do not fire up to 11 redundant backend requests per message.
+- [x] **Add per-attempt timeout to `callSingleModel` so hung BYOK providers fail over cleanly (`frontend/src/lib/directLlmClient.ts`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - Wrap the caller's `AbortSignal` with a per-attempt timeout (e.g. `60_000ms` via a timeout `AbortController` linked to caller `signal`).
+  - If the timeout triggers while caller `signal?.aborted` is false, throw a retryable `LlmProviderApiError` (`status: 408`, `retryable: true`) so `fallback_model` failover runs automatically; if the caller aborted, continue throwing `AbortError`. Add a unit test verifying timeout failover.
+- [x] **Normalize `google/` (Gemini) and `openrouter/<vendor>/<model>` prefixes in `normalizeModelForProvider` (`frontend/src/lib/directLlmClient.ts`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - Strip leading `google/` when `provider === "gemini"` (matching `compile_wiki.py`), and strip leading `openrouter/` when `provider === "openrouter"` and the remainder still contains `/` (e.g. `openrouter/google/gemini-2.5-flash` -> `google/gemini-2.5-flash`) while keeping `openrouter/free` and `openrouter/auto` intact. Add unit tests for all cases.
+- [x] **Use a string-aware JSON repair scanner in `tryParseJsonLoose` (`frontend/src/lib/directLlmClient.ts`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - Replace the naive `.replace(/\\(['_])/g, "$1")` regex with a small character-level string scanner that preserves valid `\\` escapes, strips only invalid single-backslash `\'` / `\_` escapes inside JSON strings, and escapes raw unescaped `\n` / `\r` / `\t` inside quoted strings before falling back to `JSON.parse`. Add regression tests for `\\'` and multi-line string values in `endeavor-actions`.
+- [x] **Mirror Chat `todo_update` completions into the local Journal Activity Log (`frontend/src/lib/chatActions.ts`):**
+  - When `executeChatAction` handles `todo_update` with `action.is_completed === true`, call `logCompletedTaskToJournal(userId, updated.title)` (best-effort) so task completions approved in Chat stay consistent with `TodoPanel` and `MissionsSection`.
+- [x] **Trim whole lines cleanly in `mergeFallbackInstructions` (`frontend/src/lib/chatActions.ts`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - Drop whole oldest lines from the front of `[...existingLines, ...additions]` until `lines.join("\n").length <= MAX_FALLBACK_INSTRUCTIONS_CHARS` (only hard-slicing if the final single line itself exceeds `4000` chars). Add a unit test verifying no mid-word truncation.
+- [x] **Allow updating BYOK model / fallback / base URL without re-entering the API key (`backend/app/schemas.py`, `backend/app/services/llm_chat_broker.py`, `backend/tests/test_chat_broker.py`, `frontend/src/components/account/ChatProviderCard.tsx`, `frontend/src/types.ts`):**
+  - Make `api_key` optional on `ChatProviderConnectRequest` (`Optional[str] = Field(default=None, max_length=512)`). When omitted/blank on `POST /api/chat/provider/connect`, reuse the existing encrypted key only if a config already exists for the same `provider` (otherwise return HTTP 400 requiring an API key); if `provider` changes or no key is stored, require a new `api_key`.
+  - Update `ChatProviderCard.tsx` so editing an already-connected provider with the same provider selected allows leaving the API key field blank to keep the saved key (with clear helper text and `required` toggled dynamically when provider changes or not yet connected). Add backend tests for same-provider metadata update without key and provider-change requiring key.
+
 ### Future Polish Backlog
 - [ ] **Iterative Journal Design Improvements:** Ongoing visual refinement of all 5 journal styles (material realism, mobile touch ergonomics, animation polish, contrast tuning, and potential future themes) as daily usage highlights improvements.

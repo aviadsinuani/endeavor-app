@@ -7,13 +7,13 @@ export interface SyncedPreferencesConfig<
   TPatch extends Partial<T>,
 > {
   storageKeyPrefix: string;
-  userField: "journal_prefs" | "wiki_prefs";
+  userField: "journal_prefs" | "wiki_prefs" | "chat_prefs";
   defaults: T;
   sanitize: (raw: unknown) => T;
   equals: (a: T, b: T) => boolean;
   saveToServer: (patch: TPatch) => Promise<User>;
-  cacheName: string;
-  chunkPrefix: string;
+  cacheName?: string;
+  chunkPrefix?: string;
 }
 
 export function readLocalSyncedPrefs<T>(
@@ -136,11 +136,13 @@ export function useSyncedPreferences<
       prefsRef.current = normalized;
       setPrefs(normalized);
       writeLocalSyncedPrefs(storageKeyPrefix, userId, normalized);
-      void pruneUnusedCachedThemeChunks(
-        cacheName,
-        chunkPrefix,
-        normalized.theme
-      );
+      if (cacheName && chunkPrefix) {
+        void pruneUnusedCachedThemeChunks(
+          cacheName,
+          chunkPrefix,
+          normalized.theme
+        );
+      }
     }
   }, [
     cacheName,
@@ -160,7 +162,12 @@ export function useSyncedPreferences<
       setPrefs(next);
 
       writeLocalSyncedPrefs(storageKeyPrefix, userId, next);
-      if (patch.theme !== undefined && patch.theme !== prev.theme) {
+      if (
+        cacheName &&
+        chunkPrefix &&
+        patch.theme !== undefined &&
+        patch.theme !== prev.theme
+      ) {
         void pruneUnusedCachedThemeChunks(cacheName, chunkPrefix, next.theme);
       }
 

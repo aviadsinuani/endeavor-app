@@ -17,6 +17,8 @@ const CHUNK_NAME_MAP: Record<string, string> = {
   JournalMarkdownPreviewImpl: "journal-markdown-preview",
   markdownMathPlugins: "journal-markdown-math",
   markdownHighlightPlugins: "journal-markdown-highlight",
+  messengerArt: "chat-messenger-art",
+  LibrarianChatDrawer: "chat-drawer",
 };
 
 const ASSET_PREFIX_MAP: Array<[string, string]> = [
@@ -42,6 +44,9 @@ const ASSET_PREFIX_MAP: Array<[string, string]> = [
   ["JournalMarkdownPreviewImpl", "journal-markdown-preview"],
   ["markdownMathPlugins", "journal-markdown-math"],
   ["markdownHighlightPlugins", "journal-markdown-highlight"],
+  ["messengerArt", "chat-messenger-art"],
+  ["LibrarianChatDrawer", "chat-drawer"],
+  ["chat-messenger", "chat-drawer"],
 ];
 
 export default defineConfig({
@@ -66,9 +71,12 @@ export default defineConfig({
           "**/wiki-theme-*.{js,css}",
           "**/wiki-graph-*.{js,css}",
           "**/journal-markdown-preview-*.{js,css}",
+          "**/journal-markdown-core-*.{js,css}",
           "**/journal-markdown-math-*.{js,css}",
           "**/journal-markdown-highlight-*.{js,css}",
           "**/KaTeX_*.{woff,woff2,ttf}",
+          "**/chat-messenger-art-*.{js,css}",
+          "**/chat-drawer-*.{js,css}",
         ],
         navigateFallback: "/index.html",
         navigateFallbackDenylist: [/^\/api\//],
@@ -105,12 +113,12 @@ export default defineConfig({
           },
           {
             urlPattern:
-              /\/assets\/journal-markdown-(?:preview|math|highlight)-.*\.(?:js|css)$/,
+              /\/assets\/journal-markdown-(?:preview|core|math|highlight)-.*\.(?:js|css)$/,
             handler: "CacheFirst",
             options: {
               cacheName: "endeavor-journal-markdown",
               expiration: {
-                maxEntries: 10,
+                maxEntries: 12,
               },
             },
           },
@@ -124,6 +132,16 @@ export default defineConfig({
               },
             },
           },
+          {
+            urlPattern: /\/assets\/chat-(?:messenger-art|drawer)-.*\.(?:js|css)$/,
+            handler: "CacheFirst",
+            options: {
+              cacheName: "endeavor-chat-assets",
+              expiration: {
+                maxEntries: 10,
+              },
+            },
+          },
         ],
       },
     }),
@@ -133,9 +151,20 @@ export default defineConfig({
       output: {
         chunkFileNames(chunkInfo) {
           const mapped = CHUNK_NAME_MAP[chunkInfo.name];
-          return mapped
-            ? `assets/${mapped}-[hash].js`
-            : "assets/[name]-[hash].js";
+          if (mapped) {
+            return `assets/${mapped}-[hash].js`;
+          }
+          if (
+            !chunkInfo.isEntry &&
+            chunkInfo.moduleIds.some((id) =>
+              /[\\/]node_modules[\\/](?:react-markdown|remark-gfm|remark-wiki-link)[\\/]/.test(
+                id
+              )
+            )
+          ) {
+            return "assets/journal-markdown-core-[hash].js";
+          }
+          return "assets/[name]-[hash].js";
         },
         assetFileNames(assetInfo) {
           const name = assetInfo.names?.[0] ?? "";

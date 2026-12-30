@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { AUTH_REQUIRED_EVENT, authApi } from "./api";
 import { GrayFogBackground } from "./components/GrayFogBackground";
+import { LibrarianChatHost } from "./components/chat/LibrarianChatHost";
 import { CrimsonStar } from "./components/ui/CrimsonStar";
 import { useMediaQuery } from "./hooks/useMediaQuery";
 import {
@@ -609,6 +610,15 @@ export default function App() {
               </Suspense>
             </main>
           </div>
+
+          {/* Anywhere Direct Librarian Chat (Floating Trigger + Lazy Drawer) */}
+          <LibrarianChatHost
+            user={auth.user}
+            isDesktop={isDesktop}
+            onOpenWikiPage={openWikiPage}
+            onOpenJournalDate={openJournalDate}
+            onOpenAccount={openAccountView}
+          />
 
           {/* Mobile Bottom Navigation Bar */}
           {!isDesktop && (

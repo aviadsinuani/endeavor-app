@@ -4,6 +4,7 @@ import {
   GITHUB_API_BASE,
   buildGitHubHeaders,
   decodeUtf8Base64,
+  encodeUtf8Base64,
 } from "./githubCommon";
 import { registerJournalTokenClearer } from "./journalTokenCache";
 import {
@@ -11,6 +12,7 @@ import {
   deleteCachedWikiFiles,
   getCachedWikiMeta,
   listCachedWikiFiles,
+  notifyLocalWikiUpdated,
   saveCachedWikiFiles,
   saveCachedWikiMeta,
   type CachedWikiFile,
@@ -26,6 +28,37 @@ export class WikiReconnectRequiredError extends Error {
     this.name = "WikiReconnectRequiredError";
   }
 }
+
+export class WikiReadOnlyTokenError extends Error {
+  constructor(
+    message = "Your Library GitHub token is read-only. Grant Contents: Read and write permission to save changes to your Wiki Vault."
+  ) {
+    super(message);
+    this.name = "WikiReadOnlyTokenError";
+  }
+}
+
+export class UnsafeWikiWritePathError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UnsafeWikiWritePathError";
+  }
+}
+
+export class WikiFileAlreadyExistsError extends Error {
+  path: string;
+
+  constructor(path: string) {
+    super(`Wiki file already exists: ${path}`);
+    this.name = "WikiFileAlreadyExistsError";
+    this.path = path;
+  }
+}
+
+const PROTECTED_WIKI_WRITE_PATHS = new Set([
+  "wiki/schema.md",
+  "wiki/log.md",
+]);
 
 export interface WikiSyncResult {
   files: CachedWikiFile[];
@@ -280,3 +313,197 @@ export const githubWikiAdapter: WikiStorageAdapter = {
   syncVault: syncWikiWithGitHub,
   clearToken: clearWikiGitHubToken,
 };
+
+/**
+ * Strictly validates that a browser-initiated Wiki Vault write stays inside `wiki/`
+ * with safe path segments and `.md` extension (rejecting traversal, backslashes,
+ * hidden dotfiles, and `wiki/skills/`).
+ */
+export function validateWikiWritePath(relPath: string): string {
+  const trimmed = relPath.trim();
+  if (!trimmed) {
+    throw new UnsafeWikiWritePathError("Wiki write path cannot be empty.");
+  }
+  if (/[\0-\x1f\x7f\\]/.test(trimmed)) {
+    throw new UnsafeWikiWritePathError(
+      `Invalid characters in wiki path: ${relPath}`
+    );
+  }
+  if (trimmed.startsWith("/") || trimmed.endsWith("/")) {
+    throw new UnsafeWikiWritePathError(
+      `Wiki path must be relative without leading/trailing slash: ${relPath}`
+    );
+  }
+
+  const segments = trimmed.split("/");
+  if (segments.length < 2) {
+    throw new UnsafeWikiWritePathError(
+      `Wiki write path must be inside 'wiki/': ${relPath}`
+    );
+  }
+  if (segments[0].toLowerCase() !== "wiki") {
+    throw new UnsafeWikiWritePathError(
+      `Wiki write path must start with 'wiki/': ${relPath}`
+    );
+  }
+
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === ".." || seg.startsWith(".")) {
+      throw new UnsafeWikiWritePathError(
+        `Unsafe segment '${seg}' in wiki path: ${relPath}`
+      );
+    }
+  }
+
+  const normalized = ["wiki", ...segments.slice(1)].join("/");
+  const lower = normalized.toLowerCase();
+  if (lower.startsWith("wiki/skills/")) {
+    throw new UnsafeWikiWritePathError(
+      `Cannot overwrite protected skills path: ${relPath}`
+    );
+  }
+  if (PROTECTED_WIKI_WRITE_PATHS.has(lower)) {
+    throw new UnsafeWikiWritePathError(
+      `Cannot overwrite protected vault file: ${relPath}`
+    );
+  }
+  if (!lower.endsWith(".md")) {
+    throw new UnsafeWikiWritePathError(
+      `Wiki chat writes may only target '.md' files: ${relPath}`
+    );
+  }
+
+  return normalized;
+}
+
+function encodeRepoPath(path: string): string {
+  return path
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+}
+
+/**
+ * Writes a UTF-8 Markdown file directly from the browser to the user's GitHub Wiki Vault
+ * via GitHub Contents API (`GET` sha + `PUT` base64) and immediately updates the
+ * per-user IndexedDB `wikiDb` cache.
+ * Passing an updater callback `(existingRemoteContent) => nextContent` guarantees
+ * read-modify-write operations merge against the live remote file on GitHub.
+ * Throws `WikiReadOnlyTokenError` on HTTP 403 and `WikiReconnectRequiredError` on HTTP 401.
+ */
+export async function writeWikiVaultFile(
+  userId: number,
+  relPath: string,
+  contentOrUpdater: string | ((existingRemoteContent: string | null) => string),
+  commitMessage: string,
+  options: { createOnly?: boolean } = {}
+): Promise<{ path: string; sha: string }> {
+  const safePath = validateWikiWritePath(relPath);
+  const auth = await getWikiToken(false);
+  const { access_token, owner, repo, branch } = auth;
+
+  const encodedPath = encodeRepoPath(safePath);
+  const contentsUrl = `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodedPath}`;
+
+  // 1. Read current remote SHA (and existing content for updater callbacks) if file exists
+  let existingSha: string | undefined;
+  let existingRemoteContent: string | null = null;
+  const getRes = await githubFetch(
+    `${contentsUrl}?ref=${encodeURIComponent(branch)}`,
+    access_token
+  );
+  if (getRes.status === 200) {
+    if (options.createOnly) {
+      throw new WikiFileAlreadyExistsError(safePath);
+    }
+    const existing = (await getRes.json()) as {
+      sha?: string;
+      content?: string;
+      encoding?: string;
+    };
+    if (typeof existing.sha === "string" && existing.sha) {
+      existingSha = existing.sha;
+    }
+    if (
+      existing.encoding === "base64" &&
+      typeof existing.content === "string"
+    ) {
+      existingRemoteContent = decodeUtf8Base64(existing.content);
+    } else if (typeof existing.content === "string") {
+      existingRemoteContent = existing.content;
+    }
+  } else if (getRes.status === 403) {
+    throw new WikiReadOnlyTokenError();
+  } else if (getRes.status !== 404) {
+    throw new Error(
+      `Could not inspect ${safePath} in Wiki Vault (HTTP ${getRes.status}).`
+    );
+  }
+
+  const resolvedContent =
+    typeof contentOrUpdater === "function"
+      ? contentOrUpdater(existingRemoteContent)
+      : contentOrUpdater;
+
+  // 2. PUT UTF-8 base64 content directly to GitHub
+  const normalizedContent = resolvedContent.replace(/\r\n/g, "\n").trimEnd() + "\n";
+  const body: Record<string, string> = {
+    message: commitMessage.trim() || `Update ${safePath}`,
+    content: encodeUtf8Base64(normalizedContent),
+    branch,
+  };
+  if (existingSha) {
+    body.sha = existingSha;
+  }
+
+  const putRes = await fetch(contentsUrl, {
+    method: "PUT",
+    headers: buildGitHubHeaders(access_token, {
+      "Content-Type": "application/json",
+    }),
+    body: JSON.stringify(body),
+  });
+
+  if (putRes.status === 401) {
+    clearWikiGitHubToken();
+    throw new WikiReconnectRequiredError(
+      "GitHub Wiki token is invalid or expired. Please reconnect your Wiki Vault."
+    );
+  }
+  if (putRes.status === 403) {
+    throw new WikiReadOnlyTokenError();
+  }
+  if (putRes.status === 409) {
+    throw new Error(
+      `${safePath} was modified remotely. Sync your Library and try again.`
+    );
+  }
+  if (!putRes.ok) {
+    let detail = `Could not write ${safePath} to GitHub (HTTP ${putRes.status}).`;
+    try {
+      const errData = (await putRes.json()) as { message?: string };
+      if (typeof errData?.message === "string" && errData.message.trim()) {
+        detail = errData.message.trim();
+      }
+    } catch {
+      // ignore non-JSON body
+    }
+    throw new Error(detail);
+  }
+
+  const putData = (await putRes.json()) as { content?: { sha?: string } };
+  const newSha = putData.content?.sha ?? existingSha ?? "";
+
+  await saveCachedWikiFiles(userId, [
+    {
+      path: safePath,
+      sha: newSha,
+      content: normalizedContent,
+      fetchedAt: new Date().toISOString(),
+    },
+  ]);
+
+  notifyLocalWikiUpdated(userId, safePath);
+
+  return { path: safePath, sha: newSha };
+}
