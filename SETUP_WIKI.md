@@ -75,9 +75,12 @@ Open the **Actions** tab in `endeavor-wiki` -> **Nightly AI Wiki Librarian** -> 
 
 1. On GitHub, open **Settings -> Developer settings -> Personal access tokens -> Fine-grained tokens -> Generate new token**.
 2. Set **Repository access** to **Only select repositories** -> pick **`endeavor-wiki`** *(keep it separate from `endeavor-journal`!)*.
-3. Under **Repository permissions**, grant **Contents: Read and write** (or Read-only if you only plan to browse).
+3. Under **Repository permissions**, grant **Contents: Read and write** (recommended so **Direct Librarian Chat** can also commit updates to your shared `wiki/INSTRUCTIONS.md` rulebook and save chat notes to `wiki/chats/*.md` directly from your browser; **Read-only** works if you only plan to browse, with chat rules falling back gracefully to your synced account preferences).
 4. In Endeavor, open **Account -> Integrations -> Wiki Vault (GitHub)** and enter your token, repository name (`endeavor-wiki`), and branch (`main`).
-5. Your token is Fernet-encrypted at rest on the backend and held strictly in browser RAM while reading your vault.
+5. Your token is Fernet-encrypted at rest on the backend and held strictly in browser RAM while reading or updating your vault.
+
+### Shared Librarian Rulebook (`wiki/INSTRUCTIONS.md`)
+Your starter vault includes `wiki/INSTRUCTIONS.md` (`## General Behavior`, `## Missions & Actions`, `## Style & Language`). Both live **Direct Librarian Chat** and automated GitHub Actions runs (`ingest`, `enrich`, `lint`, `synthesize`, `actions`, `missions`) automatically read this file on every run, and automated runs are hard-blocked from ever overwriting your rules.
 
 ---
 

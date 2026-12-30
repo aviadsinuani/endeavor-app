@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import { Download, ShieldAlert, Trash2 } from "lucide-react";
 import { accountApi } from "../../api";
 import { clearAllJournalTokens } from "../../lib/journalTokenCache";
+import { clearUserChatData } from "../../lib/chatDb";
 import { clearUserJournalData } from "../../lib/journalDb";
 import { clearUserWikiData } from "../../lib/wikiDb";
 
@@ -33,8 +34,10 @@ export function DangerZoneCard({
       try {
         await clearUserJournalData(userId);
         await clearUserWikiData(userId);
+        await clearUserChatData(userId);
         window.localStorage.removeItem(`endeavor:journal_prefs:${userId}`);
         window.localStorage.removeItem(`endeavor:wiki_prefs:${userId}`);
+        window.localStorage.removeItem(`endeavor:chat_prefs:${userId}`);
       } catch {
         // Best-effort cleanup of local diary, wiki cache & prefs on this device
       }

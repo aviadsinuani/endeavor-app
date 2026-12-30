@@ -10,6 +10,7 @@ Raw sources (daily journal entries, notes, clippings) are **immutable**. Everyth
 ```text
 wiki/
 ├── SCHEMA.md          # This constitution (human-edited; Librarian must not overwrite)
+├── INSTRUCTIONS.md    # Shared user rulebook read by live Chat & automated Librarian (never overwritten by AI)
 ├── vault.json         # Data-driven archetype, glyph, color & folder registry
 ├── index.md           # Master catalog of every page in the vault
 ├── log.md             # Append-only chronological audit trail of Librarian runs
@@ -105,3 +106,11 @@ The Librarian may enrich wiki pages with helpful external background knowledge (
 
 - **Strict Privacy Guardrail:** Only add external knowledge or perform web searches for **public topics** (books, authors, frameworks, software tools, concepts, public places, general science/health facts). **Never** search the web for private personal names, personal relationships, private medical details, or `#no-wiki` content, and **never** invent unstated personal facts about real people in the user's life.
 - **URL Honesty:** When live web search is **enabled**, include clickable Markdown links (`[Title](https://...)`) sourced directly from search results inside the `> [!librarian]` callout. When live web search is **disabled**, keep annotations to concise model knowledge and **never invent or guess URLs**.
+
+---
+
+## 8. Shared Librarian Rulebook (`wiki/INSTRUCTIONS.md`)
+
+- `wiki/INSTRUCTIONS.md` stores your persistent behavioral, scheduling, and style preferences (e.g., how missions are scoped, language tone, or recurring habits).
+- Both **Direct Librarian Chat** inside Endeavor and automated **GitHub Actions** runs (`ingest`, `enrich`, `lint`, `synthesize`, `actions`, `missions`) read `wiki/INSTRUCTIONS.md` on every run.
+- Automated Librarian runs are strictly forbidden from overwriting `wiki/INSTRUCTIONS.md` (protected alongside `wiki/SCHEMA.md` and `wiki/skills/*`); only you—or an explicitly approved rulebook update from live Chat—may modify it.

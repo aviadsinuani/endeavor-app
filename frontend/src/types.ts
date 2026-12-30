@@ -168,6 +168,137 @@ export interface WikiPreferences {
 
 export type WikiPreferencesUpdate = Partial<WikiPreferences>;
 
+export type ChatTheme =
+  | "default"
+  | "medieval"
+  | "monk"
+  | "reinette"
+  | "crane"
+  | "azik"
+  | "doll"
+  | "hela"
+  | "lantern";
+
+export interface ChatPreferences {
+  theme: ChatTheme;
+  stage_collapsed: boolean;
+  auto_apply_safe: boolean;
+  fallback_instructions: string;
+}
+
+export type ChatPreferencesUpdate = Partial<ChatPreferences>;
+
+export type LlmProvider =
+  | "gemini"
+  | "groq"
+  | "openrouter"
+  | "openai"
+  | "custom";
+
+export interface ChatProviderStatus {
+  connected: boolean;
+  provider: LlmProvider | null;
+  model: string | null;
+  fallback_model: string | null;
+  api_base: string | null;
+  key_hint: string | null;
+}
+
+export interface ChatProviderConnectInput {
+  provider: LlmProvider;
+  api_key?: string;
+  model: string;
+  fallback_model?: string | null;
+  api_base?: string | null;
+}
+
+export interface ChatProviderToken {
+  provider: LlmProvider;
+  api_key: string;
+  model: string;
+  fallback_model: string | null;
+  api_base: string | null;
+}
+
+export interface ChatContextSources {
+  vault: boolean;
+  journal: boolean;
+  tasks: boolean;
+  calendar: boolean;
+}
+
+export type ChatProposedActionType =
+  | "todo_create"
+  | "todo_update"
+  | "todo_delete"
+  | "calendar_create"
+  | "calendar_update"
+  | "calendar_delete"
+  | "rulebook_append";
+
+export type ChatActionStatus =
+  | "pending"
+  | "applied"
+  | "dismissed"
+  | "failed"
+  | "undone";
+
+export interface ChatActionAppliedResult {
+  createdTodoId?: number;
+  createdEventId?: string;
+  savedTo?: "vault" | "fallback";
+  path?: string;
+  note?: string;
+}
+
+export interface ChatProposedAction {
+  id: string;
+  type: ChatProposedActionType;
+  reason: string;
+  status: ChatActionStatus;
+  error?: string | null;
+  appliedResult?: ChatActionAppliedResult | null;
+
+  // Todo fields
+  node_id?: number | null;
+  parent_id?: number | null;
+  title?: string | null;
+  is_list?: boolean | null;
+  is_completed?: boolean | null;
+  due_date?: string | null;
+  position?: number | null;
+
+  // Calendar fields
+  event_id?: string | null;
+  summary?: string | null;
+  description?: string | null;
+  location?: string | null;
+  start?: string | null;
+  end?: string | null;
+  all_day?: boolean | null;
+
+  // Shared Vault Rulebook (`wiki/INSTRUCTIONS.md`) fields
+  rule_section?: string | null;
+  rule_lines?: string[] | null;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  createdAt: string;
+  actions?: ChatProposedAction[];
+  modelUsed?: string;
+}
+
+export interface ChatThread {
+  id: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  messages: ChatMessage[];
+}
+
 export interface User {
   id: number;
   email: string;
@@ -175,6 +306,7 @@ export interface User {
   timezone: string;
   journal_prefs?: JournalPreferences;
   wiki_prefs?: WikiPreferences;
+  chat_prefs?: ChatPreferences;
   created_at: string;
 }
 

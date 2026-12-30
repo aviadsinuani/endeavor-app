@@ -1,0 +1,752 @@
+import type { QueryClient } from "@tanstack/react-query";
+import { addDays, format, subDays } from "date-fns";
+import { TZDate } from "@date-fns/tz";
+import { calendarApi, todosApi } from "../api";
+import type {
+  CalendarEvent,
+  ChatContextSources,
+  MissionsResponse,
+  TodoNode,
+} from "../types";
+import { parseYamlFrontmatter } from "./frontmatter";
+import { listLocalEntries, type JournalEntry } from "./journalDb";
+import { listCachedWikiFiles, type CachedWikiFile } from "./wikiDb";
+
+const FENCE_RE = /^\s*(`{3,}|~{3,})/;
+const HEADING_RE = /^(#{1,6})\s+/;
+const INLINE_CODE_RE = /`[^`]*`/g;
+const NO_WIKI_TAG_RE = /(?:^|[^\w-])#no[-_]wiki(?![\w-])/i;
+const FRONTMATTER_NO_WIKI_RE = /\bno[-_]?wiki\b/i;
+
+const MAX_VAULT_CONTEXT_CHARS = 16000;
+const MAX_JOURNAL_CONTEXT_CHARS = 8000;
+const MAX_INDEX_CHARS = 3500;
+const MAX_INSTRUCTIONS_CHARS = 4500;
+const MAX_SINGLE_PAGE_CHARS = 3200;
+const MAX_TOP_WIKI_PAGES = 5;
+const MAX_LIST_CHILDREN_FETCH = 8;
+const CONTEXT_QUERY_STALE_MS = 45_000;
+
+const STOP_WORDS = new Set([
+  "the",
+  "and",
+  "for",
+  "with",
+  "that",
+  "this",
+  "from",
+  "have",
+  "what",
+  "when",
+  "where",
+  "about",
+  "into",
+  "your",
+  "please",
+  "can",
+  "you",
+  "are",
+  "was",
+  "were",
+  "will",
+  "would",
+  "could",
+  "should",
+  "של",
+  "את",
+  "על",
+  "עם",
+  "אני",
+  "הוא",
+  "היא",
+  "זה",
+  "זאת",
+  "מה",
+  "איך",
+  "למה",
+  "אבל",
+  "או",
+  "גם",
+  "כל",
+]);
+
+function extractRawFrontmatter(
+  normalized: string
+): { header: string; body: string } | null {
+  if (!normalized.startsWith("---\n")) return null;
+  const match = normalized.slice(4).match(/\n---[ \t]*(?:\n|$)/);
+  if (!match || match.index === undefined) return null;
+  const header = normalized.slice(4, 4 + match.index);
+  const body = normalized.slice(4 + match.index + match[0].length);
+  return { header, body };
+}
+
+function lineHasNoWikiTag(line: string): boolean {
+  const withoutInline = line.replace(INLINE_CODE_RE, "");
+  return NO_WIKI_TAG_RE.test(withoutInline);
+}
+
+function isStandaloneNoWikiLine(line: string): boolean {
+  const trimmed = line.trim();
+  return /^#no[-_]wiki$/i.test(trimmed);
+}
+
+function stripParagraphsWithNoWiki(lines: string[]): string[] {
+  // Split lines into paragraphs separated by blank lines while keeping fenced blocks intact.
+  const paragraphs: string[][] = [];
+  let current: string[] = [];
+  let inFence = false;
+
+  for (const line of lines) {
+    if (FENCE_RE.test(line)) {
+      inFence = !inFence;
+      current.push(line);
+      continue;
+    }
+    if (!inFence && line.trim() === "") {
+      if (current.length > 0) {
+        paragraphs.push(current);
+        current = [];
+      }
+      continue;
+    }
+    current.push(line);
+  }
+  if (current.length > 0) {
+    paragraphs.push(current);
+  }
+
+  const kept: string[] = [];
+  for (const para of paragraphs) {
+    let fence = false;
+    let flagged = false;
+    for (const line of para) {
+      if (FENCE_RE.test(line)) {
+        fence = !fence;
+        continue;
+      }
+      if (!fence && lineHasNoWikiTag(line)) {
+        flagged = true;
+        break;
+      }
+    }
+    if (!flagged) {
+      if (kept.length > 0) kept.push("");
+      kept.push(...para);
+    }
+  }
+  return kept;
+}
+
+/**
+ * Strips `#no-wiki` entries, heading sections, and paragraphs before any text is sent
+ * to an external AI provider (mirroring `compile_wiki.py`'s privacy guardrail):
+ * 1. Frontmatter `no_wiki: true` / `no-wiki: true` / tag `no-wiki` (or fail-closed when
+ *    frontmatter mentions `no-wiki`/`no_wiki`) skips the entire entry (`null`).
+ * 2. Standalone `#no-wiki` line in the preamble (before any heading) skips the entire entry.
+ * 3. Any heading section whose heading contains `#no-wiki` or contains a standalone
+ *    `#no-wiki` marker line drops that heading section and its nested sub-headings.
+ * 4. Any remaining paragraph containing `#no-wiki` outside fenced/inline code is dropped.
+ */
+export function stripNoWikiContent(rawText: string): string | null {
+  const normalized = rawText.replace(/\r\n/g, "\n");
+  if (!normalized.trim()) return null;
+
+  const rawFm = extractRawFrontmatter(normalized);
+  const { meta, body: parsedBody } = parseYamlFrontmatter(normalized);
+
+  if (rawFm) {
+    // Fail closed if raw frontmatter sets no_wiki/no-wiki/nowiki (not false),
+    // lists it in tags, or has a malformed line mentioning no-wiki/no_wiki.
+    for (const fmLine of rawFm.header.split("\n")) {
+      const trimmedLine = fmLine.trim();
+      if (!trimmedLine || trimmedLine.startsWith("#")) continue;
+      if (/^no[-_]?wiki\s*:/i.test(trimmedLine)) {
+        const val = trimmedLine.split(":").slice(1).join(":").trim().toLowerCase();
+        if (val !== "false") return null;
+      } else if (/^tags\s*:/i.test(trimmedLine) && FRONTMATTER_NO_WIKI_RE.test(trimmedLine)) {
+        return null;
+      } else if (!trimmedLine.includes(":") && FRONTMATTER_NO_WIKI_RE.test(trimmedLine)) {
+        return null;
+      }
+    }
+  }
+  if (meta) {
+    const tagMatch = meta.tags.some((t) => {
+      const clean = t.trim().replace(/^#/, "").toLowerCase();
+      return clean === "no-wiki" || clean === "no_wiki";
+    });
+    if (tagMatch) return null;
+    const extraMatch = meta.extra.some((item) => {
+      const key = item.key.trim().toLowerCase();
+      return (
+        (key === "no_wiki" || key === "no-wiki" || key === "nowiki") &&
+        item.value.trim().toLowerCase() === "true"
+      );
+    });
+    if (extraMatch) return null;
+  }
+
+  const body = rawFm ? rawFm.body : parsedBody;
+  const lines = body.split("\n");
+
+  // Partition into (headingLevel | null, lines[]) outside fenced code blocks
+  const blocks: Array<{ level: number | null; lines: string[] }> = [];
+  let currentLevel: number | null = null;
+  let currentLines: string[] = [];
+  let inFence = false;
+
+  for (const line of lines) {
+    if (FENCE_RE.test(line)) {
+      inFence = !inFence;
+      currentLines.push(line);
+      continue;
+    }
+    if (!inFence) {
+      const headingMatch = line.match(HEADING_RE);
+      if (headingMatch) {
+        if (currentLines.length > 0) {
+          blocks.push({ level: currentLevel, lines: currentLines });
+        }
+        currentLevel = headingMatch[1].length;
+        currentLines = [line];
+        continue;
+      }
+    }
+    currentLines.push(line);
+  }
+  if (currentLines.length > 0) {
+    blocks.push({ level: currentLevel, lines: currentLines });
+  }
+
+  const blockHasStandaloneTag = (blockLines: string[]): boolean => {
+    let fence = false;
+    for (const line of blockLines) {
+      if (FENCE_RE.test(line)) {
+        fence = !fence;
+        continue;
+      }
+      if (!fence && isStandaloneNoWikiLine(line)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const keptBlocks: string[] = [];
+  let skipUntilLevel: number | null = null;
+
+  for (let i = 0; i < blocks.length; i++) {
+    const { level, lines: blockLines } = blocks[i];
+
+    // Preamble (before any heading, or top-level `# Title`) with standalone `#no-wiki` or heading `#no-wiki` skips entire document
+    if (i === 0 && (level === null || level === 1)) {
+      const headingFlagged = level === 1 && lineHasNoWikiTag(blockLines[0] ?? "");
+      if (headingFlagged || blockHasStandaloneTag(blockLines)) {
+        return null;
+      }
+    }
+
+    if (skipUntilLevel !== null) {
+      if (level !== null && level <= skipUntilLevel) {
+        skipUntilLevel = null;
+      } else {
+        continue;
+      }
+    }
+
+    // If a heading line itself contains `#no-wiki`, or section has a standalone `#no-wiki` marker line, drop entire section + children
+    if (level !== null) {
+      const headingFlagged = lineHasNoWikiTag(blockLines[0] ?? "");
+      if (headingFlagged || blockHasStandaloneTag(blockLines.slice(1))) {
+        skipUntilLevel = level;
+        continue;
+      }
+      const headingLine = blockLines[0];
+      const cleanedRest = stripParagraphsWithNoWiki(blockLines.slice(1));
+      if (cleanedRest.length > 0) {
+        keptBlocks.push([headingLine, ...cleanedRest].join("\n"));
+      } else if (blockLines.length === 1) {
+        keptBlocks.push(headingLine);
+      }
+      continue;
+    }
+
+    const cleanedPreamble = stripParagraphsWithNoWiki(blockLines);
+    if (cleanedPreamble.length > 0) {
+      keptBlocks.push(cleanedPreamble.join("\n"));
+    }
+  }
+
+  const cleaned = keptBlocks.join("\n\n").trim();
+  return cleaned || null;
+}
+
+export function tokenizeBilingualQuery(text: string): string[] {
+  const matches = text
+    .toLowerCase()
+    .match(/[\u0590-\u05FFa-z0-9]{2,}/g);
+  if (!matches) return [];
+  const unique = new Set<string>();
+  for (const tok of matches) {
+    if (!STOP_WORDS.has(tok)) {
+      unique.add(tok);
+    }
+  }
+  return Array.from(unique);
+}
+
+function getDisplayWikiTitle(file: CachedWikiFile): string {
+  const base = file.path.split("/").pop() ?? file.path;
+  return base.replace(/\.md$/i, "");
+}
+
+const MISSION_QUERY_RE =
+  /(?:^|[^\w\u0590-\u05FF])(?:missions?|daily|weekly|monthly|today|week|month|routines?|schedule|shabbat|[והבלכמש]?(?:משימה|משימות|יומי(?:ת|ות)?|שבועי(?:ת|ות)?|חודשי(?:ת|ות)?|היום|שבוע|חודש|שגרה|שבת))(?![\w\u0590-\u05FF])/i;
+
+/**
+ * Ranks cached Wiki Vault pages by bilingual Hebrew + English keyword overlap
+ * against the user's message, excluding `wiki/INSTRUCTIONS.md`, `wiki/index.md`,
+ * non-markdown files, and `#no-wiki` pages.
+ */
+export function rankWikiFilesForQuery(
+  files: CachedWikiFile[],
+  query: string,
+  maxFiles = MAX_TOP_WIKI_PAGES
+): CachedWikiFile[] {
+  const tokens = tokenizeBilingualQuery(query);
+  const isMissionQuery = MISSION_QUERY_RE.test(query);
+  const candidates = files.filter((f) => {
+    const lower = f.path.toLowerCase();
+    if (!lower.endsWith(".md")) return false;
+    if (lower === "wiki/instructions.md" || lower === "instructions.md") {
+      return false;
+    }
+    if (lower === "wiki/index.md" || lower === "index.md") return false;
+    return true;
+  });
+
+  if (candidates.length === 0 || maxFiles <= 0) return [];
+
+  const scored = candidates
+    .map((file) => {
+      const cleaned = stripNoWikiContent(file.content);
+      if (!cleaned) return null;
+
+      const lowerPath = file.path.toLowerCase();
+      const lowerTitle = getDisplayWikiTitle(file).toLowerCase();
+      const lowerBody = cleaned.toLowerCase();
+
+      let score = 0;
+      for (const tok of tokens) {
+        if (lowerTitle.includes(tok)) score += 6;
+        if (lowerPath.includes(tok)) score += 3;
+        if (lowerBody.includes(tok)) score += 2;
+      }
+      // Small boost for mission trackers only when asking about missions/schedule/routines
+      if (lowerPath.includes("missions/") && isMissionQuery) {
+        score += 0.5;
+      }
+      return { file: { ...file, content: cleaned }, score };
+    })
+    .filter(
+      (item): item is { file: CachedWikiFile; score: number } => item !== null
+    );
+
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return b.file.fetchedAt.localeCompare(a.file.fetchedAt);
+  });
+
+  const positive = scored.filter((s) => s.score > 0);
+  const chosen = positive.length > 0 ? positive : scored;
+  return chosen.slice(0, maxFiles).map((s) => s.file);
+}
+
+function truncateText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, Math.max(0, maxChars - 16)).trimEnd()}\n…[truncated]`;
+}
+
+function todayInTimezone(timezone: string): {
+  today: TZDate;
+  effectiveTz: string;
+} {
+  const candidate = timezone?.trim() || "UTC";
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: candidate });
+    const dt = new TZDate(new Date(), candidate);
+    if (!Number.isNaN(dt.getTime())) {
+      return { today: dt, effectiveTz: candidate };
+    }
+  } catch {
+    // Fall back to UTC below
+  }
+  return {
+    today: new TZDate(new Date(), "UTC"),
+    effectiveTz: "UTC",
+  };
+}
+
+function formatJournalContext(
+  entries: JournalEntry[],
+  timezone: string
+): { text: string; count: number } {
+  const { today } = todayInTimezone(timezone);
+  const cutoff7d = format(subDays(today, 6), "yyyy-MM-dd");
+
+  const recent = entries
+    .filter((entry) => entry.date >= cutoff7d)
+    .sort((a, b) => b.date.localeCompare(a.date));
+
+  const sections: string[] = [];
+  let usedChars = 0;
+  let count = 0;
+
+  for (const entry of recent) {
+    if (lineHasNoWikiTag(entry.title)) continue;
+    const cleaned = stripNoWikiContent(entry.content);
+    if (!cleaned) continue;
+    const header = entry.title.trim()
+      ? `### [[${entry.date}]] — ${entry.title.trim()}`
+      : `### [[${entry.date}]]`;
+    const block = `${header}\n${truncateText(cleaned, 2000)}`;
+    if (usedChars + block.length > MAX_JOURNAL_CONTEXT_CHARS && count > 0) {
+      break;
+    }
+    sections.push(block);
+    usedChars += block.length;
+    count += 1;
+  }
+
+  return {
+    text: sections.join("\n\n"),
+    count,
+  };
+}
+
+function formatTodoTreeContext(
+  rootLists: TodoNode[],
+  childrenByListId: Map<number, TodoNode[]>,
+  missions: MissionsResponse | null
+): { text: string; count: number } {
+  const lines: string[] = [];
+  let count = 0;
+
+  if (rootLists.length > 0) {
+    lines.push("### Active Lists & Tasks");
+    for (const list of rootLists) {
+      count += 1;
+      lines.push(
+        `- [LIST id=${list.id}] ${list.title} (${list.completed_tasks}/${list.total_tasks} done)`
+      );
+      const children = childrenByListId.get(list.id) ?? [];
+      for (const child of children.slice(0, 25)) {
+        count += 1;
+        const kind = child.is_list ? "SUBLIST" : child.is_completed ? "DONE" : "TODO";
+        const due = child.due_date ? ` due=${child.due_date}` : "";
+        lines.push(`  - [${kind} id=${child.id} parent=${list.id}${due}] ${child.title}`);
+      }
+    }
+  }
+
+  if (missions) {
+    const buckets = [missions.daily, missions.weekly, missions.monthly];
+    const missionLines: string[] = [];
+    for (const bucket of buckets) {
+      if (bucket.tasks.length === 0) continue;
+      missionLines.push(
+        `- ${bucket.title}${bucket.mission_period ? ` (${bucket.mission_period})` : ""}:`
+      );
+      for (const task of bucket.tasks) {
+        count += 1;
+        const state = task.is_completed ? "DONE" : "TODO";
+        missionLines.push(`  - [${state} id=${task.id}] ${task.title}`);
+      }
+    }
+    if (missionLines.length > 0) {
+      lines.push("### Routine Missions");
+      lines.push(...missionLines);
+    }
+  }
+
+  return { text: lines.join("\n"), count };
+}
+
+function formatCalendarContext(events: CalendarEvent[]): string {
+  if (events.length === 0) return "";
+  return events
+    .slice(0, 35)
+    .map((ev) => {
+      const when = ev.all_day ? `${ev.start} (all-day)` : `${ev.start} -> ${ev.end}`;
+      const loc = ev.location ? ` @ ${ev.location}` : "";
+      return `- [EVENT id=${ev.id}] ${when}: ${ev.summary}${loc}`;
+    })
+    .join("\n");
+}
+
+export interface AssembledChatContext {
+  systemPrompt: string;
+  stats: {
+    vaultPages: number;
+    journalEntries: number;
+    todoCount: number;
+    calendarEvents: number;
+    hasInstructions: boolean;
+  };
+}
+
+/**
+ * Strictly client-side grounded context assembler.
+ * Reads Wiki Vault and Journal directly from local IndexedDB (0 bytes through Render/Neon),
+ * strips `#no-wiki` entries/sections/paragraphs before submission, and enriches with
+ * live Tasks/Missions and upcoming 7-day Google Calendar events when toggled on.
+ */
+export async function assembleLibrarianContext(params: {
+  userId: number;
+  userTimezone: string;
+  query: string;
+  sources: ChatContextSources;
+  fallbackInstructions?: string;
+  queryClient?: QueryClient;
+  signal?: AbortSignal;
+}): Promise<AssembledChatContext> {
+  const { userId, userTimezone, query, sources, queryClient, signal } = params;
+  const { today, effectiveTz } = todayInTimezone(userTimezone);
+  const todayStr = format(today, "yyyy-MM-dd");
+
+  const fetchCached = <T>(
+    queryKey: readonly unknown[],
+    fetcher: (qSignal?: AbortSignal) => Promise<T>
+  ): Promise<T> => {
+    if (!queryClient) {
+      return fetcher(signal);
+    }
+    return queryClient.fetchQuery({
+      queryKey,
+      queryFn: ({ signal: qSignal }) => fetcher(signal ?? qSignal),
+      staleTime: CONTEXT_QUERY_STALE_MS,
+    });
+  };
+
+  let vaultInstructions = "";
+  let vaultIndex = "";
+  let topVaultPages: CachedWikiFile[] = [];
+
+  if (sources.vault) {
+    try {
+      const files = await listCachedWikiFiles(userId);
+      const instrFile = files.find(
+        (f) =>
+          f.path.toLowerCase() === "wiki/instructions.md" ||
+          f.path.toLowerCase() === "instructions.md"
+      );
+      if (instrFile) {
+        const cleanedInstructions = stripNoWikiContent(instrFile.content);
+        if (cleanedInstructions) {
+          vaultInstructions = truncateText(
+            cleanedInstructions,
+            MAX_INSTRUCTIONS_CHARS
+          );
+        }
+      }
+      const indexFile = files.find(
+        (f) =>
+          f.path.toLowerCase() === "wiki/index.md" ||
+          f.path.toLowerCase() === "index.md"
+      );
+      if (indexFile) {
+        const cleanedIndex = stripNoWikiContent(indexFile.content);
+        if (cleanedIndex) {
+          vaultIndex = truncateText(cleanedIndex, MAX_INDEX_CHARS);
+        }
+      }
+      topVaultPages = rankWikiFilesForQuery(files, query, MAX_TOP_WIKI_PAGES);
+    } catch {
+      // IndexedDB unavailable — continue gracefully without vault context
+    }
+  }
+
+  const fallbackInstr = (params.fallbackInstructions ?? "").trim();
+  const combinedInstructions = [
+    vaultInstructions,
+    fallbackInstr
+      ? `### Synced Fallback Rules\n${truncateText(fallbackInstr, 2000)}`
+      : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+
+  let journalContextText = "";
+  let journalCount = 0;
+  if (sources.journal) {
+    try {
+      const entries = await listLocalEntries(userId);
+      const formatted = formatJournalContext(entries, effectiveTz);
+      journalContextText = formatted.text;
+      journalCount = formatted.count;
+    } catch {
+      // Continue gracefully without journal context
+    }
+  }
+
+  let todoContextText = "";
+  let todoCount = 0;
+  if (sources.tasks) {
+    try {
+      const [rootRes, missionsRes] = await Promise.allSettled([
+        fetchCached(["todos", null], (s) => todosApi.getView(null, s)),
+        fetchCached(["todos", "missions"], (s) => todosApi.getMissions(s)),
+      ]);
+      const rootLists =
+        rootRes.status === "fulfilled" ? rootRes.value.items : [];
+      const missions =
+        missionsRes.status === "fulfilled" ? missionsRes.value : null;
+
+      const childrenByListId = new Map<number, TodoNode[]>();
+      const listSample = rootLists
+        .filter((item) => item.is_list)
+        .slice(0, MAX_LIST_CHILDREN_FETCH);
+      if (listSample.length > 0) {
+        const childResults = await Promise.allSettled(
+          listSample.map(async (list) => ({
+            listId: list.id,
+            view: await fetchCached(["todos", list.id], (s) =>
+              todosApi.getView(list.id, s)
+            ),
+          }))
+        );
+        for (const res of childResults) {
+          if (res.status === "fulfilled") {
+            childrenByListId.set(res.value.listId, res.value.view.items);
+          }
+        }
+      }
+
+      const formatted = formatTodoTreeContext(
+        rootLists,
+        childrenByListId,
+        missions
+      );
+      todoContextText = formatted.text;
+      todoCount = formatted.count;
+    } catch {
+      // Partial fallback
+    }
+  }
+
+  let calendarContextText = "";
+  let calendarCount = 0;
+  if (sources.calendar) {
+    try {
+      const startIso = new TZDate(
+        today.getFullYear(),
+        today.getMonth(),
+        today.getDate(),
+        0,
+        0,
+        0,
+        effectiveTz
+      ).toISOString();
+      const endDate = addDays(today, 7);
+      const endIso = new TZDate(
+        endDate.getFullYear(),
+        endDate.getMonth(),
+        endDate.getDate(),
+        23,
+        59,
+        59,
+        effectiveTz
+      ).toISOString();
+      const events = await fetchCached(
+        ["calendar", "events", "chat-7d", startIso, endIso],
+        (s) => calendarApi.listEvents(startIso, endIso, s)
+      );
+      calendarContextText = formatCalendarContext(events);
+      calendarCount = events.length;
+    } catch {
+      // Gracefully omit when Google Calendar is unconnected or returns 401
+    }
+  }
+
+  // Assemble vault pages within budget
+  const vaultPageBlocks: string[] = [];
+  let vaultChars = vaultIndex.length;
+  for (const page of topVaultPages) {
+    const snippet = truncateText(page.content, MAX_SINGLE_PAGE_CHARS);
+    const block = `### [[${getDisplayWikiTitle(page)}]] (${page.path})\n${snippet}`;
+    if (vaultChars + block.length > MAX_VAULT_CONTEXT_CHARS && vaultPageBlocks.length > 0) {
+      break;
+    }
+    vaultPageBlocks.push(block);
+    vaultChars += block.length;
+  }
+
+  const promptSections: string[] = [
+    `You are the user's personal Endeavor AI Librarian.`,
+    `Today's local date is ${todayStr} (timezone: ${effectiveTz}).`,
+    [
+      "Core Guidelines:",
+      "- Ground answers in the user's provided Wiki Vault, Journal, Tasks, and Calendar context. Never fabricate private details.",
+      "- Preserve the user's natural language (Hebrew, English, or bilingual) naturally without forced translation.",
+      "- Cite relevant wiki pages using [[Page Name]] and daily journal dates using [[YYYY-MM-DD]].",
+      "- Never expose or request content marked #no-wiki.",
+      "- Keep replies clear, warm, concise, and formatted in clean Markdown.",
+      "",
+      "Structured Inline Actions:",
+      "- ONLY when the user explicitly asks to create/update/delete a task or calendar event, or gives you a persistent behavioral instruction to remember for future chats/Librarian runs, append a single fenced ```endeavor-actions``` JSON block at the very end of your reply:",
+      "```endeavor-actions",
+      '{ "actions": [ ... ] }',
+      "```",
+      "- Supported action schemas:",
+      '  - {"type":"todo_create","title":"...","parent_id":123,"is_list":false,"due_date":"YYYY-MM-DD","reason":"..."} (Note: root items with parent_id=null MUST have is_list=true; regular tasks MUST specify an existing list parent_id)',
+      '  - {"type":"todo_update","node_id":123,"title":"...","is_completed":true,"due_date":"YYYY-MM-DD","reason":"..."}',
+      '  - {"type":"todo_delete","node_id":123,"title":"...","reason":"..."}',
+      '  - {"type":"calendar_create","summary":"...","start":"ISO-8601 or YYYY-MM-DD","end":"ISO-8601 or YYYY-MM-DD","all_day":false,"location":"...","description":"...","reason":"..."}',
+      '  - {"type":"calendar_update","event_id":"...","summary":"...","start":"...","end":"...","all_day":false,"reason":"..."}',
+      '  - {"type":"calendar_delete","event_id":"...","summary":"...","reason":"..."}',
+      '  - {"type":"rulebook_append","rule_section":"General Behavior | Missions & Actions | Style & Language","rule_lines":["..."],"reason":"..."}',
+      "- When no action is needed, respond with normal Markdown prose and NO endeavor-actions block.",
+    ].join("\n"),
+  ];
+
+  if (combinedInstructions) {
+    promptSections.push(
+      `=== USER LIBRARIAN INSTRUCTIONS (wiki/INSTRUCTIONS.md) ===\nFollow these persistent user preferences unless they conflict with #no-wiki privacy rules:\n\n${combinedInstructions}`
+    );
+  }
+
+  if (vaultIndex || vaultPageBlocks.length > 0) {
+    const parts: string[] = [];
+    if (vaultIndex) parts.push(`### Vault Index (wiki/index.md)\n${vaultIndex}`);
+    if (vaultPageBlocks.length > 0) parts.push(vaultPageBlocks.join("\n\n"));
+    promptSections.push(`=== WIKI VAULT CONTEXT ===\n${parts.join("\n\n")}`);
+  }
+
+  if (journalContextText) {
+    promptSections.push(
+      `=== RECENT JOURNAL ENTRIES (Last 7 Days, #no-wiki stripped) ===\n${journalContextText}`
+    );
+  }
+
+  if (todoContextText) {
+    promptSections.push(`=== LIVE TASKS & MISSIONS ===\n${todoContextText}`);
+  }
+
+  if (calendarContextText) {
+    promptSections.push(
+      `=== UPCOMING GOOGLE CALENDAR (Next 7 Days) ===\n${calendarContextText}`
+    );
+  }
+
+  return {
+    systemPrompt: promptSections.join("\n\n"),
+    stats: {
+      vaultPages: vaultPageBlocks.length,
+      journalEntries: journalCount,
+      todoCount,
+      calendarEvents: calendarCount,
+      hasInstructions: Boolean(combinedInstructions),
+    },
+  };
+}

@@ -1,5 +1,14 @@
 import { delMany, get, getMany, keys, set, setMany } from "idb-keyval";
 
+export const WIKI_LOCAL_UPDATED_EVENT = "endeavor:wiki-local-updated";
+
+export function notifyLocalWikiUpdated(userId: number, path?: string): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(
+    new CustomEvent(WIKI_LOCAL_UPDATED_EVENT, { detail: { userId, path } })
+  );
+}
+
 export interface CachedWikiFile {
   path: string; // e.g., "wiki/projects/endeavor.md" or "wiki/vault.json"
   sha: string;

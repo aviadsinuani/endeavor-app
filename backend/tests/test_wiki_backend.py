@@ -2189,3 +2189,193 @@ def test_endeavor_client_submit_actions_non_idempotent_no_retry_and_mission_drif
         )
     assert written_b == []
     assert daily_doc.read_text(encoding="utf-8") == "# Original Daily Missions\n"
+
+
+def test_compile_wiki_reads_user_instructions_and_blocks_overwrites(tmp_path):
+    from datetime import datetime, timezone
+
+    cw = _load_compile_wiki_module()
+    ws = _load_web_search_module()
+
+    # 1. Starter template wiki/INSTRUCTIONS.md exists with expected structure
+    starter_path = (
+        Path(__file__).resolve().parents[2]
+        / "wiki-vault-template"
+        / "wiki"
+        / "INSTRUCTIONS.md"
+    )
+    assert starter_path.is_file()
+    starter_text = starter_path.read_text(encoding="utf-8")
+    assert "type: hub" in starter_text
+    assert "## General Behavior" in starter_text
+    assert "## Missions & Actions" in starter_text
+    assert "## Style & Language" in starter_text
+
+    # 2. wiki/INSTRUCTIONS.md is strictly protected against AI overwrites (any casing)
+    assert "wiki/instructions.md" in cw._PROTECTED_WIKI_PATHS
+    for candidate in ("wiki/INSTRUCTIONS.md", "wiki/instructions.md", "wiki/Instructions.md"):
+        with pytest.raises(cw.UnsafeWikiPathError):
+            cw.normalize_and_check_rel_path(candidate)
+        with pytest.raises(ValidationError):
+            cw.WikiCompileOutput.model_validate(
+                {
+                    "updates": [
+                        {
+                            "path": candidate,
+                            "content": "# Hijacked rules\n",
+                            "summary": "Attempted overwrite",
+                        }
+                    ]
+                }
+            )
+
+    # 3. Build a test vault with custom wiki/INSTRUCTIONS.md
+    wiki = tmp_path / "wiki"
+    (wiki / "skills").mkdir(parents=True)
+    (wiki / "missions").mkdir(parents=True)
+    (wiki / "topics").mkdir(parents=True)
+    (wiki / "SCHEMA.md").write_text("# Schema\n", encoding="utf-8")
+    (wiki / "vault.json").write_text('{"archetypes": {}, "folders": {}}', encoding="utf-8")
+    (wiki / "index.md").write_text("# Index\n", encoding="utf-8")
+    (wiki / "log.md").write_text("# Librarian Log\n", encoding="utf-8")
+    for skill in ("ingest", "enrich", "lint", "synthesize", "actions", "missions"):
+        (wiki / "skills" / f"{skill}.md").write_text(f"# Skill {skill}\n", encoding="utf-8")
+    (wiki / "missions" / "daily.md").write_text("# Daily Missions\n", encoding="utf-8")
+    (wiki / "topics" / "focus.md").write_text(
+        "---\ntype: concept\nupdated: 2026-12-30\n---\n# Deep Focus\n\nWork deeply.\n",
+        encoding="utf-8",
+    )
+
+    custom_rule = "RULE_TOKEN_99: Keep Hebrew task names untranslated and max 3 daily missions."
+    (wiki / "INSTRUCTIONS.md").write_text(
+        f"---\ntype: hub\n---\n# Librarian Instructions\n\n- {custom_rule}\n",
+        encoding="utf-8",
+    )
+
+    # 3a. ingest, lint, synthesize inject USER LIBRARIAN INSTRUCTIONS and skip duplicating in EXISTING WIKI FILES
+    for mode in ("ingest", "lint", "synthesize"):
+        sys_prompt, usr_prompt = cw._build_prompt(tmp_path, mode, {})
+        assert "=== USER LIBRARIAN INSTRUCTIONS (wiki/INSTRUCTIONS.md) ===" in sys_prompt
+        assert custom_rule in sys_prompt
+        assert "--- FILE: wiki/INSTRUCTIONS.md ---" not in usr_prompt
+
+    # 3b. enrich injects USER LIBRARIAN INSTRUCTIONS in Pass 1 & Pass 2 and never selects INSTRUCTIONS.md for enrich
+    candidates = cw.select_enrich_candidates(tmp_path, max_pages=10, force_enrich=True)
+    assert all(rel.lower() != "wiki/instructions.md" for rel, _ in candidates)
+
+    cfg = cw.resolve_ai_config({"GEMINI_API_KEY": "gem-test-key"})
+    captured_enrich_systems: list[str] = []
+    enrich_replies = iter(
+        [
+            json.dumps({"queries": ["deep work focus research"], "skip_reason": ""}),
+            json.dumps(
+                {
+                    "annotations": "> [!librarian] Focus Context\n> Grounded summary citing [Focus](https://example.org/focus).",
+                    "summary": "Enriched focus page",
+                    "skip_reason": "",
+                }
+            ),
+        ]
+    )
+
+    def _fake_enrich_completion(**kw):
+        captured_enrich_systems.append(kw["messages"][0]["content"])
+        return types.SimpleNamespace(
+            choices=[
+                types.SimpleNamespace(
+                    message=types.SimpleNamespace(content=next(enrich_replies))
+                )
+            ]
+        )
+
+    fake_results = [
+        ws.SearchResult(
+            title="Focus",
+            url="https://example.org/focus",
+            snippet="Deep focus improves output.",
+            source="wikipedia",
+        )
+    ]
+    with patch.dict(
+        sys.modules,
+        {"litellm": types.SimpleNamespace(completion=_fake_enrich_completion)},
+    ):
+        written_enrich = cw.run_enrich_mode(
+            tmp_path,
+            cfg=cfg,
+            max_pages=5,
+            search_fn=lambda _q: fake_results,
+        )
+    assert "wiki/topics/focus.md" in written_enrich
+    assert len(captured_enrich_systems) == 2
+    for sp in captured_enrich_systems:
+        assert "=== USER LIBRARIAN INSTRUCTIONS (wiki/INSTRUCTIONS.md) ===" in sp
+        assert custom_rule in sp
+
+    # 3c. actions & missions both inject USER LIBRARIAN INSTRUCTIONS
+    fake_client = MagicMock()
+    fake_client.get_context.return_value = {
+        "timezone": "Asia/Jerusalem",
+        "todos": [],
+        "missions": {
+            "daily": {"mission_period": None, "total_tasks": 0, "tasks": []},
+            "weekly": {"mission_period": None, "total_tasks": 0, "tasks": []},
+            "monthly": {"mission_period": None, "total_tasks": 0, "tasks": []},
+        },
+        "calendar_connected": False,
+        "upcoming_events": [],
+        "pending_proposals": [],
+    }
+    fake_client.push_missions.return_value = {
+        "created_count": 1,
+        "skipped_existing": False,
+        "rotated_count": 0,
+    }
+
+    captured_agent_systems: list[str] = []
+    agent_replies = iter(
+        [
+            json.dumps({"actions": [], "log_entry": "No actions"}),
+            json.dumps(
+                {
+                    "missions": [{"title": "Review vault", "reason": "Daily routine"}],
+                    "vault_updates": [],
+                    "log_entry": "Planned daily",
+                }
+            ),
+        ]
+    )
+
+    def _fake_agent_completion(**kw):
+        captured_agent_systems.append(kw["messages"][0]["content"])
+        return types.SimpleNamespace(
+            choices=[
+                types.SimpleNamespace(
+                    message=types.SimpleNamespace(content=next(agent_replies))
+                )
+            ]
+        )
+
+    with patch.dict(
+        sys.modules,
+        {"litellm": types.SimpleNamespace(completion=_fake_agent_completion)},
+    ):
+        cw.run_actions_mode(tmp_path, cfg=cfg, client=fake_client, dry_run=True)
+        cw.run_missions_mode(
+            tmp_path,
+            cfg=cfg,
+            client=fake_client,
+            cadence="daily",
+            dry_run=True,
+            now_utc=datetime(2026, 12, 30, 6, 0, tzinfo=timezone.utc),
+        )
+
+    assert len(captured_agent_systems) == 2
+    for sp in captured_agent_systems:
+        assert "=== USER LIBRARIAN INSTRUCTIONS (wiki/INSTRUCTIONS.md) ===" in sp
+        assert custom_rule in sp
+
+    # 4. Graceful behavior when wiki/INSTRUCTIONS.md does not exist
+    (wiki / "INSTRUCTIONS.md").unlink()
+    sys_no_inst, _ = cw._build_prompt(tmp_path, "ingest", {})
+    assert "USER LIBRARIAN INSTRUCTIONS" not in sys_no_inst

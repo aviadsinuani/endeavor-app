@@ -20,6 +20,7 @@ from ..auth import (
 from ..database import get_session
 from ..services.agent_service import serialize_agent_key
 from ..services.github_pat import GITHUB_WIKI_PROVIDER_KEY, disconnect_github
+from ..services.llm_chat_broker import disconnect_llm_chat
 from ..google_calendar import disconnect_calendar
 from ..google_drive import disconnect_drive
 from ..models import AgentActionProposal, AgentApiKey, OAuthToken, TodoNode, User
@@ -32,11 +33,14 @@ from ..schemas import (
     AgentApiKeyCreatedResponse,
     AgentApiKeyRead,
     AgentApiKeyUpdate,
+    ChatPreferences,
+    ChatPreferencesUpdate,
     JournalPreferences,
     JournalPreferencesUpdate,
     UserRead,
     WikiPreferences,
     WikiPreferencesUpdate,
+    resolve_chat_prefs,
     resolve_journal_prefs,
     resolve_wiki_prefs,
 )
@@ -107,6 +111,27 @@ def update_wiki_preferences(
     return current_user
 
 
+@router.patch("/chat-preferences", response_model=UserRead)
+def update_chat_preferences(
+    payload: ChatPreferencesUpdate,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> User:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
+    current_prefs = resolve_chat_prefs(current_user.chat_prefs).model_dump()
+    updates = payload.model_dump(exclude_unset=True, exclude_none=True)
+    merged = ChatPreferences.model_validate({**current_prefs, **updates})
+    current_user.chat_prefs = merged.model_dump_json()
+
+    session.add(current_user)
+    session.commit()
+    session.refresh(current_user)
+    return current_user
+
+
 @router.post("/password", status_code=status.HTTP_204_NO_CONTENT)
 def change_password(
     payload: AccountPasswordChange,
@@ -170,6 +195,7 @@ def export_account_data(
                 current_user.journal_prefs
             ).model_dump(),
             "wiki_prefs": resolve_wiki_prefs(current_user.wiki_prefs).model_dump(),
+            "chat_prefs": resolve_chat_prefs(current_user.chat_prefs).model_dump(),
         },
         "lists": build_export_tree(nodes),
     }
@@ -198,11 +224,12 @@ def delete_account(
             detail="Incorrect password",
         )
 
-    # Best-effort revoke & remove upstream Google / GitHub integration tokens first
+    # Best-effort revoke & remove upstream Google / GitHub / BYOK AI integration tokens first
     disconnect_calendar(session, user_id)
     disconnect_drive(session, user_id)
     disconnect_github(session, user_id)
     disconnect_github(session, user_id, provider_key=GITHUB_WIKI_PROVIDER_KEY)
+    disconnect_llm_chat(session, user_id)
 
     # Remove agent keys, proposals, OAuth tokens & break self-referencing links before deleting todos
     session.exec(

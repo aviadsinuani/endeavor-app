@@ -342,6 +342,87 @@ def resolve_wiki_prefs(raw: Any) -> WikiPreferences:
         return WikiPreferences()
 
 
+ChatTheme = Literal[
+    "default",
+    "medieval",
+    "monk",
+    "reinette",
+    "crane",
+    "azik",
+    "doll",
+    "hela",
+    "lantern",
+]
+
+
+class ChatPreferences(BaseModel):
+    theme: ChatTheme = "default"
+    stage_collapsed: bool = False
+    auto_apply_safe: bool = False
+    fallback_instructions: str = Field(default="", max_length=4000)
+
+
+class ChatPreferencesUpdate(BaseModel):
+    theme: Optional[ChatTheme] = None
+    stage_collapsed: Optional[bool] = None
+    auto_apply_safe: Optional[bool] = None
+    fallback_instructions: Optional[str] = Field(default=None, max_length=4000)
+
+
+def resolve_chat_prefs(raw: Any) -> ChatPreferences:
+    """Resolve stored JSON string (or None / dict) into validated ChatPreferences."""
+    if isinstance(raw, ChatPreferences):
+        return raw
+    if not raw:
+        return ChatPreferences()
+    data: Any = raw
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            return ChatPreferences()
+    if not isinstance(data, dict):
+        return ChatPreferences()
+    try:
+        return ChatPreferences.model_validate(data)
+    except ValidationError:
+        return ChatPreferences()
+
+
+LlmProvider = Literal["gemini", "groq", "openrouter", "openai", "custom"]
+
+
+class ChatProviderConnectRequest(BaseModel):
+    provider: LlmProvider
+    api_key: Optional[str] = Field(default=None, max_length=512)
+    model: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)
+    ]
+    fallback_model: Optional[
+        Annotated[str, StringConstraints(strip_whitespace=True, max_length=160)]
+    ] = None
+    api_base: Optional[
+        Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)]
+    ] = None
+
+
+class ChatProviderStatusResponse(BaseModel):
+    connected: bool
+    provider: Optional[LlmProvider] = None
+    model: Optional[str] = None
+    fallback_model: Optional[str] = None
+    api_base: Optional[str] = None
+    key_hint: Optional[str] = None
+
+
+class ChatProviderTokenResponse(BaseModel):
+    provider: LlmProvider
+    api_key: str
+    model: str
+    fallback_model: Optional[str] = None
+    api_base: Optional[str] = None
+
+
 class UserRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -351,6 +432,7 @@ class UserRead(BaseModel):
     timezone: str
     journal_prefs: JournalPreferences = Field(default_factory=JournalPreferences)
     wiki_prefs: WikiPreferences = Field(default_factory=WikiPreferences)
+    chat_prefs: ChatPreferences = Field(default_factory=ChatPreferences)
     created_at: datetime
 
     @field_validator("journal_prefs", mode="before")
@@ -362,6 +444,11 @@ class UserRead(BaseModel):
     @classmethod
     def _parse_wiki_prefs(cls, value: Any) -> WikiPreferences:
         return resolve_wiki_prefs(value)
+
+    @field_validator("chat_prefs", mode="before")
+    @classmethod
+    def _parse_chat_prefs(cls, value: Any) -> ChatPreferences:
+        return resolve_chat_prefs(value)
 
 
 class AuthMeResponse(BaseModel):
