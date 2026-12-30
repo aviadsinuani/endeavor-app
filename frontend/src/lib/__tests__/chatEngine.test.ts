@@ -1518,16 +1518,25 @@ describe("Stage 24B — Chat Privacy (#no-wiki), LLM Client, IndexedDB, Vault Wr
       );
       globalThis.fetch = fetchMock as unknown as typeof fetch;
 
+      const sleepSpy = vi.fn(async () => {});
+      const statuses: string[] = [];
       const res = await sendLibrarianChatMessage({
         systemPrompt: "Sys",
         messages: [{ role: "user", content: "Hello" }],
         tokenOverride: token,
         attemptTimeoutMs: 25,
+        onStatus: (m) => statuses.push(m),
+        sleepFn: sleepSpy,
       });
 
       expect(res.modelUsed).toBe("gemini-2.5-flash");
       expect(res.reply).toBe("Recovered via fallback after timeout");
+      // Immediate failover on 408 timeout without backoff sleep (1 primary + 1 fallback)
       expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(sleepSpy).not.toHaveBeenCalled();
+      expect(statuses).toEqual([
+        "Gemini timed out — switching to gemini-2.5-flash…",
+      ]);
 
       // Caller Stop (AbortController.abort) must immediately throw AbortError without failover
       const callerAbort = new AbortController();
@@ -1633,6 +1642,412 @@ describe("Stage 24B — Chat Privacy (#no-wiki), LLM Client, IndexedDB, Vault Wr
       );
       // Oldest line was dropped wholesale rather than sliced mid-word
       expect(merged).not.toContain("Rule number 01");
+    });
+  });
+
+  describe("Stage 25A — Multi-Provider Failover Chain & Chat-Tuned Exponential Backoff", () => {
+    it("retries transient 503 up to 2 times with exponential backoff + jitter and emits live status", async () => {
+      const token: ChatProviderToken = {
+        provider: "gemini",
+        api_key: "AQ.BackoffKey",
+        model: "gemini-3.5-flash-lite",
+        fallback_model: null,
+        api_base: null,
+        providers: [
+          {
+            id: "p1",
+            provider: "gemini",
+            api_key: "AQ.BackoffKey",
+            model: "gemini-3.5-flash-lite",
+            fallback_model: null,
+            api_base: null,
+          },
+        ],
+      };
+
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ error: { message: "Overloaded" } }), {
+            status: 503,
+          })
+        )
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ error: { message: "Still busy" } }), {
+            status: 503,
+          })
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: "Back online!" }] } }],
+            }),
+            { status: 200 }
+          )
+        );
+      globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+      const delays: number[] = [];
+      const statuses: string[] = [];
+      const res = await sendLibrarianChatMessage({
+        systemPrompt: "Sys",
+        messages: [{ role: "user", content: "Ping" }],
+        tokenOverride: token,
+        onStatus: (m) => statuses.push(m),
+        sleepFn: async (ms) => {
+          delays.push(ms);
+        },
+      });
+
+      expect(res.reply).toBe("Back online!");
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(delays).toHaveLength(2);
+      expect(delays[0]).toBeGreaterThanOrEqual(1000);
+      expect(delays[0]).toBeLessThanOrEqual(1200);
+      expect(delays[1]).toBeGreaterThanOrEqual(2000);
+      expect(delays[1]).toBeLessThanOrEqual(2400);
+      expect(statuses).toEqual([
+        "Gemini busy — retrying (1/2)…",
+        "Gemini busy — retrying (2/2)…",
+      ]);
+    });
+
+    it("does NOT misclassify upstream LlmProviderApiError 'aborted' messages on 503 as client aborts", async () => {
+      const token: ChatProviderToken = {
+        provider: "gemini",
+        api_key: "AQ.UpstreamAbort",
+        model: "gemini-3.5-flash-lite",
+        fallback_model: null,
+        api_base: null,
+        providers: [
+          {
+            id: "p1",
+            provider: "gemini",
+            api_key: "AQ.UpstreamAbort",
+            model: "gemini-3.5-flash-lite",
+            fallback_model: null,
+            api_base: null,
+          },
+          {
+            id: "p2",
+            provider: "groq",
+            api_key: "gsk_secondary",
+            model: "llama-3.3-70b-versatile",
+            fallback_model: null,
+            api_base: null,
+          },
+        ],
+      };
+
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              error: { message: "gRPC ABORTED: request aborted upstream" },
+            }),
+            { status: 503 }
+          )
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              error: { message: "gRPC ABORTED: request aborted upstream" },
+            }),
+            { status: 503 }
+          )
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              error: { message: "gRPC ABORTED: request aborted upstream" },
+            }),
+            { status: 503 }
+          )
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              choices: [{ message: { content: "Recovered on Groq!" } }],
+            }),
+            { status: 200 }
+          )
+        );
+      globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+      const statuses: string[] = [];
+      const res = await sendLibrarianChatMessage({
+        systemPrompt: "Sys",
+        messages: [{ role: "user", content: "Hello" }],
+        tokenOverride: token,
+        onStatus: (m) => statuses.push(m),
+        sleepFn: async () => {},
+      });
+
+      expect(res.reply).toBe("Recovered on Groq!");
+      expect(res.modelUsed).toBe("llama-3.3-70b-versatile");
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+      expect(statuses).toContain("Gemini unavailable — switching to Groq…");
+    });
+
+    it("fails over immediately without backoff on 429 across Gemini -> Groq -> OpenRouter", async () => {
+      const token: ChatProviderToken = {
+        provider: "gemini",
+        api_key: "AQ.Primary",
+        model: "gemini-3.5-flash-lite",
+        fallback_model: null,
+        api_base: null,
+        providers: [
+          {
+            id: "p1",
+            provider: "gemini",
+            api_key: "AQ.Primary",
+            model: "gemini-3.5-flash-lite",
+            fallback_model: null,
+            api_base: null,
+          },
+          {
+            id: "p2",
+            provider: "groq",
+            api_key: "gsk_second",
+            model: "llama-3.3-70b-versatile",
+            fallback_model: null,
+            api_base: null,
+          },
+          {
+            id: "p3",
+            provider: "openrouter",
+            api_key: "sk-or-third",
+            model: "openrouter/free",
+            fallback_model: null,
+            api_base: null,
+          },
+        ],
+      };
+
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ error: { message: "Quota" } }), {
+            status: 429,
+          })
+        )
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ error: { message: "Rate limit" } }), {
+            status: 429,
+          })
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              choices: [{ message: { content: "Answered via OpenRouter!" } }],
+            }),
+            { status: 200 }
+          )
+        );
+      globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+      const sleepSpy = vi.fn(async () => {});
+      const statuses: string[] = [];
+      const res = await sendLibrarianChatMessage({
+        systemPrompt: "Sys",
+        messages: [{ role: "user", content: "Plan week" }],
+        tokenOverride: token,
+        onStatus: (m) => statuses.push(m),
+        sleepFn: sleepSpy,
+      });
+
+      expect(res.reply).toBe("Answered via OpenRouter!");
+      expect(res.modelUsed).toBe("openrouter/free");
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(sleepSpy).not.toHaveBeenCalled();
+      expect(statuses).toEqual([
+        "Gemini rate-limited — switching to Groq…",
+        "Groq rate-limited — switching to OpenRouter…",
+      ]);
+    });
+
+    it("on 401 primary skips same-entry fallback and fails over to secondary without clearing RAM cache; clears cache only if all candidates 401", async () => {
+      const multiToken: ChatProviderToken = {
+        provider: "gemini",
+        api_key: "AQ.BadPrimaryKey",
+        model: "gemini-3.5-flash-lite",
+        fallback_model: "gemini-2.5-flash",
+        api_base: null,
+        providers: [
+          {
+            id: "p1",
+            provider: "gemini",
+            api_key: "AQ.BadPrimaryKey",
+            model: "gemini-3.5-flash-lite",
+            fallback_model: "gemini-2.5-flash",
+            api_base: null,
+          },
+          {
+            id: "p2",
+            provider: "groq",
+            api_key: "gsk_GoodBackup",
+            model: "llama-3.3-70b-versatile",
+            fallback_model: null,
+            api_base: null,
+          },
+        ],
+      };
+      apiMocks.mintProviderToken.mockResolvedValue(multiToken);
+
+      const fetchMock = vi
+        .fn()
+        // Turn 1: Gemini 401 -> skips gemini-2.5-flash -> Groq 200
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ error: { message: "Bad key" } }), {
+            status: 401,
+          })
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              choices: [{ message: { content: "Groq backup ok" } }],
+            }),
+            { status: 200 }
+          )
+        )
+        // Turn 2: both Gemini and Groq return 401 -> RAM cache cleared
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ error: { message: "Bad key 1" } }), {
+            status: 401,
+          })
+        )
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ error: { message: "Bad key 2" } }), {
+            status: 401,
+          })
+        )
+        // Turn 3: fresh token minted after cache clear
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: "Fresh mint ok" }] } }],
+            }),
+            { status: 200 }
+          )
+        );
+      globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+      const statuses: string[] = [];
+      const r1 = await sendLibrarianChatMessage({
+        systemPrompt: "Sys",
+        messages: [{ role: "user", content: "Turn 1" }],
+        onStatus: (m) => statuses.push(m),
+      });
+      expect(r1.reply).toBe("Groq backup ok");
+      expect(r1.modelUsed).toBe("llama-3.3-70b-versatile");
+      // Only 2 fetches (Gemini primary + Groq), NOT gemini-2.5-flash!
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(statuses).toEqual(["Gemini auth failed — switching to Groq…"]);
+      expect(apiMocks.mintProviderToken).toHaveBeenCalledTimes(1);
+
+      // Turn 2: RAM token was NOT cleared by Turn 1, so mintProviderToken is STILL 1
+      await expect(
+        sendLibrarianChatMessage({
+          systemPrompt: "Sys",
+          messages: [{ role: "user", content: "Turn 2" }],
+        })
+      ).rejects.toBeInstanceOf(LlmProviderApiError);
+      expect(apiMocks.mintProviderToken).toHaveBeenCalledTimes(1);
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+
+      // Turn 3: Turn 2 had ALL candidates return 401, so RAM cache WAS cleared -> re-mints!
+      const r3 = await sendLibrarianChatMessage({
+        systemPrompt: "Sys",
+        messages: [{ role: "user", content: "Turn 3" }],
+      });
+      expect(r3.reply).toBe("Fresh mint ok");
+      expect(apiMocks.mintProviderToken).toHaveBeenCalledTimes(2);
+    });
+
+    it("cancels mid-backoff cleanly when caller AbortSignal fires", async () => {
+      const token: ChatProviderToken = {
+        provider: "gemini",
+        api_key: "AQ.AbortMidSleep",
+        model: "gemini-3.5-flash-lite",
+        fallback_model: "gemini-2.5-flash",
+        api_base: null,
+      };
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ error: { message: "Busy" } }), {
+          status: 503,
+        })
+      );
+      globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+      const controller = new AbortController();
+      const promise = sendLibrarianChatMessage({
+        systemPrompt: "Sys",
+        messages: [{ role: "user", content: "Stop during sleep" }],
+        tokenOverride: token,
+        signal: controller.signal,
+        onStatus: () => {
+          // Abort immediately when entering backoff sleep
+          controller.abort();
+        },
+      });
+
+      await expect(promise).rejects.toMatchObject({ name: "AbortError" });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("deduplicates aliased primary and fallback_model pairs after provider normalization", async () => {
+      const aliasedToken: ChatProviderToken = {
+        provider: "gemini",
+        api_key: "AQ.AliasKey",
+        model: "gemini/gemini-2.5-flash",
+        fallback_model: "gemini-2.5-flash",
+        api_base: null,
+        providers: [
+          {
+            id: "p1",
+            provider: "gemini",
+            api_key: "AQ.AliasKey",
+            model: "gemini/gemini-2.5-flash",
+            fallback_model: "gemini-2.5-flash",
+            api_base: null,
+          },
+          {
+            id: "p2",
+            provider: "openrouter",
+            api_key: "sk-or-alias",
+            model: "openrouter/google/gemini-2.5-flash",
+            fallback_model: "google/gemini-2.5-flash",
+            api_base: null,
+          },
+        ],
+      };
+
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ error: { message: "Rate limited" } }), {
+            status: 429,
+          })
+        )
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ error: { message: "Rate limited" } }), {
+            status: 429,
+          })
+        );
+      globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+      await expect(
+        sendLibrarianChatMessage({
+          systemPrompt: "Sys",
+          messages: [{ role: "user", content: "Check dedupe" }],
+          tokenOverride: aliasedToken,
+          sleepFn: async () => {},
+        })
+      ).rejects.toBeInstanceOf(LlmProviderApiError);
+
+      // Each entry's aliased fallback_model must be deduplicated -> exactly 2 calls total, not 4
+      expect(fetchMock).toHaveBeenCalledTimes(2);
     });
   });
 });

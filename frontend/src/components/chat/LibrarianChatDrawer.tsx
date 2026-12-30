@@ -147,6 +147,7 @@ export default function LibrarianChatDrawer({
 
   const [inputText, setInputText] = useState("");
   const [sending, setSending] = useState(false);
+  const [sendingStatus, setSendingStatus] = useState<string | null>(null);
   const [busyActionIds, setBusyActionIds] = useState<Set<string>>(
     () => new Set()
   );
@@ -245,6 +246,7 @@ export default function LibrarianChatDrawer({
     abortRef.current?.abort();
     abortRef.current = null;
     setSending(false);
+    setSendingStatus(null);
     setBusyActionIds(new Set());
     setThreadsLoaded(false);
     void listChatThreads(user.id)
@@ -306,7 +308,7 @@ export default function LibrarianChatDrawer({
       el.scrollTop = el.scrollHeight;
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [open, activeThread.id, activeThread.messages.length, sending]);
+  }, [open, activeThread.id, activeThread.messages.length, sending, sendingStatus]);
 
   // Close overlays when drawer closes
   useEffect(() => {
@@ -664,6 +666,7 @@ export default function LibrarianChatDrawer({
       const controller = new AbortController();
       abortRef.current = controller;
       setSending(true);
+      setSendingStatus(null);
 
       try {
         const ctx = await assembleLibrarianContext({
@@ -680,6 +683,11 @@ export default function LibrarianChatDrawer({
           systemPrompt: ctx.systemPrompt,
           messages: historyTurns,
           signal: controller.signal,
+          onStatus: (message) => {
+            if (!controller.signal.aborted) {
+              setSendingStatus(message);
+            }
+          },
         });
 
         const botMsgId = generateMessageId();
@@ -783,6 +791,7 @@ export default function LibrarianChatDrawer({
           abortRef.current = null;
         }
         setSending(false);
+        setSendingStatus(null);
       }
     },
     [
@@ -807,6 +816,7 @@ export default function LibrarianChatDrawer({
 
   const handleStopSending = useCallback(() => {
     abortRef.current?.abort();
+    setSendingStatus(null);
   }, []);
 
   const handleNewThread = useCallback(() => {
@@ -1207,9 +1217,11 @@ export default function LibrarianChatDrawer({
               })}
 
               {sending && (
-                <div className="chat-thinking">
+                <div className="chat-thinking" role="status" aria-live="polite">
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>{styleMeta.name} is thinking…</span>
+                  <span>
+                    {sendingStatus || `${styleMeta.name} is thinking…`}
+                  </span>
                 </div>
               )}
             </>

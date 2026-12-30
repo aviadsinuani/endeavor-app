@@ -1485,5 +1485,72 @@ Goal: Strip remaining dead code, reduce bundle bloat, and replace hand-rolled ut
   - Make `api_key` optional on `ChatProviderConnectRequest` (`Optional[str] = Field(default=None, max_length=512)`). When omitted/blank on `POST /api/chat/provider/connect`, reuse the existing encrypted key only if a config already exists for the same `provider` (otherwise return HTTP 400 requiring an API key); if `provider` changes or no key is stored, require a new `api_key`.
   - Update `ChatProviderCard.tsx` so editing an already-connected provider with the same provider selected allows leaving the API key field blank to keep the saved key (with clear helper text and `required` toggled dynamically when provider changes or not yet connected). Add backend tests for same-provider metadata update without key and provider-change requiring key.
 
+---
+
+## Phase 25: Multi-Provider Chat Failover & Direct Library Read/Write
+**Goal:** Give Direct Librarian Chat the same multi-provider resilience as the automated AI Wiki Librarian (ordered cross-provider fallback chain + chat-tuned exponential backoff) and full direct Library Read + Write actions (`wiki_create`, `wiki_update`, `wiki_delete`) gated behind an explicit **Approve / Edit / Dismiss** card. **Zero database migrations required** — the existing Fernet-encrypted `OAuthToken("llm_chat")` JSON blob stores the ordered provider chain backward-compatibly.
+
+### Stage 25A: Multi-Provider Chat Failover Chain & Chat-Tuned Exponential Backoff
+- [x] **Backward-compatible multi-provider credential broker (`backend/app/services/llm_chat_broker.py`, `backend/app/schemas.py`, `backend/app/routers/chat.py`, `backend/tests/test_chat_broker.py`):**
+  - Extend the Fernet-encrypted `llm_chat` JSON payload in `OAuthToken` to store an ordered `providers` list (`1..6` entries), where each entry has `{ id, provider, api_key, model, fallback_model, api_base }`.
+  - Maintain 100% backward compatibility with legacy single-provider payloads: `_parse_stored_payload` normalizes legacy `{ provider, api_key, ... }` dicts into a 1-element `providers` list (`id: "legacy-1"`) on read, and `get_llm_chat_status` / `mint_llm_chat_token` continue returning top-level `provider`, `model`, `fallback_model`, `api_base`, `key_hint` (from `providers[0]`) alongside the new `providers` array (`ChatProviderEntryStatus` / `ChatProviderEntryToken`).
+  - Update `ChatProviderConnectRequest` so `POST /api/chat/provider/connect` accepts either the legacy single-provider fields OR a `providers: list[ChatProviderEntryConnect]` array (rejecting payloads that mix both). Validate every entry with `_validate_api_key` (visible ASCII, no prefix regex so Gemini `AQ.` and `AIza` keys both work), `_validate_model_id`, `_validate_api_base`, and safe non-duplicate entry `id`s.
+  - When an entry omits `api_key`, reuse an existing encrypted key ONLY when matching an existing entry's `id` with the same `provider` — or when matching a single legacy `"legacy-1"` row with the same `provider` (strictly preventing `"legacy-1"` key cloning into a second entry or duplicate IDs); otherwise raise `LlmChatValidationError` (HTTP `400`).
+  - Keep `Cache-Control: no-store` and `401` omitting `X-App-Auth-Required: 1` when unconnected.
+  - Add pytest coverage for: multi-provider save/status/mint, key preservation on metadata/reorder updates without re-entering keys, rejecting missing key on new/changed provider, rejecting `"legacy-1"` key cloning and duplicate IDs, enforcing max `6` providers, and backward compatibility with legacy single-provider rows.
+- [x] **Ordered cross-provider failover & chat-tuned exponential backoff (`frontend/src/lib/directLlmClient.ts`, `frontend/src/types.ts`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - Update `ChatProviderStatus`, `ChatProviderToken`, and `ChatProviderConnectInput` types in `frontend/src/types.ts` to include the ordered `providers` array.
+  - Build a flat ordered candidate queue across all configured provider entries (each entry's `model`, followed by its optional `fallback_model`, in priority order).
+  - Implement chat-tuned retry + failover in `sendLibrarianChatMessage`:
+    - Transient server/network/timeout errors (`status` in `0, 408, 500, 502, 503, 504`): retry the current candidate up to `2` times with short cancellable exponential backoff + jitter (`1000ms`, `2000ms`, aborted cleanly via `AbortSignal`), then fail over to the next candidate. Do NOT misclassify upstream `LlmProviderApiError` messages containing `"aborted"` (e.g., Gemini gRPC `ABORTED` on HTTP `503`/`500`) as client aborts.
+    - Rate limit (`429`), missing/retired model (`404`), or auth error (`401`/`403`): **skip backoff and fail over immediately** to the next candidate (on `401`/`403`, skip remaining models on that same provider entry). Only clear the cached RAM token if *all* attempted candidates fail with `401`.
+    - Accept optional `onStatus?: (message: string) => void` and `sleepFn` override (for fast deterministic unit tests) so the chat drawer can show live progress (e.g., `"Gemini busy — retrying (1/2)…"` / `"Gemini rate-limited — switching to Groq…"`).
+  - Add Vitest tests covering: transient `503` backoff recovery, upstream `"aborted"` `503` retry/failover, `429` immediate cross-provider failover (`Gemini -> Groq -> OpenRouter`), `401` on primary failing over to valid secondary without clearing RAM cache, and `AbortSignal` cancelling mid-backoff cleanly.
+- [x] **Multi-provider management UI & live status (`frontend/src/components/account/ChatProviderCard.tsx`, `frontend/src/components/chat/LibrarianChatDrawer.tsx`):**
+  - Upgrade `ChatProviderCard.tsx` to display and manage the ordered fallback chain (`#1 Primary`, `#2 Fallback` … up to `6`):
+    - Each row displays provider badge, model (+ optional same-provider fallback & endpoint), masked `key_hint`, and `Move Up` / `Move Down` / `Edit` / `Remove` buttons (`44px+` touch targets on mobile).
+    - Include an **Add Fallback Provider** button and an inline editor form that allows leaving the API key blank when editing an existing entry on the same provider.
+    - Handle transient `statusQuery.isError` explicitly with an inline Retry alert (`min-h-11` Retry button) and suppress the empty connect form so saved providers can never be overwritten on transient fetch errors.
+    - Save the full ordered `providers` array via `chatApi.connectProvider({ providers })` and clear the `"llm_chat"` RAM token cache on save/disconnect.
+  - Wire `onStatus` in `LibrarianChatDrawer.tsx` into the in-flight assistant thinking/status banner (`role="status"`).
+- [x] **Stage 25A Verification & Doc Sync:**
+  - Run `Push-Location backend; .\.venv\Scripts\python.exe -m pytest -v; Pop-Location`, `npm.cmd --prefix frontend run test`, and `npm.cmd --prefix frontend run build` with zero errors.
+  - Check off Stage 25A in `IMPROVEMENT_PLAN.md` and update `AGENTS.md` per Rule #7.
+
+### 25A.R1 Review Fixes
+- [x] **Fail over immediately on client-side timeout (`408`) instead of retrying 3× × 60s (`frontend/src/lib/directLlmClient.ts`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - Remove `408` from `TRANSIENT_RETRY_STATUSES` (keeping `2` short exponential-backoff retries for `0, 500, 502, 503, 504`) and handle `err.status === 408` in the immediate-failover branch alongside `429` and `404` (with a clear `formatFailoverStatus` message like `"${failedCandidate.providerLabel} timed out — switching to ${targetDesc}…"`).
+  - Update the timeout failover unit test in `chatEngine.test.ts` to assert immediate failover (`2` fetch calls total: 1 timed-out primary + 1 backup) without backoff sleep.
+- [x] **Deduplicate normalized primary vs fallback model names in `buildAttemptCandidates` (`frontend/src/lib/directLlmClient.ts`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - Compare `normalizeModelForProvider(entry.provider, fallbackModel) !== normalizeModelForProvider(entry.provider, primaryModel)` so equivalent aliases (e.g. `gemini/gemini-2.5-flash` vs `gemini-2.5-flash` or `openrouter/google/gemini-2.5-flash` vs `google/gemini-2.5-flash`) are not queued twice.
+  - Add a unit test verifying aliased primary/fallback pairs only issue a single candidate attempt.
+- [x] **Preserve open editor state on row reorder and reset form fields on `Disconnect All` (`frontend/src/components/account/ChatProviderCard.tsx`):**
+  - Pass `closeForm?: boolean` (default `true`, `false` for `handleMoveEntry`) into `saveChainMutation` so reordering rows does not wipe an open Add/Edit form (and only close the form on remove if the removed entry is currently being edited).
+  - Reset `provider`, `model`, `fallbackModel`, and `apiBase` back to `CHAT_PROVIDER_PRESETS.gemini` defaults inside `disconnectMutation.onSuccess`.
+
+### Stage 25B: Direct Library Read + Write Actions in Librarian Chat
+- [ ] **Browser-direct Library delete helper (`frontend/src/lib/githubWiki.ts`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - Export `validateWikiDeletePath(relPath)` and `deleteWikiVaultFile(userId, relPath, commitMessage)` alongside `writeWikiVaultFile`:
+    - Enforce `validateWikiWritePath(relPath)` (blocking `wiki/SCHEMA.md`, `wiki/log.md`, `wiki/skills/*`, traversal, non-`.md`) AND additionally block deleting `wiki/INSTRUCTIONS.md` and `wiki/index.md` (`PROTECTED_WIKI_DELETE_PATHS`).
+    - Fetch current remote SHA via GitHub Contents API `GET`, send `DELETE` with `{ message, sha, branch }`, map `401` -> `WikiReconnectRequiredError` and `403` -> `WikiReadOnlyTokenError`, remove the file from IndexedDB via `deleteCachedWikiFiles`, and dispatch `notifyLocalWikiUpdated(userId, safePath)` so `WikiPanel` refreshes live.
+  - Add Vitest coverage for protected path rejection (`wiki/SCHEMA.md`, `wiki/log.md`, `wiki/INSTRUCTIONS.md`, `wiki/index.md`, `wiki/skills/*`, traversal), `403` read-only mapping, local cache deletion, and `WIKI_LOCAL_UPDATED_EVENT` dispatch.
+- [ ] **Full Library directory & multi-turn page reading (`frontend/src/lib/chatContext.ts`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - Include a compact **Library Page Directory** (`buildWikiDirectory` listing cached `wiki/**/*.md` paths & titles, strictly excluding `#no-wiki` pages) in the assembled Vault context so the chat agent knows what pages exist in the Library.
+  - Upgrade `rankWikiFilesForQuery` to inspect both the latest user message and recent conversation turns for explicit `[[wikilink]]` mentions, exact `wiki/...` paths, and bilingual title/keyword overlap, loading full matched pages (bounded by `MAX_VAULT_CONTEXT_CHARS` and fail-closed `stripNoWikiContent`).
+  - Teach the system prompt in `chatContext.ts` about `wiki_create`, `wiki_update` (`append` | `replace`), and `wiki_delete` actions inside ` ```endeavor-actions ` blocks, instructing the agent to follow `wiki/SCHEMA.md` frontmatter (`type`, `tags`, `updated`), keep external AI commentary inside `> [!librarian]` callouts, and never touch protected paths (`wiki/SCHEMA.md`, `wiki/log.md`, `wiki/skills/*`, or deleting `wiki/INSTRUCTIONS.md` / `wiki/index.md`).
+- [ ] **Library Write Actions & Approve/Edit/Dismiss Card (`frontend/src/types.ts`, `frontend/src/lib/directLlmClient.ts`, `frontend/src/lib/chatActions.ts`, `frontend/src/components/chat/ChatActionCard.tsx`, `frontend/src/components/chat/LibrarianChatDrawer.tsx`, `frontend/src/styles/chat-messenger.css`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - Add `wiki_create`, `wiki_update`, and `wiki_delete` to `ChatProposedActionType`, `VALID_ACTION_TYPES`, and action normalization in `directLlmClient.ts` (validating paths via `validateWikiWritePath` / `validateWikiDeletePath` and `mode: "append" | "replace"`).
+  - Keep `isSafeForAutoApply` returning `false` for all three wiki write actions — **Library writes ALWAYS require explicit user approval** (never auto-applied). Update both the Context popover description and the Auto-apply ON toast in `LibrarianChatDrawer.tsx` to state clearly that Library writes & Rulebook edits always ask.
+  - Implement execution in `executeChatAction` (`chatActions.ts`):
+    - `wiki_create`: `writeWikiVaultFile(userId, path, content, commitMessage, { createOnly: true })`.
+    - `wiki_update`: `writeWikiVaultFile(userId, path, updater, commitMessage)` where `mode === "append"` stamps `updated` and appends cleanly onto `existingRemoteContent` and `mode === "replace"` replaces the file.
+    - `wiki_delete`: `deleteWikiVaultFile(userId, path, commitMessage)`.
+    - Invalidate `["wiki"]` queries and surface clear actionable errors for `WikiReadOnlyTokenError`, `WikiFileAlreadyExistsError`, `UnsafeWikiWritePathError`, and `WikiReconnectRequiredError`.
+  - Upgrade `ChatActionCard.tsx` + `chat-messenger.css` to render `wiki_create` / `wiki_update` / `wiki_delete` cards with action badge (`Create Wiki Page`, `Append to Wiki Page`, `Replace Wiki Page`, `Delete Wiki Page`), target path (`wiki/...`), `dir="auto"` BiDi support, an **expandable & editable Markdown preview** (`<textarea>` with `16px` mobile font and `44px+` touch targets) before tapping **Approve**, and an **Open** button once applied.
+  - Add Vitest coverage for wiki action parsing, `isSafeForAutoApply === false`, `wiki_create` / `wiki_update` (`append` & `replace`) / `wiki_delete` execution, and read-only PAT error handling.
+- [ ] **Stage 25B Verification & Doc Sync:**
+  - Run `Push-Location backend; .\.venv\Scripts\python.exe -m pytest -v; Pop-Location`, `npm.cmd --prefix frontend run test`, and `npm.cmd --prefix frontend run build` with zero errors.
+  - Check off Stage 25B in `IMPROVEMENT_PLAN.md` and update `AGENTS.md` and `VISION.md` (moving Phase 25 into Current Capabilities) per Rule #7.
+
 ### Future Polish Backlog
 - [ ] **Iterative Journal Design Improvements:** Ongoing visual refinement of all 5 journal styles (material realism, mobile touch ergonomics, animation polish, contrast tuning, and potential future themes) as daily usage highlights improvements.

@@ -2,6 +2,7 @@ import { ApiError, chatApi } from "../api";
 import type {
   ChatProposedAction,
   ChatProposedActionType,
+  ChatProviderEntryToken,
   ChatProviderToken,
   LlmProvider,
 } from "../types";
@@ -13,8 +14,18 @@ const OPENAI_COMPAT_BASES: Record<Exclude<LlmProvider, "gemini" | "custom">, str
   openrouter: "https://openrouter.ai/api/v1",
   openai: "https://api.openai.com/v1",
 };
+const PROVIDER_DISPLAY_LABELS: Record<LlmProvider, string> = {
+  gemini: "Gemini",
+  groq: "Groq",
+  openrouter: "OpenRouter",
+  openai: "OpenAI",
+  custom: "Custom AI",
+};
 
-const FAILOVER_HTTP_STATUSES = new Set([404, 408, 429, 500, 502, 503, 504]);
+const TRANSIENT_RETRY_STATUSES = new Set([0, 500, 502, 503, 504]);
+const FAILOVER_HTTP_STATUSES = new Set([401, 403, 404, 408, 429, 500, 502, 503, 504]);
+const MAX_TRANSIENT_RETRIES = 2;
+const TRANSIENT_BACKOFF_MS = [1000, 2000] as const;
 const DEFAULT_ATTEMPT_TIMEOUT_MS = 60_000;
 const MAX_PROPOSED_ACTIONS = 15;
 
@@ -794,10 +805,130 @@ export function parseLibrarianResponse(rawText: string): ParsedLibrarianResponse
 }
 
 function isAbortError(err: unknown): boolean {
+  if (err instanceof LlmProviderApiError) {
+    return false;
+  }
   return (
     err instanceof Error &&
     (err.name === "AbortError" || err.message.toLowerCase().includes("aborted"))
   );
+}
+
+function createAbortError(): Error {
+  const err = new Error("The operation was aborted.");
+  err.name = "AbortError";
+  return err;
+}
+
+function defaultSleepWithAbort(
+  ms: number,
+  signal?: AbortSignal
+): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      globalThis.clearTimeout(timerId);
+      reject(createAbortError());
+    };
+    const timerId = globalThis.setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, Math.max(0, ms));
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+interface LlmAttemptCandidate {
+  entryIndex: number;
+  entryId: string;
+  token: ChatProviderToken;
+  modelName: string;
+  providerLabel: string;
+}
+
+function buildAttemptCandidates(token: ChatProviderToken): LlmAttemptCandidate[] {
+  const rawEntries: ChatProviderEntryToken[] =
+    Array.isArray(token.providers) && token.providers.length > 0
+      ? token.providers
+      : [
+          {
+            id: "legacy-1",
+            provider: token.provider,
+            api_key: token.api_key,
+            model: token.model,
+            fallback_model: token.fallback_model,
+            api_base: token.api_base,
+          },
+        ];
+
+  const candidates: LlmAttemptCandidate[] = [];
+  for (let entryIndex = 0; entryIndex < rawEntries.length; entryIndex++) {
+    const entry = rawEntries[entryIndex];
+    const primaryModel = entry.model.trim();
+    if (!primaryModel) continue;
+
+    const entryToken: ChatProviderToken = {
+      provider: entry.provider,
+      api_key: entry.api_key,
+      model: primaryModel,
+      fallback_model: entry.fallback_model,
+      api_base: entry.api_base,
+    };
+    const providerLabel =
+      PROVIDER_DISPLAY_LABELS[entry.provider] ?? entry.provider;
+
+    candidates.push({
+      entryIndex,
+      entryId: entry.id,
+      token: entryToken,
+      modelName: primaryModel,
+      providerLabel,
+    });
+
+    const fallbackModel = entry.fallback_model?.trim();
+    if (
+      fallbackModel &&
+      normalizeModelForProvider(entry.provider, fallbackModel) !==
+        normalizeModelForProvider(entry.provider, primaryModel)
+    ) {
+      candidates.push({
+        entryIndex,
+        entryId: entry.id,
+        token: entryToken,
+        modelName: fallbackModel,
+        providerLabel,
+      });
+    }
+  }
+
+  return candidates;
+}
+
+function formatFailoverStatus(
+  failedCandidate: LlmAttemptCandidate,
+  nextCandidate: LlmAttemptCandidate,
+  err: LlmProviderApiError
+): string {
+  const sameEntry = failedCandidate.entryIndex === nextCandidate.entryIndex;
+  const targetDesc = sameEntry
+    ? nextCandidate.modelName
+    : nextCandidate.providerLabel;
+
+  if (err.status === 408) {
+    return `${failedCandidate.providerLabel} timed out — switching to ${targetDesc}…`;
+  }
+  if (err.status === 429) {
+    return `${failedCandidate.providerLabel} rate-limited — switching to ${targetDesc}…`;
+  }
+  if (err.status === 401 || err.status === 403) {
+    return `${failedCandidate.providerLabel} auth failed — switching to ${targetDesc}…`;
+  }
+  if (err.status === 404) {
+    return `${failedCandidate.modelName} unavailable — switching to ${targetDesc}…`;
+  }
+  return `${failedCandidate.providerLabel} unavailable — switching to ${targetDesc}…`;
 }
 
 async function callSingleModel(
@@ -919,7 +1050,10 @@ async function callSingleModel(
 }
 
 /**
- * Sends a conversation directly from the browser to the user's configured BYOK AI provider.
+ * Sends a conversation directly from the browser across the user's ordered BYOK AI provider chain.
+ * Retries transient errors (`0, 500, 502, 503, 504`) up to 2 times with short cancellable
+ * exponential backoff + jitter (`1000ms`, `2000ms`), and fails over immediately on `408`, `429`,
+ * `404`, and `401`/`403` (skipping same-entry fallback models on auth errors).
  * Zero chat messages or context ever pass through FastAPI/Render.
  */
 export async function sendLibrarianChatMessage(params: {
@@ -928,50 +1062,119 @@ export async function sendLibrarianChatMessage(params: {
   signal?: AbortSignal;
   tokenOverride?: ChatProviderToken;
   attemptTimeoutMs?: number;
+  onStatus?: (message: string) => void;
+  sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }): Promise<LibrarianLlmResult> {
   const token = params.tokenOverride ?? (await getLlmChatToken(false));
-  const candidates: string[] = [token.model.trim()];
-  const fallback = token.fallback_model?.trim();
-  if (fallback && fallback !== candidates[0]) {
-    candidates.push(fallback);
+  const candidates = buildAttemptCandidates(token);
+  if (candidates.length === 0) {
+    throw new LlmChatNotConfiguredError();
   }
 
+  const sleep = params.sleepFn ?? defaultSleepWithAbort;
+  const failedAuthEntries = new Set<number>();
+  let attemptedCount = 0;
+  let allAuth401 = true;
   let lastError: unknown = null;
+
   for (let i = 0; i < candidates.length; i++) {
-    const modelName = candidates[i];
-    try {
-      const { rawText, modelUsed } = await callSingleModel(
-        token,
-        modelName,
-        params.systemPrompt,
-        params.messages,
-        params.signal,
-        params.attemptTimeoutMs
-      );
-      const parsed = parseLibrarianResponse(rawText);
-      return {
-        ...parsed,
-        modelUsed,
-        rawText,
-      };
-    } catch (err) {
-      if (isAbortError(err)) throw err;
-      if (
-        !params.tokenOverride &&
-        err instanceof LlmProviderApiError &&
-        err.status === 401
-      ) {
-        clearLlmChatToken();
+    const candidate = candidates[i];
+    if (failedAuthEntries.has(candidate.entryIndex)) {
+      continue;
+    }
+
+    let candidateError: LlmProviderApiError | null = null;
+
+    for (let attempt = 0; attempt <= MAX_TRANSIENT_RETRIES; attempt++) {
+      if (params.signal?.aborted) {
+        throw createAbortError();
       }
-      lastError = err;
-      const canFailover =
-        i + 1 < candidates.length &&
-        err instanceof LlmProviderApiError &&
-        err.retryable;
-      if (!canFailover) {
+      try {
+        const { rawText, modelUsed } = await callSingleModel(
+          candidate.token,
+          candidate.modelName,
+          params.systemPrompt,
+          params.messages,
+          params.signal,
+          params.attemptTimeoutMs
+        );
+        const parsed = parseLibrarianResponse(rawText);
+        return {
+          ...parsed,
+          modelUsed,
+          rawText,
+        };
+      } catch (err) {
+        if (params.signal?.aborted || isAbortError(err)) {
+          throw err;
+        }
+        attemptedCount += 1;
+        lastError = err;
+
+        if (!(err instanceof LlmProviderApiError)) {
+          allAuth401 = false;
+          throw err;
+        }
+
+        if (err.status !== 401) {
+          allAuth401 = false;
+        }
+
+        if (TRANSIENT_RETRY_STATUSES.has(err.status)) {
+          if (attempt < MAX_TRANSIENT_RETRIES) {
+            const baseMs =
+              TRANSIENT_BACKOFF_MS[
+                Math.min(attempt, TRANSIENT_BACKOFF_MS.length - 1)
+              ];
+            const delayMs = baseMs + Math.round(baseMs * 0.2 * Math.random());
+            params.onStatus?.(
+              `${candidate.providerLabel} busy — retrying (${attempt + 1}/${MAX_TRANSIENT_RETRIES})…`
+            );
+            await sleep(delayMs, params.signal);
+            continue;
+          }
+          candidateError = err;
+          break;
+        }
+
+        if (err.status === 401 || err.status === 403) {
+          // Skip any remaining fallback model on this same provider entry
+          failedAuthEntries.add(candidate.entryIndex);
+          candidateError = err;
+          break;
+        }
+
+        if (err.status === 408 || err.status === 429 || err.status === 404) {
+          // Immediate failover without backoff
+          candidateError = err;
+          break;
+        }
+
+        // Non-retryable 4xx (e.g. 400 Bad Request, 422)
         throw err;
       }
     }
+
+    if (candidateError) {
+      let nextCandidate: LlmAttemptCandidate | null = null;
+      for (let j = i + 1; j < candidates.length; j++) {
+        if (!failedAuthEntries.has(candidates[j].entryIndex)) {
+          nextCandidate = candidates[j];
+          break;
+        }
+      }
+      if (nextCandidate) {
+        params.onStatus?.(
+          formatFailoverStatus(candidate, nextCandidate, candidateError)
+        );
+        continue;
+      }
+      break;
+    }
+  }
+
+  if (!params.tokenOverride && attemptedCount > 0 && allAuth401) {
+    clearLlmChatToken();
   }
 
   throw lastError instanceof Error

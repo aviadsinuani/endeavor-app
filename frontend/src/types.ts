@@ -195,6 +195,15 @@ export type LlmProvider =
   | "openai"
   | "custom";
 
+export interface ChatProviderEntryStatus {
+  id: string;
+  provider: LlmProvider;
+  model: string;
+  fallback_model: string | null;
+  api_base: string | null;
+  key_hint: string;
+}
+
 export interface ChatProviderStatus {
   connected: boolean;
   provider: LlmProvider | null;
@@ -202,14 +211,37 @@ export interface ChatProviderStatus {
   fallback_model: string | null;
   api_base: string | null;
   key_hint: string | null;
+  providers: ChatProviderEntryStatus[];
 }
 
-export interface ChatProviderConnectInput {
+export interface ChatProviderEntryConnect {
+  id?: string | null;
   provider: LlmProvider;
-  api_key?: string;
+  api_key?: string | null;
   model: string;
   fallback_model?: string | null;
   api_base?: string | null;
+}
+
+export type ChatProviderConnectInput =
+  | {
+      providers: ChatProviderEntryConnect[];
+    }
+  | {
+      provider: LlmProvider;
+      api_key?: string;
+      model: string;
+      fallback_model?: string | null;
+      api_base?: string | null;
+    };
+
+export interface ChatProviderEntryToken {
+  id: string;
+  provider: LlmProvider;
+  api_key: string;
+  model: string;
+  fallback_model: string | null;
+  api_base: string | null;
 }
 
 export interface ChatProviderToken {
@@ -218,6 +250,7 @@ export interface ChatProviderToken {
   model: string;
   fallback_model: string | null;
   api_base: string | null;
+  providers?: ChatProviderEntryToken[];
 }
 
 export interface ChatContextSources {

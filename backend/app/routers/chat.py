@@ -12,6 +12,7 @@ from ..schemas import (
 )
 from ..services.llm_chat_broker import (
     connect_llm_chat_provider,
+    connect_llm_chat_providers,
     disconnect_llm_chat,
     get_llm_chat_status,
     mint_llm_chat_token,
@@ -49,15 +50,23 @@ def connect_chat_provider(
     """Validate and store Fernet-encrypted BYOK AI provider credentials for direct browser chat."""
     _set_no_store(response)
     user_id = require_user_id(current_user)
-    status_data = connect_llm_chat_provider(
-        session,
-        user_id,
-        provider=payload.provider,
-        api_key=payload.api_key,
-        model=payload.model,
-        fallback_model=payload.fallback_model,
-        api_base=payload.api_base,
-    )
+    if payload.providers is not None:
+        status_data = connect_llm_chat_providers(
+            session,
+            user_id,
+            entries=[entry.model_dump() for entry in payload.providers],
+        )
+    else:
+        assert payload.provider is not None and payload.model is not None
+        status_data = connect_llm_chat_provider(
+            session,
+            user_id,
+            provider=payload.provider,
+            api_key=payload.api_key,
+            model=payload.model,
+            fallback_model=payload.fallback_model,
+            api_base=payload.api_base,
+        )
     return ChatProviderStatusResponse(**status_data)
 
 
