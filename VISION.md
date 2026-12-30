@@ -114,6 +114,10 @@ Inspired by *Lord of the Mysteries* (Sefirah Castle / Above the Gray Fog), Endea
 
 ## 5. Planned Features & Future Roadmap
 
+### Planned Next (Phase 25)
+- **Multi-Provider Direct Chat Failover & Backoff:** Store an ordered fallback chain of up to 6 BYOK providers (e.g., `Gemini → Groq → OpenRouter`) backward-compatibly inside the existing encrypted `OAuthToken("llm_chat")` payload (zero database migrations), with chat-tuned exponential backoff (`1s → 2s`), immediate cross-provider failover on `429`/`404`/`401`/`403`, live failover status in the chat drawer, and Add / Reorder / Edit / Remove controls in `Account → Direct Librarian Chat`.
+- **Direct Library Read & Write in Chat:** Give Librarian Chat a compact `#no-wiki`-filtered Library Page Directory and multi-turn `[[wikilink]]`/path reading, plus `wiki_create`, `wiki_update` (`append` or `replace`), and `wiki_delete` actions written directly from the browser to GitHub (`Endeavor-Library`) with live `WikiPanel` refresh—always gated behind an explicit **Approve / Edit / Dismiss** card with an editable Markdown preview and hard protection on core vault files (`wiki/SCHEMA.md`, `wiki/log.md`, `wiki/skills/*`, and delete protection on `wiki/INSTRUCTIONS.md` and `wiki/index.md`).
+
 ### Planned Iterative Improvements
 - **Improving & Polishing Journal Designs:** Continuously refine the 5 Journal styles (tactile materials, mobile ergonomics, micro-interactions, typography, and readability across rich Markdown elements), revisit archived earlier UI concepts when useful, and optionally add new user-selectable journal themes over time.
 

@@ -187,6 +187,7 @@ def test_chat_provider_broker_encryption_aq_key_isolation_and_delete(test_env):
         "fallback_model": None,
         "api_base": None,
         "key_hint": None,
+        "providers": [],
     }
 
     tok0 = client_a.post("/api/chat/provider/token")
@@ -231,13 +232,19 @@ def test_chat_provider_broker_encryption_aq_key_isolation_and_delete(test_env):
     tok1 = client_a.post("/api/chat/provider/token")
     assert tok1.status_code == 200
     assert "no-store" in tok1.headers.get("cache-control", "")
-    assert tok1.json() == {
-        "provider": "gemini",
-        "api_key": aq_key,
-        "model": "gemini-3.5-flash-lite",
-        "fallback_model": "gemini-2.5-flash",
-        "api_base": None,
-    }
+    tok1_data = tok1.json()
+    assert tok1_data["provider"] == "gemini"
+    assert tok1_data["api_key"] == aq_key
+    assert tok1_data["model"] == "gemini-3.5-flash-lite"
+    assert tok1_data["fallback_model"] == "gemini-2.5-flash"
+    assert tok1_data["api_base"] is None
+    assert len(tok1_data["providers"]) == 1
+    assert tok1_data["providers"][0]["provider"] == "gemini"
+    assert tok1_data["providers"][0]["api_key"] == aq_key
+    assert tok1_data["providers"][0]["model"] == "gemini-3.5-flash-lite"
+    assert tok1_data["providers"][0]["fallback_model"] == "gemini-2.5-flash"
+    assert tok1_data["providers"][0]["api_base"] is None
+    assert isinstance(tok1_data["providers"][0]["id"], str) and tok1_data["providers"][0]["id"]
 
     # Cross-user isolation: User B cannot see or mint User A's credentials
     assert client_b.get("/api/chat/provider/status").json()["connected"] is False
@@ -517,6 +524,253 @@ def test_chat_provider_update_without_reentering_key_same_provider(test_env):
     assert still_gemini.status_code == 200
     assert still_gemini.json()["provider"] == "gemini"
     assert still_gemini.json()["key_hint"] == "AQ.P…7788"
+
+
+def test_chat_multi_provider_chain_reorder_key_reuse_guards_and_legacy_compat(test_env):
+    import json
+    from app.auth import encrypt_secret
+
+    make_client, engine = test_env
+    client = make_client()
+    user_id = _register(client, "multichain@example.com")["user"]["id"]
+
+    # 1. Save an ordered 3-provider chain (Gemini -> Groq -> OpenRouter)
+    gem_key = "AQ.MultiGeminiKey1111"
+    groq_key = "gsk_MultiGroqKey2222"
+    or_key = "sk-or-v1-MultiOrKey3333"
+
+    r_save = client.post(
+        "/api/chat/provider/connect",
+        json={
+            "providers": [
+                {
+                    "provider": "gemini",
+                    "api_key": gem_key,
+                    "model": "gemini-3.5-flash-lite",
+                    "fallback_model": "gemini-2.5-flash",
+                },
+                {
+                    "provider": "groq",
+                    "api_key": groq_key,
+                    "model": "llama-3.3-70b-versatile",
+                },
+                {
+                    "provider": "openrouter",
+                    "api_key": or_key,
+                    "model": "openrouter/free",
+                },
+            ]
+        },
+    )
+    assert r_save.status_code == 200
+    assert "no-store" in r_save.headers.get("cache-control", "")
+    st = r_save.json()
+    assert st["connected"] is True
+    assert st["provider"] == "gemini"
+    assert st["model"] == "gemini-3.5-flash-lite"
+    assert st["key_hint"] == "AQ.M…1111"
+    assert len(st["providers"]) == 3
+    assert [p["provider"] for p in st["providers"]] == ["gemini", "groq", "openrouter"]
+    assert gem_key not in str(st) and groq_key not in str(st) and or_key not in str(st)
+
+    gem_id = st["providers"][0]["id"]
+    groq_id = st["providers"][1]["id"]
+    or_id = st["providers"][2]["id"]
+    assert len({gem_id, groq_id, or_id}) == 3
+
+    # Mint returns full ordered providers + top-level primary fields
+    tok = client.post("/api/chat/provider/token")
+    assert tok.status_code == 200
+    tok_data = tok.json()
+    assert tok_data["provider"] == "gemini"
+    assert tok_data["api_key"] == gem_key
+    assert [p["api_key"] for p in tok_data["providers"]] == [gem_key, groq_key, or_key]
+
+    # 2. Reorder & update metadata WITHOUT re-entering any API keys
+    r_reorder = client.post(
+        "/api/chat/provider/connect",
+        json={
+            "providers": [
+                {
+                    "id": groq_id,
+                    "provider": "groq",
+                    "model": "llama-3.1-8b-instant",
+                },
+                {
+                    "id": gem_id,
+                    "provider": "gemini",
+                    "model": "gemini-2.5-flash",
+                    "fallback_model": None,
+                },
+                {
+                    "id": or_id,
+                    "provider": "openrouter",
+                    "model": "google/gemini-2.5-flash",
+                },
+            ]
+        },
+    )
+    assert r_reorder.status_code == 200
+    st2 = r_reorder.json()
+    assert st2["provider"] == "groq"
+    assert st2["model"] == "llama-3.1-8b-instant"
+    assert st2["key_hint"] == "gsk_…2222"
+    assert [p["id"] for p in st2["providers"]] == [groq_id, gem_id, or_id]
+
+    tok2 = client.post("/api/chat/provider/token").json()
+    assert [p["api_key"] for p in tok2["providers"]] == [groq_key, gem_key, or_key]
+
+    # 3. Missing key on a newly added provider entry -> 400
+    limiter.reset()
+    r_new_no_key = client.post(
+        "/api/chat/provider/connect",
+        json={
+            "providers": [
+                {"id": groq_id, "provider": "groq", "model": "llama-3.1-8b-instant"},
+                {"provider": "openai", "model": "gpt-4o-mini"},
+            ]
+        },
+    )
+    assert r_new_no_key.status_code == 400
+
+    # 4. Changing an existing entry's provider without supplying a new key -> 400
+    r_switch_no_key = client.post(
+        "/api/chat/provider/connect",
+        json={
+            "providers": [
+                {"id": groq_id, "provider": "openai", "model": "gpt-4o-mini"},
+            ]
+        },
+    )
+    assert r_switch_no_key.status_code == 400
+
+    # 5. Duplicate entry IDs -> 400
+    r_dup_id = client.post(
+        "/api/chat/provider/connect",
+        json={
+            "providers": [
+                {"id": groq_id, "provider": "groq", "model": "llama-3.1-8b-instant"},
+                {"id": groq_id, "provider": "groq", "model": "llama-3.3-70b-versatile"},
+            ]
+        },
+    )
+    assert r_dup_id.status_code == 400
+
+    # 6. Mixing 'providers' and legacy single-provider fields -> 422
+    r_mixed = client.post(
+        "/api/chat/provider/connect",
+        json={
+            "provider": "gemini",
+            "model": "gemini-2.5-flash",
+            "providers": [
+                {"id": groq_id, "provider": "groq", "model": "llama-3.1-8b-instant"}
+            ],
+        },
+    )
+    assert r_mixed.status_code == 422
+
+    # 7. Exceeding max 6 providers -> 422
+    r_too_many = client.post(
+        "/api/chat/provider/connect",
+        json={
+            "providers": [
+                {
+                    "provider": "gemini",
+                    "api_key": f"AQ.KeyLimitTest{i}99",
+                    "model": "gemini-2.5-flash",
+                }
+                for i in range(7)
+            ]
+        },
+    )
+    assert r_too_many.status_code == 422
+
+    # 8. Backward compatibility with legacy single-provider DB row & legacy-1 cloning guard
+    legacy_key = "AQ.LegacyRowSecret4455"
+    legacy_blob = encrypt_secret(
+        json.dumps(
+            {
+                "provider": "gemini",
+                "api_key": legacy_key,
+                "model": "gemini-3.5-flash-lite",
+                "fallback_model": "gemini-2.5-flash",
+                "api_base": None,
+            }
+        )
+    )
+    with Session(engine) as session:
+        row = session.exec(
+            select(OAuthToken).where(
+                OAuthToken.user_id == user_id,
+                OAuthToken.provider == LLM_CHAT_PROVIDER_KEY,
+            )
+        ).first()
+        assert row is not None
+        row.token_json = legacy_blob
+        session.add(row)
+        session.commit()
+
+    st_leg = client.get("/api/chat/provider/status").json()
+    assert st_leg["connected"] is True
+    assert st_leg["provider"] == "gemini"
+    assert st_leg["key_hint"] == "AQ.L…4455"
+    assert st_leg["providers"] == [
+        {
+            "id": "legacy-1",
+            "provider": "gemini",
+            "model": "gemini-3.5-flash-lite",
+            "fallback_model": "gemini-2.5-flash",
+            "api_base": None,
+            "key_hint": "AQ.L…4455",
+        }
+    ]
+    tok_leg = client.post("/api/chat/provider/token").json()
+    assert tok_leg["api_key"] == legacy_key
+    assert tok_leg["providers"][0]["id"] == "legacy-1"
+    assert tok_leg["providers"][0]["api_key"] == legacy_key
+
+    # Attempting to clone legacy-1's key into two entries must fail with 400
+    limiter.reset()
+    for clone_attempt in (
+        [
+            {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
+            {"provider": "gemini", "model": "gemini-2.5-flash"},
+        ],
+        [
+            {"id": "legacy-1", "provider": "gemini", "model": "gemini-3.5-flash-lite"},
+            {"provider": "gemini", "model": "gemini-2.5-flash"},
+        ],
+        [
+            {"id": "legacy-1", "provider": "gemini", "model": "gemini-3.5-flash-lite"},
+            {"id": "legacy-1", "provider": "gemini", "model": "gemini-2.5-flash"},
+        ],
+    ):
+        r_clone = client.post(
+            "/api/chat/provider/connect", json={"providers": clone_attempt}
+        )
+        assert r_clone.status_code == 400, clone_attempt
+
+    # Legitimate upgrade from legacy-1 + adding a second provider with its own key succeeds
+    r_upgrade = client.post(
+        "/api/chat/provider/connect",
+        json={
+            "providers": [
+                {
+                    "id": "legacy-1",
+                    "provider": "gemini",
+                    "model": "gemini-2.5-flash",
+                },
+                {
+                    "provider": "groq",
+                    "api_key": groq_key,
+                    "model": "llama-3.3-70b-versatile",
+                },
+            ]
+        },
+    )
+    assert r_upgrade.status_code == 200
+    tok_up = client.post("/api/chat/provider/token").json()
+    assert [p["api_key"] for p in tok_up["providers"]] == [legacy_key, groq_key]
 
 
 def test_alembic_migration_0009_user_chat_prefs(tmp_path, monkeypatch):

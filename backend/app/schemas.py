@@ -392,7 +392,10 @@ def resolve_chat_prefs(raw: Any) -> ChatPreferences:
 LlmProvider = Literal["gemini", "groq", "openrouter", "openai", "custom"]
 
 
-class ChatProviderConnectRequest(BaseModel):
+class ChatProviderEntryConnect(BaseModel):
+    id: Optional[
+        Annotated[str, StringConstraints(strip_whitespace=True, max_length=64)]
+    ] = None
     provider: LlmProvider
     api_key: Optional[str] = Field(default=None, max_length=512)
     model: Annotated[
@@ -406,6 +409,52 @@ class ChatProviderConnectRequest(BaseModel):
     ] = None
 
 
+class ChatProviderConnectRequest(BaseModel):
+    providers: Optional[list[ChatProviderEntryConnect]] = Field(
+        default=None, min_length=1, max_length=6
+    )
+    provider: Optional[LlmProvider] = None
+    api_key: Optional[str] = Field(default=None, max_length=512)
+    model: Optional[
+        Annotated[
+            str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)
+        ]
+    ] = None
+    fallback_model: Optional[
+        Annotated[str, StringConstraints(strip_whitespace=True, max_length=160)]
+    ] = None
+    api_base: Optional[
+        Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)]
+    ] = None
+
+    @model_validator(mode="after")
+    def _validate_single_or_multi(self) -> "ChatProviderConnectRequest":
+        has_legacy_fields = any(
+            getattr(self, field) is not None
+            for field in ("provider", "api_key", "model", "fallback_model", "api_base")
+        )
+        if self.providers is not None:
+            if has_legacy_fields:
+                raise ValueError(
+                    "Provide either 'providers' or legacy single-provider fields, not both."
+                )
+            return self
+        if self.provider is None or self.model is None:
+            raise ValueError(
+                "Provide either 'providers' (1..6 entries) or both 'provider' and 'model'."
+            )
+        return self
+
+
+class ChatProviderEntryStatus(BaseModel):
+    id: str
+    provider: LlmProvider
+    model: str
+    fallback_model: Optional[str] = None
+    api_base: Optional[str] = None
+    key_hint: str
+
+
 class ChatProviderStatusResponse(BaseModel):
     connected: bool
     provider: Optional[LlmProvider] = None
@@ -413,6 +462,16 @@ class ChatProviderStatusResponse(BaseModel):
     fallback_model: Optional[str] = None
     api_base: Optional[str] = None
     key_hint: Optional[str] = None
+    providers: list[ChatProviderEntryStatus] = Field(default_factory=list)
+
+
+class ChatProviderEntryToken(BaseModel):
+    id: str
+    provider: LlmProvider
+    api_key: str
+    model: str
+    fallback_model: Optional[str] = None
+    api_base: Optional[str] = None
 
 
 class ChatProviderTokenResponse(BaseModel):
@@ -421,6 +480,7 @@ class ChatProviderTokenResponse(BaseModel):
     model: str
     fallback_model: Optional[str] = None
     api_base: Optional[str] = None
+    providers: list[ChatProviderEntryToken] = Field(default_factory=list)
 
 
 class UserRead(BaseModel):
