@@ -23,6 +23,7 @@ import type {
   TodoNode,
   TodoViewResponse,
   User,
+  UserMissionsManageInput,
   WikiPreferencesUpdate,
 } from "./types";
 
@@ -235,6 +236,13 @@ export const todosApi = {
 
   getMissions(signal?: AbortSignal): Promise<MissionsResponse> {
     return request<MissionsResponse>("/api/todos/missions", { signal });
+  },
+
+  manageMissions(payload: UserMissionsManageInput): Promise<MissionsResponse> {
+    return request<MissionsResponse>("/api/todos/missions", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
   },
 
   getActivity(

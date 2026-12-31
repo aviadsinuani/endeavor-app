@@ -9,6 +9,7 @@ import type {
   TodoNode,
 } from "../types";
 import { parseYamlFrontmatter } from "./frontmatter";
+import type { LlmChatTurn } from "./directLlmClient";
 import { listLocalEntries, type JournalEntry } from "./journalDb";
 import { listCachedWikiFiles, type CachedWikiFile } from "./wikiDb";
 
@@ -19,6 +20,7 @@ const NO_WIKI_TAG_RE = /(?:^|[^\w-])#no[-_]wiki(?![\w-])/i;
 const FRONTMATTER_NO_WIKI_RE = /\bno[-_]?wiki\b/i;
 
 const MAX_VAULT_CONTEXT_CHARS = 16000;
+const MAX_DIRECTORY_CHARS = 4000;
 const MAX_JOURNAL_CONTEXT_CHARS = 8000;
 const MAX_INDEX_CHARS = 3500;
 const MAX_INSTRUCTIONS_CHARS = 4500;
@@ -26,6 +28,9 @@ const MAX_SINGLE_PAGE_CHARS = 3200;
 const MAX_TOP_WIKI_PAGES = 5;
 const MAX_LIST_CHILDREN_FETCH = 8;
 const CONTEXT_QUERY_STALE_MS = 45_000;
+
+export const MAX_ON_DEMAND_READ_FILES = 4;
+export const MAX_ON_DEMAND_READ_CHARS = 18_000;
 
 const STOP_WORDS = new Set([
   "the",
@@ -297,28 +302,155 @@ export function tokenizeBilingualQuery(text: string): string[] {
 }
 
 function getDisplayWikiTitle(file: CachedWikiFile): string {
+  const { meta, body } = parseYamlFrontmatter(file.content);
+  if (meta?.title?.trim()) {
+    return meta.title.trim();
+  }
+  const headingMatch = body.match(/^#\s+(.+?)\s*$/m);
+  if (headingMatch?.[1]?.trim()) {
+    return headingMatch[1].trim();
+  }
   const base = file.path.split("/").pop() ?? file.path;
   return base.replace(/\.md$/i, "");
+}
+
+function getWikiFileStem(path: string): string {
+  const base = path.split("/").pop() ?? path;
+  return base.replace(/\.md$/i, "");
+}
+
+/**
+ * Validates that an on-demand read path stays inside `wiki/*.md`, has no traversal,
+ * dotfiles, or backslashes, and does not read `wiki/skills/*`.
+ */
+export function normalizeWikiReadPath(rawPath: string): string | null {
+  const trimmed = rawPath.trim();
+  if (!trimmed || /[\0-\x1f\x7f\\]/.test(trimmed)) return null;
+  if (trimmed.startsWith("/") || trimmed.endsWith("/")) return null;
+  const segments = trimmed.split("/");
+  if (segments.length < 2 || segments[0].toLowerCase() !== "wiki") return null;
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === ".." || seg.startsWith(".")) {
+      return null;
+    }
+  }
+  const normalized = ["wiki", ...segments.slice(1)].join("/");
+  const lower = normalized.toLowerCase();
+  if (lower.startsWith("wiki/skills/")) return null;
+  if (!lower.endsWith(".md")) return null;
+  return normalized;
+}
+
+/**
+ * Builds a compact directory listing of cached `wiki/` Markdown paths and titles,
+ * strictly excluding `wiki/skills/` and any page flagged `#no-wiki` (frontmatter,
+ * title, or preamble).
+ */
+export function buildWikiDirectory(
+  files: CachedWikiFile[],
+  maxChars = MAX_DIRECTORY_CHARS
+): string {
+  const eligible = files
+    .filter((f) => {
+      const lower = f.path.toLowerCase();
+      if (!lower.endsWith(".md")) return false;
+      if (lower.startsWith("wiki/skills/")) return false;
+      const title = getDisplayWikiTitle(f);
+      if (lineHasNoWikiTag(title)) return false;
+      if (stripNoWikiContent(f.content) === null) return false;
+      return true;
+    })
+    .sort((a, b) => a.path.localeCompare(b.path));
+
+  if (eligible.length === 0) return "";
+
+  const lines: string[] = [];
+  let usedChars = 0;
+  let omitted = 0;
+
+  for (let i = 0; i < eligible.length; i++) {
+    const file = eligible[i];
+    const title = getDisplayWikiTitle(file);
+    const line = `- \`${file.path}\` — ${title}`;
+    const remainingCount = eligible.length - i;
+    const trailerReserve = remainingCount > 1 ? 32 : 0;
+    if (
+      lines.length > 0 &&
+      usedChars + line.length + 1 + trailerReserve > maxChars
+    ) {
+      omitted = remainingCount;
+      break;
+    }
+    lines.push(line);
+    usedChars += line.length + 1;
+  }
+
+  if (omitted > 0) {
+    lines.push(`…(+${omitted} more pages)`);
+  }
+  return lines.join("\n");
+}
+
+function extractExplicitWikiMentions(text: string): {
+  wikilinks: string[];
+  wikiPaths: string[];
+} {
+  const wikilinks = new Set<string>();
+  const wikiPaths = new Set<string>();
+
+  const wikiLinkRe = /\[\[([^[\]|#]+)(?:[|#][^[\]]*)?\]\]/g;
+  let m: RegExpExecArray | null;
+  while ((m = wikiLinkRe.exec(text)) !== null) {
+    const target = m[1].trim().toLowerCase();
+    if (target) wikilinks.add(target);
+  }
+
+  const pathRe = /\bwiki\/[A-Za-z0-9._/\-\u0590-\u05FF]+(?:\.md)?/gi;
+  while ((m = pathRe.exec(text)) !== null) {
+    const raw = m[0].trim().replace(/[.,;:!?)]+$/, "").toLowerCase();
+    if (raw) {
+      wikiPaths.add(raw.endsWith(".md") ? raw : `${raw}.md`);
+    }
+  }
+
+  return {
+    wikilinks: Array.from(wikilinks),
+    wikiPaths: Array.from(wikiPaths),
+  };
 }
 
 const MISSION_QUERY_RE =
   /(?:^|[^\w\u0590-\u05FF])(?:missions?|daily|weekly|monthly|today|week|month|routines?|schedule|shabbat|[והבלכמש]?(?:משימה|משימות|יומי(?:ת|ות)?|שבועי(?:ת|ות)?|חודשי(?:ת|ות)?|היום|שבוע|חודש|שגרה|שבת))(?![\w\u0590-\u05FF])/i;
 
 /**
- * Ranks cached Wiki Vault pages by bilingual Hebrew + English keyword overlap
- * against the user's message, excluding `wiki/INSTRUCTIONS.md`, `wiki/index.md`,
+ * Ranks cached Wiki Vault pages by explicit `[[wikilink]]` / `wiki/...` mentions
+ * and bilingual Hebrew + English keyword overlap across the latest query and recent
+ * conversation turns, excluding `wiki/INSTRUCTIONS.md`, `wiki/index.md`,
  * non-markdown files, and `#no-wiki` pages.
  */
 export function rankWikiFilesForQuery(
   files: CachedWikiFile[],
   query: string,
-  maxFiles = MAX_TOP_WIKI_PAGES
+  maxFiles = MAX_TOP_WIKI_PAGES,
+  recentMessages?: LlmChatTurn[]
 ): CachedWikiFile[] {
-  const tokens = tokenizeBilingualQuery(query);
+  const recentText = (recentMessages ?? [])
+    .slice(-4)
+    .map((m) => m.content)
+    .join("\n");
+  const combinedText = recentText ? `${query}\n${recentText}` : query;
+
+  const queryTokens = tokenizeBilingualQuery(query);
+  const recentTokens = recentText
+    ? tokenizeBilingualQuery(recentText).filter((t) => !queryTokens.includes(t))
+    : [];
+  const { wikilinks, wikiPaths } = extractExplicitWikiMentions(combinedText);
   const isMissionQuery = MISSION_QUERY_RE.test(query);
+
   const candidates = files.filter((f) => {
     const lower = f.path.toLowerCase();
     if (!lower.endsWith(".md")) return false;
+    if (lower.startsWith("wiki/skills/")) return false;
     if (lower === "wiki/instructions.md" || lower === "instructions.md") {
       return false;
     }
@@ -330,19 +462,49 @@ export function rankWikiFilesForQuery(
 
   const scored = candidates
     .map((file) => {
+      const displayTitle = getDisplayWikiTitle(file);
+      if (lineHasNoWikiTag(displayTitle)) return null;
       const cleaned = stripNoWikiContent(file.content);
       if (!cleaned) return null;
 
       const lowerPath = file.path.toLowerCase();
-      const lowerTitle = getDisplayWikiTitle(file).toLowerCase();
+      const lowerNoExt = lowerPath.replace(/^wiki\//, "").replace(/\.md$/, "");
+      const lowerStem = getWikiFileStem(file.path).toLowerCase();
+      const lowerTitle = displayTitle.toLowerCase();
       const lowerBody = cleaned.toLowerCase();
 
       let score = 0;
-      for (const tok of tokens) {
-        if (lowerTitle.includes(tok)) score += 6;
+
+      // Strong priority for explicit `wiki/...` paths and `[[wikilinks]]`
+      for (const p of wikiPaths) {
+        if (lowerPath === p) {
+          score += 25;
+        }
+      }
+      for (const wl of wikilinks) {
+        if (
+          wl === lowerNoExt ||
+          wl === lowerStem ||
+          wl === lowerTitle ||
+          `wiki/${wl}.md` === lowerPath
+        ) {
+          score += 20;
+        } else if (lowerPath.includes(wl) || lowerTitle.includes(wl)) {
+          score += 8;
+        }
+      }
+
+      for (const tok of queryTokens) {
+        if (lowerTitle.includes(tok) || lowerStem.includes(tok)) score += 6;
         if (lowerPath.includes(tok)) score += 3;
         if (lowerBody.includes(tok)) score += 2;
       }
+      for (const tok of recentTokens) {
+        if (lowerTitle.includes(tok) || lowerStem.includes(tok)) score += 3;
+        if (lowerPath.includes(tok)) score += 1.5;
+        if (lowerBody.includes(tok)) score += 0.75;
+      }
+
       // Small boost for mission trackers only when asking about missions/schedule/routines
       if (lowerPath.includes("missions/") && isMissionQuery) {
         score += 0.5;
@@ -361,6 +523,110 @@ export function rankWikiFilesForQuery(
   const positive = scored.filter((s) => s.score > 0);
   const chosen = positive.length > 0 ? positive : scored;
   return chosen.slice(0, maxFiles).map((s) => s.file);
+}
+
+export interface LoadedOnDemandWikiPages {
+  loaded: Array<{ path: string; content: string }>;
+  missing: string[];
+  skippedNoWiki: string[];
+  formattedContext: string;
+}
+
+/**
+ * Loads exact full Library pages strictly from local IndexedDB `wikiDb.ts` for the
+ * bounded 2-step `endeavor-read` loop. Every file is scrubbed through fail-closed
+ * `stripNoWikiContent` and capped to max 4 files / max 18,000 combined chars.
+ */
+export async function loadRequestedWikiPages(
+  userId: number,
+  requestedPaths: string[],
+  limits: { maxFiles?: number; maxChars?: number } = {}
+): Promise<LoadedOnDemandWikiPages> {
+  const maxFiles = Math.max(
+    1,
+    Math.min(limits.maxFiles ?? MAX_ON_DEMAND_READ_FILES, MAX_ON_DEMAND_READ_FILES)
+  );
+  const maxChars = Math.max(
+    500,
+    Math.min(limits.maxChars ?? MAX_ON_DEMAND_READ_CHARS, MAX_ON_DEMAND_READ_CHARS)
+  );
+
+  const uniquePaths: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of requestedPaths) {
+    const normalized = normalizeWikiReadPath(raw);
+    if (!normalized) continue;
+    const lower = normalized.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    uniquePaths.push(normalized);
+    if (uniquePaths.length >= maxFiles) break;
+  }
+
+  if (uniquePaths.length === 0) {
+    return { loaded: [], missing: [], skippedNoWiki: [], formattedContext: "" };
+  }
+
+  const cachedFiles = await listCachedWikiFiles(userId);
+  const byLowerPath = new Map(
+    cachedFiles.map((f) => [f.path.toLowerCase(), f])
+  );
+
+  const loaded: Array<{ path: string; content: string }> = [];
+  const missing: string[] = [];
+  const skippedNoWiki: string[] = [];
+  const blocks: string[] = [];
+  let usedChars = 0;
+
+  for (const reqPath of uniquePaths) {
+    const file = byLowerPath.get(reqPath.toLowerCase());
+    if (!file) {
+      missing.push(reqPath);
+      continue;
+    }
+    const displayTitle = getDisplayWikiTitle(file);
+    if (lineHasNoWikiTag(displayTitle)) {
+      skippedNoWiki.push(file.path);
+      continue;
+    }
+    const cleaned = stripNoWikiContent(file.content);
+    if (!cleaned) {
+      skippedNoWiki.push(file.path);
+      continue;
+    }
+
+    const remainingBudget = maxChars - usedChars;
+    if (remainingBudget <= 0) break;
+
+    const boundedContent = truncateText(cleaned, remainingBudget);
+    loaded.push({ path: file.path, content: boundedContent });
+    blocks.push(`### ${file.path}\n${boundedContent}`);
+    usedChars += boundedContent.length;
+  }
+
+  const parts: string[] = [];
+  if (blocks.length > 0) {
+    parts.push(
+      `=== ON-DEMAND REQUESTED LIBRARY PAGES ===\n${blocks.join("\n\n")}`
+    );
+  }
+  if (missing.length > 0) {
+    parts.push(
+      `Requested Library pages not found in local cache: ${missing.join(", ")}`
+    );
+  }
+  if (skippedNoWiki.length > 0) {
+    parts.push(
+      `Skipped private (#no-wiki) pages: ${skippedNoWiki.length} page(s) withheld for privacy.`
+    );
+  }
+
+  return {
+    loaded,
+    missing,
+    skippedNoWiki,
+    formattedContext: parts.join("\n\n"),
+  };
 }
 
 function truncateText(text: string, maxChars: number): string {
@@ -456,12 +722,15 @@ function formatTodoTreeContext(
     for (const bucket of buckets) {
       if (bucket.tasks.length === 0) continue;
       missionLines.push(
-        `- ${bucket.title}${bucket.mission_period ? ` (${bucket.mission_period})` : ""}:`
+        `- [MISSIONS cadence=${bucket.cadence}] ${bucket.title}${bucket.mission_period ? ` (${bucket.mission_period})` : ""} (${bucket.completed_tasks}/${bucket.total_tasks} done):`
       );
       for (const task of bucket.tasks) {
         count += 1;
         const state = task.is_completed ? "DONE" : "TODO";
-        missionLines.push(`  - [${state} id=${task.id}] ${task.title}`);
+        const due = task.due_date ? ` due=${task.due_date}` : "";
+        missionLines.push(
+          `  - [${state} id=${task.id} cadence=${bucket.cadence}${due}] ${task.title}`
+        );
       }
     }
     if (missionLines.length > 0) {
@@ -506,12 +775,21 @@ export async function assembleLibrarianContext(params: {
   userId: number;
   userTimezone: string;
   query: string;
+  recentMessages?: LlmChatTurn[];
   sources: ChatContextSources;
   fallbackInstructions?: string;
   queryClient?: QueryClient;
   signal?: AbortSignal;
 }): Promise<AssembledChatContext> {
-  const { userId, userTimezone, query, sources, queryClient, signal } = params;
+  const {
+    userId,
+    userTimezone,
+    query,
+    recentMessages,
+    sources,
+    queryClient,
+    signal,
+  } = params;
   const { today, effectiveTz } = todayInTimezone(userTimezone);
   const todayStr = format(today, "yyyy-MM-dd");
 
@@ -531,6 +809,7 @@ export async function assembleLibrarianContext(params: {
 
   let vaultInstructions = "";
   let vaultIndex = "";
+  let vaultDirectory = "";
   let topVaultPages: CachedWikiFile[] = [];
 
   if (sources.vault) {
@@ -561,7 +840,13 @@ export async function assembleLibrarianContext(params: {
           vaultIndex = truncateText(cleanedIndex, MAX_INDEX_CHARS);
         }
       }
-      topVaultPages = rankWikiFilesForQuery(files, query, MAX_TOP_WIKI_PAGES);
+      vaultDirectory = buildWikiDirectory(files, MAX_DIRECTORY_CHARS);
+      topVaultPages = rankWikiFilesForQuery(
+        files,
+        query,
+        MAX_TOP_WIKI_PAGES,
+        recentMessages
+      );
     } catch {
       // IndexedDB unavailable — continue gracefully without vault context
     }
@@ -693,8 +978,15 @@ export async function assembleLibrarianContext(params: {
       "- Never expose or request content marked #no-wiki.",
       "- Keep replies clear, warm, concise, and formatted in clean Markdown.",
       "",
+      "On-Demand Library Page Read (2-Step Read):",
+      "- If you see a relevant file in the Library Page Directory whose exact full contents are NOT included below and you need to read it before answering or editing, reply ONLY with a single fenced ```endeavor-read``` JSON block (max 4 paths, strictly inside `wiki/*.md`, never `wiki/skills/*`):",
+      "```endeavor-read",
+      '{"paths": ["wiki/projects/endeavor.md"]}',
+      "```",
+      "- Do NOT emit endeavor-read if the full pages you need are already included below.",
+      "",
       "Structured Inline Actions:",
-      "- ONLY when the user explicitly asks to create/update/delete a task or calendar event, or gives you a persistent behavioral instruction to remember for future chats/Librarian runs, append a single fenced ```endeavor-actions``` JSON block at the very end of your reply:",
+      "- ONLY when the user explicitly asks to create/update/delete a task, calendar event, routine mission, or Library/Wiki page, append an entry to their Journal, or give you a persistent behavioral instruction to remember for future chats/Librarian runs, append a single fenced ```endeavor-actions``` JSON block at the very end of your reply:",
       "```endeavor-actions",
       '{ "actions": [ ... ] }',
       "```",
@@ -705,7 +997,30 @@ export async function assembleLibrarianContext(params: {
       '  - {"type":"calendar_create","summary":"...","start":"ISO-8601 or YYYY-MM-DD","end":"ISO-8601 or YYYY-MM-DD","all_day":false,"location":"...","description":"...","reason":"..."}',
       '  - {"type":"calendar_update","event_id":"...","summary":"...","start":"...","end":"...","all_day":false,"reason":"..."}',
       '  - {"type":"calendar_delete","event_id":"...","summary":"...","reason":"..."}',
+      '  - {"type":"mission_upsert","cadence":"daily"|"weekly"|"monthly","mode":"add"|"replace","period":"optional","missions":[{"title":"...","reason":"...","due_date":"YYYY-MM-DD"}],"reason":"..."} (1-7 missions; omit period to auto-resolve active local day/Shabbat week/month)',
+      '  - {"type":"mission_swap","cadence":"daily"|"weekly"|"monthly","replace_node_id":123,"title":"...","reason":"...","due_date":"YYYY-MM-DD"} (target exact mission id and cadence from ### Routine Missions)',
+      '  - {"type":"journal_append","date":"YYYY-MM-DD (optional; omit for today)","text":"...","reason":"..."} (strictly append-only)',
+      '  - {"type":"workflow_dispatch","workflow":"nightly-wiki.yml"|"librarian-routines.yml","input_value":"ingest|enrich|lint|synthesize|all-morning|actions|missions-auto|missions-daily|missions-weekly|missions-monthly","label":"short human label","reason":"..."}',
       '  - {"type":"rulebook_append","rule_section":"General Behavior | Missions & Actions | Style & Language","rule_lines":["..."],"reason":"..."}',
+      '  - {"type":"wiki_create","path":"wiki/topics/example.md","content":"---\\ntype: concept\\ntags: [topic]\\nupdated: YYYY-MM-DD\\n---\\n\\n# Title\\n...","commit_message":"...","reason":"..."}',
+      '  - {"type":"wiki_update","path":"wiki/projects/endeavor.md","mode":"append"|"replace","content":"...","commit_message":"...","reason":"..."}',
+      '  - {"type":"wiki_delete","path":"wiki/topics/obsolete.md","commit_message":"...","reason":"..."}',
+      '  - {"type":"wiki_batch","summary":"...","commit_message":"...","reason":"...","operations":[{"type":"create"|"update"|"delete","path":"wiki/...","mode":"append"|"replace","content":"..."}]} (max 12 ops, max 3 deletes)',
+      "- On-Demand GitHub Actions Routines (`workflow_dispatch`):",
+      '  - "Ingest today\'s journal" -> workflow="nightly-wiki.yml", input_value="ingest"',
+      '  - "Enrich my vault" -> workflow="nightly-wiki.yml", input_value="enrich"',
+      '  - "Lint my wiki" -> workflow="nightly-wiki.yml", input_value="lint"',
+      '  - "Synthesize my wiki" -> workflow="nightly-wiki.yml", input_value="synthesize"',
+      '  - "Run morning routines" -> workflow="librarian-routines.yml", input_value="all-morning" (or "actions" for task/calendar actions only)',
+      '  - "Refresh daily/weekly/monthly missions via workflow" -> workflow="librarian-routines.yml", input_value="missions-daily"|"missions-weekly"|"missions-monthly"|"missions-auto"',
+      "- Journal Append Voice Rule (`journal_append`):",
+      "  - Write `text` in plain, natural first-person prose matching the user's Hebrew/English voice, exactly as if the user typed it themselves.",
+      "  - NEVER wrap `journal_append` text in `> [!librarian]` callouts, AI prefixes, or robotic attribution unless the user explicitly asks for one.",
+      "  - Journal edits are strictly append-only; never attempt to overwrite or delete existing journal entries.",
+      "- Library / Wiki Write Guardrails:",
+      "  - Follow `wiki/SCHEMA.md` YAML frontmatter (`type`, `tags`, `updated`) on new/replaced pages.",
+      "  - Keep external AI background commentary inside `> [!librarian]` callout blocks, separate from the user's own facts.",
+      "  - NEVER write to `wiki/SCHEMA.md`, `wiki/log.md`, or `wiki/skills/*`, and NEVER delete `wiki/INSTRUCTIONS.md` or `wiki/index.md`.",
       "- When no action is needed, respond with normal Markdown prose and NO endeavor-actions block.",
     ].join("\n"),
   ];
@@ -716,8 +1031,11 @@ export async function assembleLibrarianContext(params: {
     );
   }
 
-  if (vaultIndex || vaultPageBlocks.length > 0) {
+  if (vaultDirectory || vaultIndex || vaultPageBlocks.length > 0) {
     const parts: string[] = [];
+    if (vaultDirectory) {
+      parts.push(`### Library Page Directory\n${vaultDirectory}`);
+    }
     if (vaultIndex) parts.push(`### Vault Index (wiki/index.md)\n${vaultIndex}`);
     if (vaultPageBlocks.length > 0) parts.push(vaultPageBlocks.join("\n\n"));
     promptSections.push(`=== WIKI VAULT CONTEXT ===\n${parts.join("\n\n")}`);

@@ -1050,6 +1050,409 @@
 .chat-src-trigger.auto-on .chat-auto-dot {
   display: inline-block;
 }
+.chat-src-trigger.auto-free .chat-auto-dot {
+  display: inline-block;
+  background: #e09c5a;
+}
+
+/* 3-Level Chat Autonomy Segmented Selector */
+.chat-autonomy-block {
+  padding-top: 9px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.chat-autonomy-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.chat-autonomy-warn {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(224, 156, 90, 0.18);
+  border: 1px solid rgba(224, 156, 90, 0.45);
+  color: #f3c48f;
+}
+.chat-autonomy-seg {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+.chat-autonomy-btn {
+  min-height: 36px;
+  padding: 0 8px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.04);
+  color: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  opacity: 0.74;
+  cursor: pointer;
+  transition:
+    background 140ms ease,
+    border-color 140ms ease,
+    opacity 140ms ease;
+}
+.chat-autonomy-btn:hover {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.09);
+}
+.chat-autonomy-btn.active {
+  opacity: 1;
+  background: rgba(126, 196, 160, 0.16);
+  border-color: rgba(126, 196, 160, 0.48);
+  font-weight: 600;
+}
+.chat-autonomy-btn.active.warn {
+  background: rgba(224, 156, 90, 0.18);
+  border-color: rgba(224, 156, 90, 0.52);
+  color: #f7d6ad;
+}
+.chat-autonomy-desc {
+  display: block;
+  font-size: 11px;
+  line-height: 1.45;
+  opacity: 0.68;
+}
+
+/* Single & Multi-File Library Wiki Action Cards */
+.chat-wiki-path-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.chat-wiki-path-pill {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.08);
+  color: inherit;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.chat-wiki-preview-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 2px;
+}
+.chat-wiki-toggle-btn {
+  min-height: 38px;
+  padding: 0 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  color: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.chat-wiki-toggle-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+.chat-wiki-editor {
+  width: 100%;
+  min-height: 140px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(0, 0, 0, 0.3);
+  color: inherit;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.5;
+  resize: vertical;
+  outline: none;
+}
+.chat-wiki-editor:focus {
+  border-color: var(--focus-ring);
+}
+.chat-wiki-batch-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+}
+.chat-wiki-batch-item {
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(0, 0, 0, 0.16);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.chat-wiki-batch-item.excluded {
+  opacity: 0.48;
+}
+.chat-wiki-batch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.chat-wiki-batch-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  min-height: 36px;
+  cursor: pointer;
+}
+.chat-wiki-batch-check input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  accent-color: #7ec4a0;
+  cursor: pointer;
+}
+.chat-wiki-op-badge {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 2px 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+.chat-wiki-op-badge.tone-create {
+  background: rgba(114, 178, 146, 0.2);
+  color: #93d4b2;
+}
+.chat-wiki-op-badge.tone-append {
+  background: rgba(120, 165, 224, 0.2);
+  color: #a9cbf7;
+}
+.chat-wiki-op-badge.tone-replace {
+  background: rgba(200, 169, 110, 0.22);
+  color: #e6c98e;
+}
+.chat-wiki-op-badge.tone-delete {
+  background: rgba(201, 56, 71, 0.24);
+  color: #f6a6ae;
+}
+.chat-wiki-op-expand {
+  min-height: 36px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  color: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.chat-wiki-op-expand:hover {
+  background: rgba(255, 255, 255, 0.09);
+}
+.chat-wiki-commit-label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  opacity: 0.8;
+}
+.chat-wiki-commit-input {
+  width: 100%;
+  min-height: 38px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(0, 0, 0, 0.24);
+  color: inherit;
+  font-size: 12.5px;
+  outline: none;
+}
+.chat-wiki-commit-input:focus {
+  border-color: var(--focus-ring);
+}
+.chat-wiki-applied-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+.chat-wiki-open-chip {
+  min-height: 34px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(147, 212, 178, 0.3);
+  background: rgba(114, 178, 146, 0.12);
+  color: #b4e6cb;
+  font-size: 11.5px;
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.chat-wiki-open-chip:hover {
+  background: rgba(114, 178, 146, 0.22);
+}
+
+/* Live Missions & Append-Only Journal Action Cards */
+.chat-mission-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 2px;
+}
+.chat-mission-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.chat-mission-badge,
+.chat-journal-date-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 9px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.chat-mission-badge {
+  background: rgba(200, 169, 110, 0.18);
+  border: 1px solid rgba(200, 169, 110, 0.36);
+  color: #e8cfa0;
+}
+.chat-journal-date-pill {
+  background: rgba(120, 165, 224, 0.18);
+  border: 1px solid rgba(120, 165, 224, 0.36);
+  color: #b7d3fa;
+}
+.chat-mission-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.chat-mission-item {
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(0, 0, 0, 0.16);
+  padding: 7px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.chat-mission-title {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+.chat-mission-why {
+  font-size: 11.5px;
+  line-height: 1.45;
+  opacity: 0.72;
+}
+.chat-journal-preview {
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(0, 0, 0, 0.16);
+  padding: 9px 11px;
+  font-size: 13px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.chat-journal-editor {
+  font-family: inherit;
+  min-height: 110px;
+}
+
+/* GitHub Actions Workflow Dispatch Status & Permission Helper */
+.chat-workflow-status-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+}
+.chat-workflow-status-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.chat-workflow-pill {
+  min-height: 28px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.chat-workflow-pill.tone-queued {
+  background: rgba(120, 165, 224, 0.18);
+  border: 1px solid rgba(120, 165, 224, 0.36);
+  color: #b7d3fa;
+}
+.chat-workflow-pill.tone-running {
+  background: rgba(200, 169, 110, 0.22);
+  border: 1px solid rgba(200, 169, 110, 0.44);
+  color: #f0d7a2;
+}
+.chat-workflow-pill.tone-completed {
+  background: rgba(114, 178, 146, 0.22);
+  border: 1px solid rgba(114, 178, 146, 0.44);
+  color: #a6e3c2;
+}
+.chat-workflow-pill.tone-failed {
+  background: rgba(201, 56, 71, 0.24);
+  border: 1px solid rgba(201, 56, 71, 0.44);
+  color: #f6a6ae;
+}
+.chat-workflow-pill.tone-error {
+  background: rgba(224, 156, 90, 0.2);
+  border: 1px solid rgba(224, 156, 90, 0.44);
+  color: #f7d6ad;
+}
+.chat-workflow-perm-help {
+  margin-top: 4px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(224, 156, 90, 0.38);
+  background: rgba(224, 156, 90, 0.12);
+  color: #f7dfc0;
+}
+
+@media (max-width: 780px) {
+  .chat-autonomy-btn,
+  .chat-wiki-toggle-btn,
+  .chat-wiki-batch-check,
+  .chat-wiki-op-expand,
+  .chat-wiki-commit-input,
+  .chat-wiki-open-chip {
+    min-height: 44px;
+  }
+  .chat-wiki-editor,
+  .chat-wiki-commit-input {
+    font-size: 16px;
+  }
+}
 
 .chat-send-action {
   min-height: 34px;
@@ -1215,6 +1618,23 @@
   color: #14161d;
 }
 
+/* Shared typography defaults for all 8 themed Messenger styles (non-default) */
+:where(.chat-drawer:not(.chat-world-default)) .chat-stage-identity h2 {
+  font-family: var(--font-display);
+}
+:where(.chat-drawer:not(.chat-world-default)) .chat-stage-whisper {
+  font-family: "Cormorant Garamond", Georgia, serif;
+  font-size: 15px;
+}
+:where(.chat-drawer:not(.chat-world-default)) .chat-bot-prose {
+  font-family: "Cormorant Garamond", "Heebo", Georgia, serif;
+  font-size: 18px;
+  line-height: 1.66;
+}
+:where(.chat-drawer:not(.chat-world-default)) .chat-act-kicker {
+  font-family: var(--font-display);
+}
+
 /* 2. MEDIEVAL LIBRARIAN — Candlelit Oak & Illuminated Codex */
 .chat-world-medieval {
   --drawer-bg: #1b1612;
@@ -1231,12 +1651,9 @@
   color: #f0e7d8;
 }
 .chat-world-medieval .chat-stage-identity h2 {
-  font-family: var(--font-display);
   color: #f5dfb8;
 }
 .chat-world-medieval .chat-stage-whisper {
-  font-family: "Cormorant Garamond", Georgia, serif;
-  font-size: 15px;
   color: #d8be96;
 }
 .chat-world-medieval .chat-courier-fx {
@@ -1245,9 +1662,6 @@
   color: #f5e2c0;
 }
 .chat-world-medieval .chat-bot-prose {
-  font-family: "Cormorant Garamond", "Heebo", Georgia, serif;
-  font-size: 18px;
-  line-height: 1.66;
   color: #f1e8d9;
 }
 .chat-world-medieval .chat-cite {
@@ -1255,7 +1669,6 @@
   text-decoration-color: rgba(230, 188, 124, 0.38);
 }
 .chat-world-medieval .chat-act-kicker {
-  font-family: var(--font-display);
   color: #dfb678;
 }
 .chat-world-medieval .chat-btn-act,
@@ -1280,12 +1693,9 @@
   color: #eae9e1;
 }
 .chat-world-monk .chat-stage-identity h2 {
-  font-family: var(--font-display);
   color: #e6e4d5;
 }
 .chat-world-monk .chat-stage-whisper {
-  font-family: "Cormorant Garamond", Georgia, serif;
-  font-size: 15px;
   color: #b2bfa8;
 }
 .chat-world-monk .chat-courier-fx {
@@ -1294,8 +1704,6 @@
   color: #dce7d5;
 }
 .chat-world-monk .chat-bot-prose {
-  font-family: "Cormorant Garamond", "Heebo", Georgia, serif;
-  font-size: 18px;
   line-height: 1.68;
   color: #eceae1;
 }
@@ -1304,7 +1712,6 @@
   text-decoration-color: rgba(167, 196, 159, 0.38);
 }
 .chat-world-monk .chat-act-kicker {
-  font-family: var(--font-display);
   color: #b5c4a8;
 }
 .chat-world-monk .chat-btn-act,
@@ -1329,12 +1736,9 @@
   color: #eee6dc;
 }
 .chat-world-reinette .chat-stage-identity h2 {
-  font-family: var(--font-display);
   color: #f2e1c4;
 }
 .chat-world-reinette .chat-stage-whisper {
-  font-family: "Cormorant Garamond", Georgia, serif;
-  font-size: 15px;
   color: #dcc6a0;
 }
 .chat-world-reinette .chat-courier-fx {
@@ -1343,9 +1747,6 @@
   color: #f4dfb5;
 }
 .chat-world-reinette .chat-bot-prose {
-  font-family: "Cormorant Garamond", "Heebo", Georgia, serif;
-  font-size: 18px;
-  line-height: 1.66;
   color: #efe7dc;
 }
 .chat-world-reinette .chat-cite {
@@ -1353,7 +1754,6 @@
   text-decoration-color: rgba(226, 162, 168, 0.36);
 }
 .chat-world-reinette .chat-act-kicker {
-  font-family: var(--font-display);
   color: #d9bc84;
 }
 .chat-world-reinette .chat-act-card::after {
@@ -1398,12 +1798,9 @@
   color: #eeeae0;
 }
 .chat-world-crane .chat-stage-identity h2 {
-  font-family: var(--font-display);
   color: #f5ecd9;
 }
 .chat-world-crane .chat-stage-whisper {
-  font-family: "Cormorant Garamond", Georgia, serif;
-  font-size: 15px;
   color: #d8c7a0;
 }
 .chat-world-crane .chat-courier-fx {
@@ -1412,9 +1809,6 @@
   color: #f5ebd5;
 }
 .chat-world-crane .chat-bot-prose {
-  font-family: "Cormorant Garamond", "Heebo", Georgia, serif;
-  font-size: 18px;
-  line-height: 1.66;
   color: #f0ebe0;
 }
 .chat-world-crane .chat-cite {
@@ -1422,6 +1816,7 @@
   text-decoration-color: rgba(229, 206, 156, 0.36);
 }
 .chat-world-crane .chat-act-kicker {
+  font-family: var(--font-sans);
   color: #dfc998;
 }
 .chat-world-crane .chat-act-card {
@@ -1466,12 +1861,9 @@
   color: #eee8db;
 }
 .chat-world-azik .chat-stage-identity h2 {
-  font-family: var(--font-display);
   color: #efd8b4;
 }
 .chat-world-azik .chat-stage-whisper {
-  font-family: "Cormorant Garamond", Georgia, serif;
-  font-size: 15px;
   color: #a7cfbd;
 }
 .chat-world-azik .chat-courier-fx {
@@ -1480,9 +1872,6 @@
   color: #cdebd9;
 }
 .chat-world-azik .chat-bot-prose {
-  font-family: "Cormorant Garamond", "Heebo", Georgia, serif;
-  font-size: 18px;
-  line-height: 1.66;
   color: #efe8db;
 }
 .chat-world-azik .chat-cite {
@@ -1490,7 +1879,6 @@
   text-decoration-color: rgba(144, 202, 178, 0.36);
 }
 .chat-world-azik .chat-act-kicker {
-  font-family: var(--font-display);
   color: #d4a674;
 }
 .chat-world-azik .chat-btn-act,
@@ -1515,12 +1903,9 @@
   color: #eeeaf5;
 }
 .chat-world-doll .chat-stage-identity h2 {
-  font-family: var(--font-display);
   color: #ece0fa;
 }
 .chat-world-doll .chat-stage-whisper {
-  font-family: "Cormorant Garamond", Georgia, serif;
-  font-size: 15px;
   color: #c7b6df;
 }
 .chat-world-doll .chat-courier-fx {
@@ -1529,9 +1914,6 @@
   color: #ebe0fa;
 }
 .chat-world-doll .chat-bot-prose {
-  font-family: "Cormorant Garamond", "Heebo", Georgia, serif;
-  font-size: 18px;
-  line-height: 1.66;
   color: #efeaf6;
 }
 .chat-world-doll .chat-cite {
@@ -1539,7 +1921,6 @@
   text-decoration-color: rgba(203, 182, 235, 0.38);
 }
 .chat-world-doll .chat-act-kicker {
-  font-family: var(--font-display);
   color: #c8b4e6;
 }
 .chat-world-doll .chat-btn-act,
@@ -1564,12 +1945,9 @@
   color: #e9ecf2;
 }
 .chat-world-hela .chat-stage-identity h2 {
-  font-family: var(--font-display);
   color: #e6ebf5;
 }
 .chat-world-hela .chat-stage-whisper {
-  font-family: "Cormorant Garamond", Georgia, serif;
-  font-size: 15px;
   color: #aeb8cc;
 }
 .chat-world-hela .chat-courier-fx {
@@ -1578,9 +1956,6 @@
   color: #e6ecf7;
 }
 .chat-world-hela .chat-bot-prose {
-  font-family: "Cormorant Garamond", "Heebo", Georgia, serif;
-  font-size: 18px;
-  line-height: 1.66;
   color: #ebeff6;
 }
 .chat-world-hela .chat-cite {
@@ -1588,7 +1963,6 @@
   text-decoration-color: rgba(185, 200, 230, 0.38);
 }
 .chat-world-hela .chat-act-kicker {
-  font-family: var(--font-display);
   color: #b8c2d6;
 }
 .chat-world-hela .chat-btn-act,
@@ -1614,12 +1988,9 @@
   color: #e8efee;
 }
 .chat-world-lantern .chat-stage-identity h2 {
-  font-family: var(--font-display);
   color: #f0dbb6;
 }
 .chat-world-lantern .chat-stage-whisper {
-  font-family: "Cormorant Garamond", Georgia, serif;
-  font-size: 15px;
   color: #9fc7c2;
 }
 .chat-world-lantern .chat-courier-fx {
@@ -1628,9 +1999,6 @@
   color: #f2e0be;
 }
 .chat-world-lantern .chat-bot-prose {
-  font-family: "Cormorant Garamond", "Heebo", Georgia, serif;
-  font-size: 18px;
-  line-height: 1.66;
   color: #eaf1f0;
 }
 .chat-world-lantern .chat-cite {
@@ -1638,7 +2006,6 @@
   text-decoration-color: rgba(142, 201, 194, 0.38);
 }
 .chat-world-lantern .chat-act-kicker {
-  font-family: var(--font-display);
   color: #deb87a;
 }
 .chat-world-lantern .chat-btn-act,

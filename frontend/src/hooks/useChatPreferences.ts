@@ -1,5 +1,6 @@
 import { accountApi } from "../api";
 import type {
+  ChatAutonomyMode,
   ChatPreferences,
   ChatPreferencesUpdate,
   ChatTheme,
@@ -13,11 +14,18 @@ export const DEFAULT_CHAT_PREFS: ChatPreferences = {
   theme: "default",
   stage_collapsed: false,
   auto_apply_safe: false,
+  autonomy_mode: "review",
   fallback_instructions: "",
 };
 
 export const CHAT_PREFS_STORAGE_PREFIX = "endeavor:chat_prefs";
 const MAX_FALLBACK_INSTRUCTIONS_LEN = 4000;
+
+export const VALID_CHAT_AUTONOMY_MODES = new Set<ChatAutonomyMode>([
+  "review",
+  "safe_auto",
+  "free_range",
+]);
 
 export const VALID_CHAT_THEMES = new Set<ChatTheme>([
   "default",
@@ -39,6 +47,19 @@ export function sanitizeChatPrefs(raw: unknown): ChatPreferences {
       ? obj.fallback_instructions.slice(0, MAX_FALLBACK_INSTRUCTIONS_LEN)
       : DEFAULT_CHAT_PREFS.fallback_instructions;
 
+  const legacyAutoApply =
+    typeof obj.auto_apply_safe === "boolean"
+      ? obj.auto_apply_safe
+      : DEFAULT_CHAT_PREFS.auto_apply_safe;
+
+  const autonomyMode: ChatAutonomyMode = VALID_CHAT_AUTONOMY_MODES.has(
+    obj.autonomy_mode as ChatAutonomyMode
+  )
+    ? (obj.autonomy_mode as ChatAutonomyMode)
+    : legacyAutoApply
+      ? "safe_auto"
+      : "review";
+
   return {
     theme: VALID_CHAT_THEMES.has(obj.theme as ChatTheme)
       ? (obj.theme as ChatTheme)
@@ -47,10 +68,8 @@ export function sanitizeChatPrefs(raw: unknown): ChatPreferences {
       typeof obj.stage_collapsed === "boolean"
         ? obj.stage_collapsed
         : DEFAULT_CHAT_PREFS.stage_collapsed,
-    auto_apply_safe:
-      typeof obj.auto_apply_safe === "boolean"
-        ? obj.auto_apply_safe
-        : DEFAULT_CHAT_PREFS.auto_apply_safe,
+    auto_apply_safe: autonomyMode !== "review",
+    autonomy_mode: autonomyMode,
     fallback_instructions: fallbackRaw,
   };
 }
@@ -60,6 +79,7 @@ function chatPrefsEqual(a: ChatPreferences, b: ChatPreferences): boolean {
     a.theme === b.theme &&
     a.stage_collapsed === b.stage_collapsed &&
     a.auto_apply_safe === b.auto_apply_safe &&
+    a.autonomy_mode === b.autonomy_mode &&
     a.fallback_instructions === b.fallback_instructions
   );
 }

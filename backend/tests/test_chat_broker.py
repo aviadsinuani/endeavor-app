@@ -81,6 +81,7 @@ def test_chat_prefs_defaults_patch_export_isolation_and_validation(test_env):
         "theme": "default",
         "stage_collapsed": False,
         "auto_apply_safe": False,
+        "autonomy_mode": "review",
         "fallback_instructions": "",
     }
     assert reg_a["user"]["chat_prefs"] == expected_default
@@ -123,6 +124,7 @@ def test_chat_prefs_defaults_patch_export_isolation_and_validation(test_env):
         "theme": "crane",
         "stage_collapsed": True,
         "auto_apply_safe": True,
+        "autonomy_mode": "safe_auto",
         "fallback_instructions": "- Always respond concisely in Hebrew or English.",
     }
     assert r1.json()["chat_prefs"] == expected_merged
@@ -146,7 +148,7 @@ def test_chat_prefs_defaults_patch_export_isolation_and_validation(test_env):
     # User B remains untouched
     assert client_b.get("/api/auth/me").json()["user"]["chat_prefs"] == expected_default
 
-    # Invalid theme / oversized fallback_instructions -> 422
+    # Invalid theme / autonomy_mode / oversized fallback_instructions -> 422
     assert (
         client_a.patch(
             "/api/account/chat-preferences", json={"theme": "nonexistent"}
@@ -155,8 +157,97 @@ def test_chat_prefs_defaults_patch_export_isolation_and_validation(test_env):
     )
     assert (
         client_a.patch(
+            "/api/account/chat-preferences", json={"autonomy_mode": "god_mode"}
+        ).status_code
+        == 422
+    )
+    assert (
+        client_a.patch(
             "/api/account/chat-preferences",
             json={"fallback_instructions": "x" * 4001},
+        ).status_code
+        == 422
+    )
+
+
+def test_chat_autonomy_mode_three_levels_and_legacy_auto_apply_compat(test_env):
+    import json
+    from app.models import User
+
+    make_client, engine = test_env
+    client = make_client()
+    user_id = _register(client, "autonomy@example.com")["user"]["id"]
+
+    # 1. Legacy JSON without `autonomy_mode` (auto_apply_safe=True -> safe_auto; False -> review)
+    with Session(engine) as session:
+        user = session.get(User, user_id)
+        assert user is not None
+        user.chat_prefs = json.dumps(
+            {
+                "theme": "default",
+                "stage_collapsed": False,
+                "auto_apply_safe": True,
+                "fallback_instructions": "",
+            }
+        )
+        session.add(user)
+        session.commit()
+
+    me_legacy_true = client.get("/api/auth/me").json()["user"]["chat_prefs"]
+    assert me_legacy_true["autonomy_mode"] == "safe_auto"
+    assert me_legacy_true["auto_apply_safe"] is True
+
+    with Session(engine) as session:
+        user = session.get(User, user_id)
+        assert user is not None
+        user.chat_prefs = json.dumps(
+            {
+                "theme": "default",
+                "stage_collapsed": False,
+                "auto_apply_safe": False,
+                "fallback_instructions": "",
+            }
+        )
+        session.add(user)
+        session.commit()
+
+    me_legacy_false = client.get("/api/auth/me").json()["user"]["chat_prefs"]
+    assert me_legacy_false["autonomy_mode"] == "review"
+    assert me_legacy_false["auto_apply_safe"] is False
+
+    # 2. PATCH all 3 explicit autonomy modes and verify auto_apply_safe stays mutually synced
+    for mode, expected_legacy_bool in (
+        ("safe_auto", True),
+        ("free_range", True),
+        ("review", False),
+    ):
+        resp = client.patch(
+            "/api/account/chat-preferences", json={"autonomy_mode": mode}
+        )
+        assert resp.status_code == 200
+        prefs = resp.json()["chat_prefs"]
+        assert prefs["autonomy_mode"] == mode
+        assert prefs["auto_apply_safe"] is expected_legacy_bool
+
+    # 3. Legacy auto_apply_safe-only patches map cleanly to safe_auto / review
+    r_true = client.patch(
+        "/api/account/chat-preferences", json={"auto_apply_safe": True}
+    )
+    assert r_true.status_code == 200
+    assert r_true.json()["chat_prefs"]["autonomy_mode"] == "safe_auto"
+    assert r_true.json()["chat_prefs"]["auto_apply_safe"] is True
+
+    r_false = client.patch(
+        "/api/account/chat-preferences", json={"auto_apply_safe": False}
+    )
+    assert r_false.status_code == 200
+    assert r_false.json()["chat_prefs"]["autonomy_mode"] == "review"
+    assert r_false.json()["chat_prefs"]["auto_apply_safe"] is False
+
+    # 4. Invalid mode returns 422
+    assert (
+        client.patch(
+            "/api/account/chat-preferences", json={"autonomy_mode": "invalid"}
         ).status_code
         == 422
     )

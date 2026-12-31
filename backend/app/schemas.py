@@ -355,10 +355,14 @@ ChatTheme = Literal[
 ]
 
 
+ChatAutonomyMode = Literal["review", "safe_auto", "free_range"]
+
+
 class ChatPreferences(BaseModel):
     theme: ChatTheme = "default"
     stage_collapsed: bool = False
     auto_apply_safe: bool = False
+    autonomy_mode: ChatAutonomyMode = "review"
     fallback_instructions: str = Field(default="", max_length=4000)
 
 
@@ -366,11 +370,16 @@ class ChatPreferencesUpdate(BaseModel):
     theme: Optional[ChatTheme] = None
     stage_collapsed: Optional[bool] = None
     auto_apply_safe: Optional[bool] = None
+    autonomy_mode: Optional[ChatAutonomyMode] = None
     fallback_instructions: Optional[str] = Field(default=None, max_length=4000)
 
 
 def resolve_chat_prefs(raw: Any) -> ChatPreferences:
-    """Resolve stored JSON string (or None / dict) into validated ChatPreferences."""
+    """Resolve stored JSON string (or None / dict) into validated ChatPreferences.
+
+    Backward-compatible with legacy JSON lacking `autonomy_mode`:
+    derives `"safe_auto"` when `auto_apply_safe` is True, else `"review"`.
+    """
     if isinstance(raw, ChatPreferences):
         return raw
     if not raw:
@@ -383,8 +392,17 @@ def resolve_chat_prefs(raw: Any) -> ChatPreferences:
             return ChatPreferences()
     if not isinstance(data, dict):
         return ChatPreferences()
+    normalized = dict(data)
+    if normalized.get("autonomy_mode") is None:
+        normalized["autonomy_mode"] = (
+            "safe_auto" if normalized.get("auto_apply_safe") is True else "review"
+        )
+    else:
+        mode = normalized["autonomy_mode"]
+        if mode in ("review", "safe_auto", "free_range"):
+            normalized["auto_apply_safe"] = mode != "review"
     try:
-        return ChatPreferences.model_validate(data)
+        return ChatPreferences.model_validate(normalized)
     except ValidationError:
         return ChatPreferences()
 
@@ -819,6 +837,35 @@ class AgentMissionsPushRequest(BaseModel):
     period: str = Field(min_length=1, max_length=32)
     missions: list[AgentMissionItem] = Field(min_length=1, max_length=20)
     replace_previous: bool = True
+
+
+UserMissionsManageMode = Literal["add", "swap", "replace"]
+
+
+class UserMissionsManageRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    cadence: MissionCadence
+    mode: UserMissionsManageMode
+    period: Optional[str] = Field(default=None, min_length=1, max_length=32)
+    replace_node_id: Optional[int] = None
+    missions: list[AgentMissionItem] = Field(min_length=1, max_length=7)
+
+    @field_validator("period", mode="before")
+    @classmethod
+    def _blank_period_to_none(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @model_validator(mode="after")
+    def _validate_mode(self) -> "UserMissionsManageRequest":
+        if self.mode == "swap":
+            if self.replace_node_id is None:
+                raise ValueError("mode='swap' requires replace_node_id")
+            if len(self.missions) != 1:
+                raise ValueError("mode='swap' requires exactly 1 replacement mission")
+        return self
 
 
 class AgentMissionsPushResponse(BaseModel):

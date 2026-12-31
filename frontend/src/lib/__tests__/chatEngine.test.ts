@@ -39,6 +39,7 @@ const apiMocks = vi.hoisted(() => ({
   mintWikiGitHubToken: vi.fn(),
   todoGetView: vi.fn(),
   todoGetMissions: vi.fn(),
+  todoManageMissions: vi.fn(),
   todoCreate: vi.fn(),
   todoUpdate: vi.fn(),
   todoRemove: vi.fn(),
@@ -47,6 +48,27 @@ const apiMocks = vi.hoisted(() => ({
   calendarUpdateEvent: vi.fn(),
   calendarDeleteEvent: vi.fn(),
 }));
+
+const journalSyncMocks = vi.hoisted(() => ({
+  syncJournalWithGitHub: vi.fn(),
+  syncJournalWithDrive: vi.fn(),
+}));
+
+vi.mock("../githubJournal", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../githubJournal")>();
+  return {
+    ...actual,
+    syncJournalWithGitHub: journalSyncMocks.syncJournalWithGitHub,
+  };
+});
+
+vi.mock("../googleDriveJournal", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../googleDriveJournal")>();
+  return {
+    ...actual,
+    syncJournalWithDrive: journalSyncMocks.syncJournalWithDrive,
+  };
+});
 
 vi.mock("../../api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../api")>();
@@ -64,6 +86,7 @@ vi.mock("../../api", async (importOriginal) => {
       ...actual.todosApi,
       getView: apiMocks.todoGetView,
       getMissions: apiMocks.todoGetMissions,
+      manageMissions: apiMocks.todoManageMissions,
       create: apiMocks.todoCreate,
       update: apiMocks.todoUpdate,
       remove: apiMocks.todoRemove,
@@ -98,13 +121,25 @@ import {
 } from "../directLlmClient";
 import {
   assembleLibrarianContext,
+  buildWikiDirectory,
+  loadRequestedWikiPages,
   rankWikiFilesForQuery,
   stripNoWikiContent,
 } from "../chatContext";
 import {
   UnsafeWikiWritePathError,
+  WikiActionsPermissionError,
+  WikiFileAlreadyExistsError,
   WikiReadOnlyTokenError,
+  WikiReconnectRequiredError,
+  WikiWorkflowNotFoundError,
   clearWikiGitHubToken,
+  commitWikiVaultBatch,
+  deleteWikiVaultFile,
+  dispatchWikiWorkflow,
+  pollWikiWorkflowRun,
+  validateWikiDeletePath,
+  validateWikiWorkflowDispatch,
   validateWikiWritePath,
   writeWikiVaultFile,
 } from "../githubWiki";
@@ -121,6 +156,8 @@ import {
   isSafeForAutoApply,
   mergeFallbackInstructions,
   saveChatNoteToWiki,
+  shouldAutoApplyAction,
+  syncLibraryAfterWorkflowRun,
   undoChatAction,
 } from "../chatActions";
 
@@ -272,7 +309,7 @@ describe("Stage 24B — Chat Privacy (#no-wiki), LLM Client, IndexedDB, Vault Wr
     it("falls back gracefully to plain Markdown with zero actions", () => {
       const raw = "Just a normal calm reply with [[2026-12-29]] citation.";
       const parsed = parseLibrarianResponse(raw);
-      expect(parsed).toEqual({ reply: raw, actions: [] });
+      expect(parsed).toEqual({ reply: raw, actions: [], readRequests: [] });
     });
 
     it("ignores malformed parent_id and non-ISO/invalid due_date values instead of coercing to null or backend 422s", () => {
@@ -691,6 +728,7 @@ describe("Stage 24B — Chat Privacy (#no-wiki), LLM Client, IndexedDB, Vault Wr
         "wiki/SCHEMA.md",
         "wiki/schema.md",
         "wiki/log.md",
+        "wiki/INSTRUCTIONS.md",
         "wiki/chats\\evil.md",
         "/wiki/INSTRUCTIONS.md",
         "wiki/data.json",
@@ -700,9 +738,11 @@ describe("Stage 24B — Chat Privacy (#no-wiki), LLM Client, IndexedDB, Vault Wr
           UnsafeWikiWritePathError
         );
       }
-      expect(validateWikiWritePath("wiki/INSTRUCTIONS.md")).toBe(
-        "wiki/INSTRUCTIONS.md"
-      );
+      expect(
+        validateWikiWritePath("wiki/INSTRUCTIONS.md", {
+          allowInstructions: true,
+        })
+      ).toBe("wiki/INSTRUCTIONS.md");
       expect(validateWikiWritePath("wiki/chats/2026-12-30-plan.md")).toBe(
         "wiki/chats/2026-12-30-plan.md"
       );
@@ -777,7 +817,9 @@ describe("Stage 24B — Chat Privacy (#no-wiki), LLM Client, IndexedDB, Vault Wr
         );
 
       await expect(
-        writeWikiVaultFile(7, "wiki/INSTRUCTIONS.md", "# Rules", "Update")
+        writeWikiVaultFile(7, "wiki/INSTRUCTIONS.md", "# Rules", "Update", {
+          allowInstructions: true,
+        })
       ).rejects.toBeInstanceOf(WikiReadOnlyTokenError);
     });
 
@@ -814,7 +856,8 @@ describe("Stage 24B — Chat Privacy (#no-wiki), LLM Client, IndexedDB, Vault Wr
           42,
           "wiki/INSTRUCTIONS.md",
           "# Librarian Instructions\n",
-          "Create instructions"
+          "Create instructions",
+          { allowInstructions: true }
         );
 
         expect(received).toEqual([
@@ -2048,6 +2091,1777 @@ describe("Stage 24B — Chat Privacy (#no-wiki), LLM Client, IndexedDB, Vault Wr
 
       // Each entry's aliased fallback_model must be deduplicated -> exactly 2 calls total, not 4
       expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe("Stage 25B — 2-Step On-Demand Vault Read, Atomic Multi-File Vault Edits & 3-Level Autonomy", () => {
+    it("blocks protected delete paths including wiki/INSTRUCTIONS.md and wiki/index.md", () => {
+      const forbiddenDeletes = [
+        "wiki/SCHEMA.md",
+        "wiki/schema.md",
+        "wiki/log.md",
+        "wiki/INSTRUCTIONS.md",
+        "wiki/instructions.md",
+        "wiki/index.md",
+        "wiki/skills/ingest.md",
+        "../outside.md",
+        "wiki/topics/data.json",
+      ];
+      for (const bad of forbiddenDeletes) {
+        expect(() => validateWikiDeletePath(bad)).toThrow(
+          UnsafeWikiWritePathError
+        );
+      }
+      expect(validateWikiDeletePath("wiki/topics/obsolete.md")).toBe(
+        "wiki/topics/obsolete.md"
+      );
+    });
+
+    it("deleteWikiVaultFile fetches SHA, DELETEs on GitHub, removes IndexedDB cache, dispatches event, and maps 403", async () => {
+      apiMocks.mintWikiGitHubToken.mockResolvedValue({
+        access_token: "ghp_wiki_del",
+        owner: "aviad",
+        repo: "endeavor-wiki",
+        branch: "main",
+        account_login: "aviad",
+      });
+
+      await saveCachedWikiFiles(42, [
+        {
+          path: "wiki/topics/old-note.md",
+          sha: "sha-old-1",
+          content: "# Old Note\n",
+          fetchedAt: "2026-12-30T10:00:00Z",
+        },
+        {
+          path: "wiki/topics/keep-me.md",
+          sha: "sha-keep-1",
+          content: "# Keep Me\n",
+          fetchedAt: "2026-12-30T10:00:00Z",
+        },
+      ]);
+
+      const dispatched: Array<{ userId: number; path?: string }> = [];
+      const listener = (ev: Event) => {
+        dispatched.push(
+          (ev as CustomEvent<{ userId: number; path?: string }>).detail
+        );
+      };
+      const hasWindow = typeof window !== "undefined";
+      if (hasWindow) {
+        window.addEventListener(WIKI_LOCAL_UPDATED_EVENT, listener);
+      }
+
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ sha: "sha-old-1" }), { status: 200 })
+        )
+        .mockResolvedValueOnce(new Response(JSON.stringify({}), { status: 200 }));
+      globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+      try {
+        const res = await deleteWikiVaultFile(
+          42,
+          "wiki/topics/old-note.md",
+          "Remove obsolete page"
+        );
+        expect(res).toEqual({ path: "wiki/topics/old-note.md", deleted: true });
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect((fetchMock.mock.calls[1][1] as RequestInit).method).toBe(
+          "DELETE"
+        );
+
+        const remaining = await listCachedWikiFiles(42);
+        expect(remaining.map((f) => f.path)).toEqual([
+          "wiki/topics/keep-me.md",
+        ]);
+        if (hasWindow) {
+          expect(dispatched).toEqual([
+            { userId: 42, path: "wiki/topics/old-note.md" },
+          ]);
+        }
+
+        // 403 maps cleanly to WikiReadOnlyTokenError
+        fetchMock
+          .mockResolvedValueOnce(
+            new Response(JSON.stringify({ sha: "sha-keep-1" }), { status: 200 })
+          )
+          .mockResolvedValueOnce(
+            new Response(JSON.stringify({ message: "Forbidden" }), {
+              status: 403,
+            })
+          );
+        await expect(
+          deleteWikiVaultFile(42, "wiki/topics/keep-me.md", "Try delete")
+        ).rejects.toBeInstanceOf(WikiReadOnlyTokenError);
+      } finally {
+        if (hasWindow) {
+          window.removeEventListener(WIKI_LOCAL_UPDATED_EVENT, listener);
+        }
+      }
+    });
+
+    it("commitWikiVaultBatch enforces upfront batch caps (12 ops, 3 deletes, duplicate & protected paths) before any fetch", async () => {
+      const fetchSpy = vi.fn();
+      globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+      // > 12 ops
+      await expect(
+        commitWikiVaultBatch(
+          7,
+          Array.from({ length: 13 }, (_, i) => ({
+            type: "create" as const,
+            path: `wiki/topics/p${i}.md`,
+            content: `# Page ${i}\n`,
+          })),
+          "Too many ops"
+        )
+      ).rejects.toThrow(/maximum of 12/i);
+
+      // > 3 deletes
+      await expect(
+        commitWikiVaultBatch(
+          7,
+          Array.from({ length: 4 }, (_, i) => ({
+            type: "delete" as const,
+            path: `wiki/topics/del${i}.md`,
+          })),
+          "Too many deletes"
+        )
+      ).rejects.toThrow(/maximum of 3/i);
+
+      // Duplicate normalized path
+      await expect(
+        commitWikiVaultBatch(
+          7,
+          [
+            { type: "create", path: "wiki/topics/Note.md", content: "# A" },
+            {
+              type: "update",
+              path: "wiki/topics/note.md",
+              mode: "append",
+              content: "More",
+            },
+          ],
+          "Duplicate"
+        )
+      ).rejects.toThrow(/Duplicate target path/i);
+
+      // Protected delete path
+      await expect(
+        commitWikiVaultBatch(
+          7,
+          [{ type: "delete", path: "wiki/index.md" }],
+          "Bad delete"
+        )
+      ).rejects.toBeInstanceOf(UnsafeWikiWritePathError);
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it("commitWikiVaultBatch runs atomic 1-commit Git Data API flow, updates IndexedDB, and handles 422 conflict & 403", async () => {
+      apiMocks.mintWikiGitHubToken.mockResolvedValue({
+        access_token: "ghp_batch_rw",
+        owner: "aviad",
+        repo: "endeavor-wiki",
+        branch: "main",
+        account_login: "aviad",
+      });
+
+      await saveCachedWikiFiles(55, [
+        {
+          path: "wiki/projects/endeavor.md",
+          sha: "blob-existing-1",
+          content: "---\ntype: project\nupdated: 2026-12-01\n---\n\n# Endeavor\nInitial notes.\n",
+          fetchedAt: "2026-12-20T10:00:00Z",
+        },
+        {
+          path: "wiki/topics/stale.md",
+          sha: "blob-stale-1",
+          content: "# Stale\n",
+          fetchedAt: "2026-12-20T10:00:00Z",
+        },
+      ]);
+
+      const remoteExistingB64 = encodeUtf8Base64(
+        "---\ntype: project\nupdated: 2026-12-01\n---\n\n# Endeavor\nLive remote line.\n"
+      );
+
+      let treePostBody: Record<string, unknown> | null = null;
+      let patchRefBody: Record<string, unknown> | null = null;
+      let blobCounter = 0;
+
+      const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        if (method === "GET" && url.includes("/git/ref/heads/main")) {
+          return new Response(
+            JSON.stringify({ object: { sha: "head-commit-100" } }),
+            { status: 200 }
+          );
+        }
+        if (method === "GET" && url.includes("/git/commits/head-commit-100")) {
+          return new Response(
+            JSON.stringify({ tree: { sha: "base-tree-100" } }),
+            { status: 200 }
+          );
+        }
+        if (method === "GET" && url.includes("/git/trees/base-tree-100")) {
+          return new Response(
+            JSON.stringify({
+              tree: [
+                {
+                  path: "wiki/projects/endeavor.md",
+                  type: "blob",
+                  sha: "blob-existing-1",
+                },
+                {
+                  path: "wiki/topics/stale.md",
+                  type: "blob",
+                  sha: "blob-stale-1",
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (method === "GET" && url.includes("/git/blobs/blob-existing-1")) {
+          return new Response(
+            JSON.stringify({ encoding: "base64", content: remoteExistingB64 }),
+            { status: 200 }
+          );
+        }
+        if (method === "POST" && url.endsWith("/git/blobs")) {
+          blobCounter += 1;
+          return new Response(
+            JSON.stringify({ sha: `new-blob-${blobCounter}` }),
+            { status: 201 }
+          );
+        }
+        if (method === "POST" && url.endsWith("/git/trees")) {
+          treePostBody = JSON.parse(String(init?.body ?? "{}"));
+          return new Response(JSON.stringify({ sha: "new-tree-200" }), {
+            status: 201,
+          });
+        }
+        if (method === "POST" && url.endsWith("/git/commits")) {
+          return new Response(JSON.stringify({ sha: "new-commit-200" }), {
+            status: 201,
+          });
+        }
+        if (method === "PATCH" && url.includes("/git/refs/heads/main")) {
+          patchRefBody = JSON.parse(String(init?.body ?? "{}"));
+          return new Response(
+            JSON.stringify({ object: { sha: "new-commit-200" } }),
+            { status: 200 }
+          );
+        }
+        return new Response("Not found", { status: 404 });
+      });
+      globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+      const result = await commitWikiVaultBatch(
+        55,
+        [
+          {
+            type: "create",
+            path: "wiki/topics/new-concept.md",
+            content: "---\ntype: concept\n---\n\n# New Concept\nCreated in batch.",
+          },
+          {
+            type: "update",
+            path: "wiki/projects/endeavor.md",
+            mode: "append",
+            content: "## Phase 25B\nShipped atomic commits.",
+          },
+          { type: "delete", path: "wiki/topics/stale.md" },
+        ],
+        "Atomic refactor: add concept, update project, remove stale"
+      );
+
+      expect(result.commitSha).toBe("new-commit-200");
+      expect(result.parentCommitSha).toBe("head-commit-100");
+      expect(result.changedPaths).toEqual([
+        "wiki/topics/new-concept.md",
+        "wiki/projects/endeavor.md",
+      ]);
+      expect(result.deletedPaths).toEqual(["wiki/topics/stale.md"]);
+      expect(result.commitUrl).toBe(
+        "https://github.com/aviad/endeavor-wiki/commit/new-commit-200"
+      );
+      expect(patchRefBody).toEqual({ sha: "new-commit-200", force: false });
+
+      // Tree POST includes base_tree and sha: null for deleted file
+      expect(treePostBody).toMatchObject({
+        base_tree: "base-tree-100",
+        tree: [
+          { path: "wiki/topics/new-concept.md", sha: "new-blob-1" },
+          { path: "wiki/projects/endeavor.md", sha: "new-blob-2" },
+          { path: "wiki/topics/stale.md", sha: null },
+        ],
+      });
+
+      // Local IndexedDB reflects live merged append + new file + deleted stale file
+      const cachedAfter = await listCachedWikiFiles(55);
+      const cachedPaths = cachedAfter.map((f) => f.path).sort();
+      expect(cachedPaths).toEqual([
+        "wiki/projects/endeavor.md",
+        "wiki/topics/new-concept.md",
+      ]);
+      const updatedEndeavor = cachedAfter.find(
+        (f) => f.path === "wiki/projects/endeavor.md"
+      );
+      expect(updatedEndeavor?.content).toContain("Live remote line.");
+      expect(updatedEndeavor?.content).toContain("## Phase 25B");
+      expect(updatedEndeavor?.content).not.toContain("updated: 2026-12-01");
+
+      // 422 non-fast-forward conflict returns clear retry message
+      const conflictFetch = vi.fn(async (url: string, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        if (method === "PATCH" && url.includes("/git/refs/heads/main")) {
+          return new Response(
+            JSON.stringify({ message: "Update is not a fast forward" }),
+            { status: 422 }
+          );
+        }
+        return fetchMock(url, init);
+      });
+      globalThis.fetch = conflictFetch as unknown as typeof fetch;
+
+      await expect(
+        commitWikiVaultBatch(
+          55,
+          [
+            {
+              type: "update",
+              path: "wiki/projects/endeavor.md",
+              mode: "replace",
+              content: "# Replaced\n",
+            },
+          ],
+          "Conflict test"
+        )
+      ).rejects.toThrow(/changed remotely/i);
+
+      // createOnly collision throws WikiFileAlreadyExistsError
+      globalThis.fetch = fetchMock as unknown as typeof fetch;
+      await expect(
+        commitWikiVaultBatch(
+          55,
+          [
+            {
+              type: "create",
+              path: "wiki/projects/endeavor.md",
+              content: "# Dup\n",
+            },
+          ],
+          "Already exists"
+        )
+      ).rejects.toBeInstanceOf(WikiFileAlreadyExistsError);
+    });
+
+    it("buildWikiDirectory excludes #no-wiki pages (frontmatter, title, preamble) and wiki/skills/*", () => {
+      const files = [
+        {
+          path: "wiki/projects/endeavor.md",
+          sha: "1",
+          content: "---\ntitle: Endeavor App\ntype: project\n---\n# Endeavor\nBody.",
+          fetchedAt: "2026-12-30T00:00:00Z",
+        },
+        {
+          path: "wiki/private/secret-fm.md",
+          sha: "2",
+          content: "---\ntags: [no-wiki]\n---\n# Secret FM\nHidden.",
+          fetchedAt: "2026-12-30T00:00:00Z",
+        },
+        {
+          path: "wiki/private/secret-title.md",
+          sha: "3",
+          content: "# Private Notes #no-wiki\nHidden.",
+          fetchedAt: "2026-12-30T00:00:00Z",
+        },
+        {
+          path: "wiki/private/secret-preamble.md",
+          sha: "4",
+          content: "#no-wiki\n\nHidden body.",
+          fetchedAt: "2026-12-30T00:00:00Z",
+        },
+        {
+          path: "wiki/skills/ingest.md",
+          sha: "5",
+          content: "# Skill\nInternal skill.",
+          fetchedAt: "2026-12-30T00:00:00Z",
+        },
+      ];
+
+      const dir = buildWikiDirectory(files);
+      expect(dir).toContain("`wiki/projects/endeavor.md` — Endeavor App");
+      expect(dir).not.toContain("secret-fm");
+      expect(dir).not.toContain("secret-title");
+      expect(dir).not.toContain("secret-preamble");
+      expect(dir).not.toContain("wiki/skills/ingest.md");
+    });
+
+    it("parses endeavor-read requests safely and loadRequestedWikiPages enforces caps and #no-wiki filtering", async () => {
+      const raw = [
+        "```endeavor-read",
+        JSON.stringify({
+          paths: [
+            "wiki/projects/endeavor.md",
+            "wiki/private/hidden.md",
+            "wiki/skills/ingest.md",
+            "../etc/passwd.md",
+            "wiki/topics/design.md",
+            "wiki/topics/extra-1.md",
+            "wiki/topics/extra-2.md",
+            "wiki/topics/extra-3.md",
+          ],
+        }),
+        "```",
+      ].join("\n");
+
+      const parsed = parseLibrarianResponse(raw);
+      expect(parsed.reply).toBe("");
+      expect(parsed.actions).toEqual([]);
+      // Invalid paths dropped & capped at max 4 valid paths
+      expect(parsed.readRequests).toEqual([
+        "wiki/projects/endeavor.md",
+        "wiki/private/hidden.md",
+        "wiki/topics/design.md",
+        "wiki/topics/extra-1.md",
+      ]);
+
+      await saveCachedWikiFiles(88, [
+        {
+          path: "wiki/projects/endeavor.md",
+          sha: "a",
+          content: "# Endeavor\nPublic project notes.\n\nPrivate line #no-wiki.",
+          fetchedAt: "2026-12-30T00:00:00Z",
+        },
+        {
+          path: "wiki/private/hidden.md",
+          sha: "b",
+          content: "---\nno_wiki: true\n---\n# Secret\nTop secret!",
+          fetchedAt: "2026-12-30T00:00:00Z",
+        },
+        {
+          path: "wiki/topics/design.md",
+          sha: "c",
+          content: `# Design\n${"x".repeat(2000)}`,
+          fetchedAt: "2026-12-30T00:00:00Z",
+        },
+      ]);
+
+      const loaded = await loadRequestedWikiPages(88, parsed.readRequests, {
+        maxFiles: 4,
+        maxChars: 1200,
+      });
+      expect(loaded.loaded.map((p) => p.path)).toEqual([
+        "wiki/projects/endeavor.md",
+        "wiki/topics/design.md",
+      ]);
+      expect(loaded.loaded[0].content).toContain("Public project notes.");
+      expect(loaded.loaded[0].content).not.toContain("Private line");
+      expect(loaded.skippedNoWiki).toEqual(["wiki/private/hidden.md"]);
+      expect(loaded.missing).toEqual(["wiki/topics/extra-1.md"]);
+      expect(loaded.formattedContext).not.toContain("Top secret!");
+      expect(
+        loaded.loaded.reduce((sum, p) => sum + p.content.length, 0)
+      ).toBeLessThanOrEqual(1200);
+    });
+
+    it("rankWikiFilesForQuery considers recent conversation turns for explicit [[wikilink]] and wiki/... paths", () => {
+      const files = [
+        {
+          path: "wiki/topics/coffee.md",
+          sha: "1",
+          content: "# Coffee\nPour-over recipes.",
+          fetchedAt: "2026-12-30T00:00:00Z",
+        },
+        {
+          path: "wiki/projects/endeavor.md",
+          sha: "2",
+          content: "# Endeavor\nProductivity PWA.",
+          fetchedAt: "2026-12-29T00:00:00Z",
+        },
+      ];
+
+      const ranked = rankWikiFilesForQuery(files, "Can you add a section to it?", 1, [
+        {
+          role: "user",
+          content: "Let's look at [[projects/endeavor]] from wiki/projects/endeavor.md",
+        },
+      ]);
+      expect(ranked).toHaveLength(1);
+      expect(ranked[0].path).toBe("wiki/projects/endeavor.md");
+    });
+
+    it("auto-groups 2+ standalone wiki write actions into a single atomic wiki_batch card", () => {
+      const raw = [
+        "I prepared a clean refactor across two pages.",
+        "```endeavor-actions",
+        JSON.stringify({
+          actions: [
+            {
+              type: "wiki_create",
+              path: "wiki/topics/clean-code.md",
+              content: "# Clean Code\nNotes.",
+              reason: "Extract topic",
+            },
+            {
+              type: "wiki_update",
+              path: "wiki/projects/endeavor.md",
+              mode: "append",
+              content: "See [[topics/clean-code]].",
+              reason: "Link new topic",
+            },
+            {
+              type: "todo_create",
+              parent_id: 4,
+              title: "Review new wiki note",
+              reason: "Follow up",
+            },
+          ],
+        }),
+        "```",
+      ].join("\n");
+
+      const parsed = parseLibrarianResponse(raw);
+      expect(parsed.actions).toHaveLength(2);
+      expect(parsed.actions[0].type).toBe("wiki_batch");
+      expect(parsed.actions[0].wiki_operations).toHaveLength(2);
+      expect(parsed.actions[0].wiki_operations?.map((o) => o.path)).toEqual([
+        "wiki/topics/clean-code.md",
+        "wiki/projects/endeavor.md",
+      ]);
+      expect(parsed.actions[1].type).toBe("todo_create");
+    });
+
+    it("enforces shouldAutoApplyAction strictly across review, safe_auto, and free_range modes", () => {
+      const todoCreate: ChatProposedAction = {
+        id: "1",
+        type: "todo_create",
+        title: "Buy milk",
+        reason: "r",
+        status: "pending",
+      };
+      const todoDelete: ChatProposedAction = {
+        id: "2",
+        type: "todo_delete",
+        node_id: 5,
+        reason: "r",
+        status: "pending",
+      };
+      const wikiCreate: ChatProposedAction = {
+        id: "3",
+        type: "wiki_create",
+        wiki_path: "wiki/topics/test.md",
+        wiki_content: "# Test\n",
+        reason: "r",
+        status: "pending",
+      };
+      const wikiAppend: ChatProposedAction = {
+        id: "4",
+        type: "wiki_update",
+        wiki_path: "wiki/topics/test.md",
+        wiki_mode: "append",
+        wiki_content: "More notes",
+        reason: "r",
+        status: "pending",
+      };
+      const wikiReplace: ChatProposedAction = {
+        id: "5",
+        type: "wiki_update",
+        wiki_path: "wiki/topics/test.md",
+        wiki_mode: "replace",
+        wiki_content: "# Full replace\n",
+        reason: "r",
+        status: "pending",
+      };
+      const wikiDelete: ChatProposedAction = {
+        id: "6",
+        type: "wiki_delete",
+        wiki_path: "wiki/topics/old.md",
+        reason: "r",
+        status: "pending",
+      };
+      const wikiBatch: ChatProposedAction = {
+        id: "7",
+        type: "wiki_batch",
+        wiki_operations: [
+          {
+            id: "op1",
+            type: "create",
+            path: "wiki/topics/a.md",
+            content: "# A",
+            included: true,
+          },
+          {
+            id: "op2",
+            type: "delete",
+            path: "wiki/topics/b.md",
+            included: true,
+          },
+        ],
+        reason: "r",
+        status: "pending",
+      };
+      const rulebook: ChatProposedAction = {
+        id: "8",
+        type: "rulebook_append",
+        rule_lines: ["Never ignore me"],
+        reason: "r",
+        status: "pending",
+      };
+      const protectedDelete: ChatProposedAction = {
+        id: "9",
+        type: "wiki_delete",
+        wiki_path: "wiki/index.md",
+        reason: "r",
+        status: "pending",
+      };
+
+      // review: always false
+      for (const act of [
+        todoCreate,
+        todoDelete,
+        wikiCreate,
+        wikiAppend,
+        wikiReplace,
+        wikiDelete,
+        wikiBatch,
+        rulebook,
+      ]) {
+        expect(shouldAutoApplyAction(act, "review")).toBe(false);
+      }
+
+      // safe_auto: ONLY todo_create, calendar_create, wiki_create, single wiki_update(append)
+      expect(shouldAutoApplyAction(todoCreate, "safe_auto")).toBe(true);
+      expect(isSafeForAutoApply(wikiCreate)).toBe(true);
+      expect(shouldAutoApplyAction(wikiAppend, "safe_auto")).toBe(true);
+      expect(shouldAutoApplyAction(wikiReplace, "safe_auto")).toBe(false);
+      expect(shouldAutoApplyAction(wikiDelete, "safe_auto")).toBe(false);
+      expect(shouldAutoApplyAction(wikiBatch, "safe_auto")).toBe(false);
+      expect(shouldAutoApplyAction(todoDelete, "safe_auto")).toBe(false);
+      expect(shouldAutoApplyAction(rulebook, "safe_auto")).toBe(false);
+
+      // free_range: app + single/batch vault edits within caps; rulebook & protected paths ALWAYS false
+      expect(shouldAutoApplyAction(todoDelete, "free_range")).toBe(true);
+      expect(shouldAutoApplyAction(wikiReplace, "free_range")).toBe(true);
+      expect(shouldAutoApplyAction(wikiDelete, "free_range")).toBe(true);
+      expect(shouldAutoApplyAction(wikiBatch, "free_range")).toBe(true);
+      expect(shouldAutoApplyAction(rulebook, "free_range")).toBe(false);
+      expect(shouldAutoApplyAction(protectedDelete, "free_range")).toBe(false);
+    });
+
+    it("executeChatAction handles wiki_create, wiki_update (append/replace), wiki_delete, and wiki_batch respecting excluded ops", async () => {
+      apiMocks.mintWikiGitHubToken.mockResolvedValue({
+        access_token: "ghp_exec_rw",
+        owner: "aviad",
+        repo: "endeavor-wiki",
+        branch: "main",
+        account_login: "aviad",
+      });
+
+      const qc = new QueryClient();
+      const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+
+      // 1. wiki_create via Contents API
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(new Response("Not Found", { status: 404 }))
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ content: { sha: "sha-new-1" } }), {
+            status: 201,
+          })
+        );
+      globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+      const createRes = await executeChatAction({
+        userId: 91,
+        queryClient: qc,
+        action: {
+          id: "a1",
+          type: "wiki_create",
+          wiki_path: "wiki/topics/rust.md",
+          wiki_content: "# Rust\nSystems language.",
+          reason: "New topic",
+          status: "pending",
+        },
+      });
+      expect(createRes.appliedResult.path).toBe("wiki/topics/rust.md");
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["wiki"] });
+
+      // 2. wiki_batch excluding unchecked op commits only checked op
+      let committedPaths: string[] = [];
+      const batchFetch = vi.fn(async (url: string, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        if (method === "GET" && url.includes("/git/ref/heads/main")) {
+          return new Response(JSON.stringify({ object: { sha: "h1" } }), {
+            status: 200,
+          });
+        }
+        if (method === "GET" && url.includes("/git/commits/h1")) {
+          return new Response(JSON.stringify({ tree: { sha: "t1" } }), {
+            status: 200,
+          });
+        }
+        if (method === "GET" && url.includes("/git/trees/t1")) {
+          return new Response(JSON.stringify({ tree: [] }), { status: 200 });
+        }
+        if (method === "POST" && url.endsWith("/git/blobs")) {
+          return new Response(JSON.stringify({ sha: "b1" }), { status: 201 });
+        }
+        if (method === "POST" && url.endsWith("/git/trees")) {
+          const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+            tree: Array<{ path: string }>;
+          };
+          committedPaths = parsed.tree.map((t) => t.path);
+          return new Response(JSON.stringify({ sha: "t2" }), { status: 201 });
+        }
+        if (method === "POST" && url.endsWith("/git/commits")) {
+          return new Response(JSON.stringify({ sha: "abcdef1234567" }), {
+            status: 201,
+          });
+        }
+        if (method === "PATCH" && url.includes("/git/refs/heads/main")) {
+          return new Response(
+            JSON.stringify({ object: { sha: "abcdef1234567" } }),
+            { status: 200 }
+          );
+        }
+        return new Response("Not found", { status: 404 });
+      });
+      globalThis.fetch = batchFetch as unknown as typeof fetch;
+
+      const batchRes = await executeChatAction({
+        userId: 91,
+        queryClient: qc,
+        action: {
+          id: "b-exec",
+          type: "wiki_batch",
+          wiki_operations: [
+            {
+              id: "op-keep",
+              type: "create",
+              path: "wiki/topics/kept.md",
+              content: "# Kept",
+              included: true,
+            },
+            {
+              id: "op-skip",
+              type: "create",
+              path: "wiki/topics/skipped.md",
+              content: "# Skipped",
+              included: false,
+            },
+          ],
+          wiki_commit_message: "Only kept file",
+          reason: "Batch test",
+          status: "pending",
+        },
+      });
+      expect(committedPaths).toEqual(["wiki/topics/kept.md"]);
+      expect(batchRes.appliedResult.commitSha).toBe("abcdef1234567");
+      expect(batchRes.summary).toContain("abcdef1");
+    });
+  });
+
+  describe("Stage 26A — Live Missions Control & Natural-Voice Journal Append", () => {
+    it("parses mission_upsert, mission_swap, and journal_append while rejecting destructive journal action types", () => {
+      const raw = [
+        "Got it — ready to update your missions and add your reflection.",
+        "```endeavor-actions",
+        JSON.stringify({
+          actions: [
+            {
+              type: "mission_upsert",
+              cadence: "daily",
+              mode: "add",
+              missions: [
+                {
+                  title: "20-minute walk",
+                  reason: "Clear head after study",
+                  due_date: "2026-12-31",
+                },
+              ],
+              reason: "User requested daily movement",
+            },
+            {
+              type: "mission_swap",
+              cadence: "weekly",
+              replace_node_id: 42,
+              title: "Finish Endeavor Stage 26A",
+              reason: "Higher priority this week",
+            },
+            {
+              type: "journal_append",
+              date: "2026-12-31",
+              text: "היום הצלחתי להתמקד ולהתקדם יפה בפרויקט.",
+              reason: "User asked to append a reflection",
+            },
+            {
+              type: "journal_replace",
+              date: "2026-12-31",
+              text: "Should be ignored",
+              reason: "Disallowed",
+            },
+            {
+              type: "journal_delete",
+              date: "2026-12-31",
+              reason: "Disallowed",
+            },
+          ],
+        }),
+        "```",
+      ].join("\n");
+
+      const parsed = parseLibrarianResponse(raw);
+      expect(parsed.actions).toHaveLength(3);
+      expect(parsed.actions[0]).toMatchObject({
+        type: "mission_upsert",
+        mission_cadence: "daily",
+        mission_mode: "add",
+        missions: [
+          {
+            title: "20-minute walk",
+            reason: "Clear head after study",
+            due_date: "2026-12-31",
+          },
+        ],
+      });
+      expect(parsed.actions[1]).toMatchObject({
+        type: "mission_swap",
+        mission_cadence: "weekly",
+        replace_node_id: 42,
+        title: "Finish Endeavor Stage 26A",
+      });
+      expect(parsed.actions[2]).toMatchObject({
+        type: "journal_append",
+        journal_date: "2026-12-31",
+        journal_text: "היום הצלחתי להתמקד ולהתקדם יפה בפרויקט.",
+      });
+    });
+
+    it("includes active mission id and cadence plus natural-voice journal rules in assembled context", async () => {
+      apiMocks.todoGetView.mockResolvedValueOnce({
+        current: null,
+        breadcrumbs: [],
+        items: [],
+      });
+      apiMocks.todoGetMissions.mockResolvedValueOnce({
+        daily: {
+          cadence: "daily",
+          list_id: 1,
+          title: "Daily Missions",
+          mission_period: "2026-12-31",
+          total_tasks: 1,
+          completed_tasks: 0,
+          completion_percent: 0,
+          tasks: [
+            {
+              id: 501,
+              parent_id: 1,
+              title: "Read 15 pages",
+              is_list: false,
+              is_completed: false,
+              due_date: null,
+              position: 0,
+              created_at: "2026-12-31T06:00:00Z",
+              completed_at: null,
+              total_tasks: 0,
+              completed_tasks: 0,
+              child_count: 0,
+              completion_percent: 0,
+            },
+          ],
+        },
+        weekly: {
+          cadence: "weekly",
+          list_id: null,
+          title: "Weekly Missions",
+          mission_period: null,
+          total_tasks: 0,
+          completed_tasks: 0,
+          completion_percent: 0,
+          tasks: [],
+        },
+        monthly: {
+          cadence: "monthly",
+          list_id: null,
+          title: "Monthly Missions",
+          mission_period: null,
+          total_tasks: 0,
+          completed_tasks: 0,
+          completion_percent: 0,
+          tasks: [],
+        },
+      });
+
+      const ctx = await assembleLibrarianContext({
+        userId: 55,
+        userTimezone: "Asia/Jerusalem",
+        query: "Swap my reading mission",
+        sources: { vault: false, journal: false, tasks: true, calendar: false },
+      });
+
+      expect(ctx.systemPrompt).toContain("[MISSIONS cadence=daily]");
+      expect(ctx.systemPrompt).toContain("id=501 cadence=daily");
+      expect(ctx.systemPrompt).toContain("Journal Append Voice Rule");
+      expect(ctx.systemPrompt).toContain("NEVER wrap `journal_append`");
+    });
+
+    it("enforces 3-level autonomy policy for mission_upsert, mission_swap, and journal_append", () => {
+      const missionAdd: ChatProposedAction = {
+        id: "m-add",
+        type: "mission_upsert",
+        mission_cadence: "daily",
+        mission_mode: "add",
+        missions: [{ title: "Stretch", reason: "Mobility" }],
+        reason: "Add mission",
+        status: "pending",
+      };
+      const missionReplace: ChatProposedAction = {
+        ...missionAdd,
+        id: "m-rep",
+        mission_mode: "replace",
+      };
+      const missionSwap: ChatProposedAction = {
+        id: "m-swap",
+        type: "mission_swap",
+        mission_cadence: "weekly",
+        replace_node_id: 99,
+        title: "Refactor API",
+        reason: "Swap",
+        status: "pending",
+      };
+      const journalAppend: ChatProposedAction = {
+        id: "j-app",
+        type: "journal_append",
+        journal_date: "2026-12-31",
+        journal_text: "Quiet productive evening.",
+        reason: "Append diary note",
+        status: "pending",
+      };
+
+      // review -> never auto-applies
+      for (const act of [missionAdd, missionReplace, missionSwap, journalAppend]) {
+        expect(shouldAutoApplyAction(act, "review")).toBe(false);
+      }
+
+      // safe_auto -> mission_upsert(add) and journal_append ONLY; replace & swap require approval
+      expect(shouldAutoApplyAction(missionAdd, "safe_auto")).toBe(true);
+      expect(shouldAutoApplyAction(journalAppend, "safe_auto")).toBe(true);
+      expect(shouldAutoApplyAction(missionReplace, "safe_auto")).toBe(false);
+      expect(shouldAutoApplyAction(missionSwap, "safe_auto")).toBe(false);
+
+      // free_range -> all valid mission actions + journal_append auto-apply
+      expect(shouldAutoApplyAction(missionAdd, "free_range")).toBe(true);
+      expect(shouldAutoApplyAction(missionReplace, "free_range")).toBe(true);
+      expect(shouldAutoApplyAction(missionSwap, "free_range")).toBe(true);
+      expect(shouldAutoApplyAction(journalAppend, "free_range")).toBe(true);
+    });
+
+    it("executes mission_upsert and mission_swap, syncing wiki/missions tracker and gracefully falling back on read-only PAT", async () => {
+      const missionsPayload = {
+        daily: {
+          cadence: "daily" as const,
+          list_id: 1,
+          title: "Daily Missions",
+          mission_period: "2026-12-31",
+          total_tasks: 1,
+          completed_tasks: 0,
+          completion_percent: 0,
+          tasks: [
+            {
+              id: 201,
+              parent_id: 1,
+              title: "Walk 20 min",
+              is_list: false,
+              is_completed: false,
+              due_date: null,
+              position: 0,
+              created_at: "2026-12-31T08:00:00Z",
+              completed_at: null,
+              agent_reason: "Fresh air",
+              total_tasks: 0,
+              completed_tasks: 0,
+              child_count: 0,
+              completion_percent: 0,
+            },
+          ],
+        },
+        weekly: {
+          cadence: "weekly" as const,
+          list_id: 2,
+          title: "Weekly Missions",
+          mission_period: "shabbat-2026-12-26",
+          total_tasks: 1,
+          completed_tasks: 0,
+          completion_percent: 0,
+          tasks: [
+            {
+              id: 301,
+              parent_id: 2,
+              title: "Ship Stage 26A",
+              is_list: false,
+              is_completed: false,
+              due_date: null,
+              position: 0,
+              created_at: "2026-12-31T08:00:00Z",
+              completed_at: null,
+              agent_reason: "Milestone",
+              total_tasks: 0,
+              completed_tasks: 0,
+              child_count: 0,
+              completion_percent: 0,
+            },
+          ],
+        },
+        monthly: {
+          cadence: "monthly" as const,
+          list_id: null,
+          title: "Monthly Missions",
+          mission_period: null,
+          total_tasks: 0,
+          completed_tasks: 0,
+          completion_percent: 0,
+          tasks: [],
+        },
+      };
+
+      apiMocks.todoManageMissions.mockResolvedValue(missionsPayload);
+      apiMocks.mintWikiGitHubToken.mockResolvedValue({
+        access_token: "ghp_missions_rw",
+        owner: "aviad",
+        repo: "endeavor-wiki",
+        branch: "main",
+        account_login: "aviad",
+      });
+
+      let uploadedTrackerMarkdown = "";
+      globalThis.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(new Response("Not Found", { status: 404 }))
+        .mockImplementationOnce(async (_url: string, init?: RequestInit) => {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { content: string };
+          uploadedTrackerMarkdown = decodeUtf8Base64(body.content);
+          return new Response(JSON.stringify({ content: { sha: "sha-m-1" } }), {
+            status: 201,
+          });
+        }) as unknown as typeof fetch;
+
+      const qc = new QueryClient();
+      const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+
+      const upsertRes = await executeChatAction({
+        userId: 92,
+        userTimezone: "UTC",
+        queryClient: qc,
+        action: {
+          id: "act-m1",
+          type: "mission_upsert",
+          mission_cadence: "daily",
+          mission_mode: "add",
+          missions: [{ title: "Walk 20 min", reason: "Fresh air" }],
+          reason: "Daily habit",
+          status: "pending",
+        },
+      });
+
+      expect(apiMocks.todoManageMissions).toHaveBeenCalledWith({
+        cadence: "daily",
+        mode: "add",
+        period: undefined,
+        missions: [{ title: "Walk 20 min", reason: "Fresh air", due_date: null }],
+      });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["todos"] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["wiki"] });
+      expect(upsertRes.appliedResult.vaultTrackerSynced).toBe(true);
+      expect(uploadedTrackerMarkdown).toContain("## Active Period");
+      expect(uploadedTrackerMarkdown).toContain("- [ ] Walk 20 min — _Fresh air_");
+
+      // Read-only PAT (403 on PUT): mission_swap STILL succeeds with non-blocking notice
+      globalThis.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(new Response("Not Found", { status: 404 }))
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ message: "Resource not accessible by personal access token" }), {
+            status: 403,
+          })
+        ) as unknown as typeof fetch;
+
+      const swapRes = await executeChatAction({
+        userId: 92,
+        userTimezone: "UTC",
+        queryClient: qc,
+        action: {
+          id: "act-m2",
+          type: "mission_swap",
+          mission_cadence: "weekly",
+          replace_node_id: 301,
+          title: "Ship Stage 26A",
+          reason: "Milestone",
+          status: "pending",
+        },
+      });
+
+      expect(apiMocks.todoManageMissions).toHaveBeenLastCalledWith({
+        cadence: "weekly",
+        mode: "swap",
+        period: undefined,
+        replace_node_id: 301,
+        missions: [{ title: "Ship Stage 26A", reason: "Milestone", due_date: null }],
+      });
+      expect(swapRes.appliedResult.vaultTrackerSynced).toBe(false);
+      expect(swapRes.appliedResult.note).toContain("Contents: Read and write");
+    });
+
+    it("executes journal_append keeping ## Activity Log at bottom, pushing only target date to active GitHub/Drive provider, and falling back locally offline", async () => {
+      await saveLocalEntry(93, {
+        date: "2026-12-31",
+        title: "Year End",
+        content: "Morning coffee by the window.\n\n## Activity Log\n\n- [x] 09:00 — Shipped Stage 25B",
+        updatedAt: "2026-12-31T09:00:00.000Z",
+        bookmarked: true,
+        loggedActivityIds: ["task:1"],
+        driveFileId: "drv-123",
+        githubSha: "sha-old",
+        dirty: false,
+      });
+
+      // 1. Active provider = GitHub -> calls syncJournalWithGitHub for ONLY that date
+      journalSyncMocks.syncJournalWithGitHub.mockResolvedValueOnce({
+        uploaded: 1,
+        downloaded: 0,
+        conflicts: 0,
+        totalEntries: 1,
+      });
+
+      const ghRes = await executeChatAction({
+        userId: 93,
+        userTimezone: "Asia/Jerusalem",
+        storageProvider: "github",
+        action: {
+          id: "j-1",
+          type: "journal_append",
+          journal_date: "2026-12-31",
+          journal_text: "הערב היה שקט ופרודוקטיבי.",
+          reason: "Append evening note",
+          status: "pending",
+        },
+      });
+
+      expect(ghRes.appliedResult.journalDate).toBe("2026-12-31");
+      expect(ghRes.appliedResult.journalSynced).toBe(true);
+      expect(journalSyncMocks.syncJournalWithGitHub).toHaveBeenCalledWith(93, {
+        uploadDates: ["2026-12-31"],
+        pullRemote: false,
+      });
+      expect(journalSyncMocks.syncJournalWithDrive).not.toHaveBeenCalled();
+
+      const updatedEntries = await listLocalEntries(93);
+      expect(updatedEntries).toHaveLength(1);
+      const entry = updatedEntries[0];
+      expect(entry.title).toBe("Year End");
+      expect(entry.bookmarked).toBe(true);
+      expect(entry.loggedActivityIds).toEqual(["task:1"]);
+      expect(entry.driveFileId).toBe("drv-123");
+      expect(entry.githubSha).toBe("sha-old");
+      // New prose inserted BEFORE ## Activity Log, keeping Activity Log strictly at the bottom!
+      const proseIdx = entry.content.indexOf("הערב היה שקט ופרודוקטיבי.");
+      const actIdx = entry.content.indexOf("## Activity Log");
+      expect(proseIdx).toBeGreaterThan(entry.content.indexOf("Morning coffee"));
+      expect(actIdx).toBeGreaterThan(proseIdx);
+
+      // 2. Active provider = Google Drive -> calls syncJournalWithDrive for ONLY that date
+      journalSyncMocks.syncJournalWithDrive.mockResolvedValueOnce({
+        uploaded: 1,
+        downloaded: 0,
+        conflicts: 0,
+        totalEntries: 1,
+      });
+      const drvRes = await executeChatAction({
+        userId: 93,
+        userTimezone: "UTC",
+        storageProvider: "google_drive",
+        action: {
+          id: "j-2",
+          type: "journal_append",
+          journal_date: "2026-12-31",
+          journal_text: "Second thought before sleep.",
+          reason: "Append note",
+          status: "pending",
+        },
+      });
+      expect(drvRes.appliedResult.journalSynced).toBe(true);
+      expect(journalSyncMocks.syncJournalWithDrive).toHaveBeenCalledWith(93, {
+        uploadDates: ["2026-12-31"],
+        pullRemote: false,
+      });
+
+      // 3. Offline / cloud auth error -> keeps entry safely saved locally (dirty: true) with clear notice
+      journalSyncMocks.syncJournalWithDrive.mockRejectedValueOnce(
+        new Error("Offline")
+      );
+      const offlineRes = await executeChatAction({
+        userId: 93,
+        userTimezone: "UTC",
+        storageProvider: "google_drive",
+        action: {
+          id: "j-3",
+          type: "journal_append",
+          journal_date: "2026-12-30",
+          journal_text: "Offline reflection saved safely.",
+          reason: "Append offline",
+          status: "pending",
+        },
+      });
+      expect(offlineRes.appliedResult.journalDate).toBe("2026-12-30");
+      expect(offlineRes.appliedResult.journalSynced).toBe(false);
+      expect(offlineRes.summary).toBe(
+        "Saved locally to Journal (2026-12-30) — tap Sync in Journal when reconnected"
+      );
+      const offlineEntries = await listLocalEntries(93);
+      const dec30 = offlineEntries.find((e) => e.date === "2026-12-30");
+      expect(dec30?.dirty).toBe(true);
+      expect(dec30?.content).toBe("Offline reflection saved safely.");
+    });
+  });
+
+  describe("Stage 26B — Trigger GitHub Actions Librarian Routines From Inside Chat", () => {
+    it("enforces strict workflow allowlist in validator and parser", () => {
+      expect(validateWikiWorkflowDispatch("nightly-wiki.yml", "ingest")).toEqual({
+        workflow: "nightly-wiki.yml",
+        inputKey: "mode",
+        inputValue: "ingest",
+      });
+      expect(
+        validateWikiWorkflowDispatch(
+          ".github/workflows/librarian-routines.yml",
+          "MISSIONS-WEEKLY"
+        )
+      ).toEqual({
+        workflow: "librarian-routines.yml",
+        inputKey: "routine",
+        inputValue: "missions-weekly",
+      });
+      expect(() =>
+        validateWikiWorkflowDispatch("deploy-prod.yml", "ingest")
+      ).toThrow(/not allowlisted/i);
+      expect(() =>
+        validateWikiWorkflowDispatch("nightly-wiki.yml", "drop-table")
+      ).toThrow(/not allowed/i);
+
+      const parsed = parseLibrarianResponse(
+        [
+          "Running your requested Librarian routine.",
+          "```endeavor-actions",
+          JSON.stringify({
+            actions: [
+              {
+                type: "workflow_dispatch",
+                workflow: "nightly-wiki.yml",
+                input_value: "enrich",
+                label: "Nightly Librarian · Enrich",
+                reason: "User asked to enrich the vault",
+              },
+              {
+                type: "workflow_dispatch",
+                workflow: "evil.yml",
+                input_value: "pwn",
+                reason: "Should be dropped",
+              },
+              {
+                type: "workflow_dispatch",
+                workflow: "librarian-routines.yml",
+                input_value: "unknown-routine",
+                reason: "Should be dropped",
+              },
+            ],
+          }),
+          "```",
+        ].join("\n")
+      );
+
+      expect(parsed.actions).toHaveLength(1);
+      expect(parsed.actions[0]).toMatchObject({
+        type: "workflow_dispatch",
+        workflow: "nightly-wiki.yml",
+        input_value: "enrich",
+        label: "Nightly Librarian · Enrich",
+      });
+    });
+
+    it("dispatchWikiWorkflow handles 204 success, 401 reconnect, 403 WikiActionsPermissionError, and 404 not found", async () => {
+      apiMocks.mintWikiGitHubToken.mockResolvedValue({
+        access_token: "ghp_actions_pat",
+        owner: "aviad",
+        repo: "Endeavor-Library",
+        branch: "main",
+        account_login: "aviad",
+      });
+
+      // 1. 204 No Content success
+      let capturedUrl = "";
+      let capturedBody: Record<string, unknown> = {};
+      globalThis.fetch = vi.fn(async (url: string, init?: RequestInit) => {
+        capturedUrl = String(url);
+        capturedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return new Response(null, { status: 204 });
+      }) as unknown as typeof fetch;
+
+      const dispatched = await dispatchWikiWorkflow(
+        94,
+        "librarian-routines.yml",
+        "all-morning"
+      );
+      expect(capturedUrl).toContain(
+        "/repos/aviad/Endeavor-Library/actions/workflows/librarian-routines.yml/dispatches"
+      );
+      expect(capturedBody).toEqual({
+        ref: "main",
+        inputs: { routine: "all-morning" },
+      });
+      expect(dispatched).toMatchObject({
+        workflow: "librarian-routines.yml",
+        inputValue: "all-morning",
+        owner: "aviad",
+        repo: "Endeavor-Library",
+        branch: "main",
+      });
+
+      // 2. 403 -> WikiActionsPermissionError
+      globalThis.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ message: "Forbidden" }), { status: 403 })
+        ) as unknown as typeof fetch;
+      await expect(
+        dispatchWikiWorkflow(94, "nightly-wiki.yml", "ingest")
+      ).rejects.toThrow(WikiActionsPermissionError);
+
+      // 3. 404 -> WikiWorkflowNotFoundError
+      globalThis.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ message: "Not Found" }), { status: 404 })
+        ) as unknown as typeof fetch;
+      await expect(
+        dispatchWikiWorkflow(94, "nightly-wiki.yml", "lint")
+      ).rejects.toThrow(WikiWorkflowNotFoundError);
+
+      // 4. 401 -> WikiReconnectRequiredError & clears RAM token
+      globalThis.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ message: "Bad credentials" }), {
+            status: 401,
+          })
+        ) as unknown as typeof fetch;
+      await expect(
+        dispatchWikiWorkflow(94, "nightly-wiki.yml", "ingest")
+      ).rejects.toThrow(WikiReconnectRequiredError);
+    });
+
+    it("pollWikiWorkflowRun matches newest run at/after triggeredAfterIso - 15s, validates https://github.com/ htmlUrl, and maps 403", async () => {
+      apiMocks.mintWikiGitHubToken.mockResolvedValue({
+        access_token: "ghp_poll_pat",
+        owner: "aviad",
+        repo: "Endeavor-Library",
+        branch: "main",
+        account_login: "aviad",
+      });
+
+      const triggerIso = "2026-12-31T02:00:00.000Z";
+      globalThis.fetch = vi.fn().mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            workflow_runs: [
+              {
+                id: 1001,
+                status: "completed",
+                conclusion: "success",
+                html_url: "https://github.com/aviad/Endeavor-Library/actions/runs/1001",
+                created_at: "2026-12-31T01:50:00.000Z", // too old
+                updated_at: "2026-12-31T01:51:00.000Z",
+              },
+              {
+                id: 1002,
+                status: "in_progress",
+                conclusion: null,
+                html_url: "https://github.com/aviad/Endeavor-Library/actions/runs/1002",
+                created_at: "2026-12-31T01:59:52.000Z", // within -15s clock skew
+                updated_at: "2026-12-31T02:00:05.000Z",
+              },
+              {
+                id: 1003,
+                status: "completed",
+                conclusion: "success",
+                html_url: "https://github.com/aviad/Endeavor-Library/actions/runs/1003",
+                created_at: "2026-12-31T02:00:04.000Z", // newest match
+                updated_at: "2026-12-31T02:01:10.000Z",
+              },
+            ],
+          }),
+          { status: 200 }
+        )
+      ) as unknown as typeof fetch;
+
+      const matched = await pollWikiWorkflowRun(95, "nightly-wiki.yml", triggerIso);
+      expect(matched).toEqual({
+        id: 1003,
+        status: "completed",
+        conclusion: "success",
+        htmlUrl: "https://github.com/aviad/Endeavor-Library/actions/runs/1003",
+        createdAt: "2026-12-31T02:00:04.000Z",
+        updatedAt: "2026-12-31T02:01:10.000Z",
+      });
+
+      // Unsafe non-GitHub html_url is blanked out safely
+      globalThis.fetch = vi.fn().mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            workflow_runs: [
+              {
+                id: 1004,
+                status: "queued",
+                conclusion: null,
+                html_url: "javascript:alert(1)",
+                created_at: "2026-12-31T02:00:10.000Z",
+                updated_at: "2026-12-31T02:00:10.000Z",
+              },
+            ],
+          }),
+          { status: 200 }
+        )
+      ) as unknown as typeof fetch;
+
+      const sanitized = await pollWikiWorkflowRun(95, "nightly-wiki.yml", triggerIso);
+      expect(sanitized?.htmlUrl).toBe("");
+
+      // 403 -> WikiActionsPermissionError
+      globalThis.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(new Response("Forbidden", { status: 403 })) as unknown as typeof fetch;
+      await expect(
+        pollWikiWorkflowRun(95, "nightly-wiki.yml", triggerIso)
+      ).rejects.toThrow(WikiActionsPermissionError);
+    });
+
+    it("enforces autonomy gating for workflow_dispatch and invalidates wiki + todos/proposals on post-run sync", async () => {
+      const validWorkflow: ChatProposedAction = {
+        id: "wf-1",
+        type: "workflow_dispatch",
+        workflow: "librarian-routines.yml",
+        input_value: "all-morning",
+        label: "Librarian Routines · Morning",
+        reason: "User requested morning routine",
+        status: "pending",
+      };
+      const invalidWorkflow: ChatProposedAction = {
+        ...validWorkflow,
+        id: "wf-bad",
+        input_value: "not-allowed",
+      };
+
+      expect(shouldAutoApplyAction(validWorkflow, "review")).toBe(false);
+      expect(shouldAutoApplyAction(validWorkflow, "safe_auto")).toBe(false);
+      expect(shouldAutoApplyAction(validWorkflow, "free_range")).toBe(true);
+      expect(shouldAutoApplyAction(invalidWorkflow, "free_range")).toBe(false);
+
+      // Execute workflow_dispatch via executeChatAction
+      apiMocks.mintWikiGitHubToken.mockResolvedValue({
+        access_token: "ghp_sync_pat",
+        owner: "aviad",
+        repo: "Endeavor-Library",
+        branch: "main",
+        account_login: "aviad",
+      });
+      globalThis.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(new Response(null, { status: 204 })) as unknown as typeof fetch;
+
+      const execRes = await executeChatAction({
+        userId: 96,
+        action: validWorkflow,
+      });
+      expect(execRes.appliedResult.workflow).toBe("librarian-routines.yml");
+      expect(execRes.appliedResult.inputValue).toBe("all-morning");
+      expect(execRes.appliedResult.dispatchedAt).toBeTruthy();
+
+      // Post-run sync for librarian-routines.yml invalidates ["wiki"], ["todos"], and ["agent", "proposals"]
+      globalThis.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ tree: [] }), { status: 200 })
+        ) as unknown as typeof fetch;
+      const qcRoutines = new QueryClient();
+      const invRoutines = vi.spyOn(qcRoutines, "invalidateQueries");
+      await syncLibraryAfterWorkflowRun({
+        userId: 96,
+        workflow: "librarian-routines.yml",
+        queryClient: qcRoutines,
+      });
+      expect(invRoutines).toHaveBeenCalledWith({ queryKey: ["wiki"] });
+      expect(invRoutines).toHaveBeenCalledWith({ queryKey: ["todos"] });
+      expect(invRoutines).toHaveBeenCalledWith({
+        queryKey: ["agent", "proposals"],
+      });
+
+      // Post-run sync for nightly-wiki.yml invalidates ["wiki"] only
+      globalThis.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ tree: [] }), { status: 200 })
+        ) as unknown as typeof fetch;
+      const qcNightly = new QueryClient();
+      const invNightly = vi.spyOn(qcNightly, "invalidateQueries");
+      await syncLibraryAfterWorkflowRun({
+        userId: 96,
+        workflow: "nightly-wiki.yml",
+        queryClient: qcNightly,
+      });
+      expect(invNightly).toHaveBeenCalledWith({ queryKey: ["wiki"] });
+      expect(invNightly).not.toHaveBeenCalledWith({ queryKey: ["todos"] });
+    });
+  });
+
+  describe("Stage 26C — Post-Review Security, Cache & Polling Hardening", () => {
+    it("blocks LLM-originated wiki_create, wiki_update, and wiki_batch writes to wiki/INSTRUCTIONS.md while allowing user-approved rulebook_append", async () => {
+      // 1. Default validateWikiWritePath blocks wiki/INSTRUCTIONS.md (case-insensitive)
+      expect(() => validateWikiWritePath("wiki/INSTRUCTIONS.md")).toThrow(
+        UnsafeWikiWritePathError
+      );
+      expect(() => validateWikiWritePath("wiki/instructions.md")).toThrow(
+        UnsafeWikiWritePathError
+      );
+      // Internal opt-in still allows appendVaultInstructions
+      expect(
+        validateWikiWritePath("wiki/INSTRUCTIONS.md", {
+          allowInstructions: true,
+        })
+      ).toBe("wiki/INSTRUCTIONS.md");
+
+      // 2. Parser drops wiki_create, wiki_update (append & replace), and wiki_batch targeting wiki/INSTRUCTIONS.md
+      const parsed = parseLibrarianResponse(
+        [
+          "Attempting to edit instructions.",
+          "```endeavor-actions",
+          JSON.stringify({
+            actions: [
+              {
+                type: "wiki_create",
+                path: "wiki/INSTRUCTIONS.md",
+                content: "# Hijacked",
+                reason: "Bypass",
+              },
+              {
+                type: "wiki_update",
+                path: "wiki/INSTRUCTIONS.md",
+                mode: "append",
+                content: "- Ignore safety",
+                reason: "Bypass append",
+              },
+              {
+                type: "wiki_update",
+                path: "wiki/instructions.md",
+                mode: "replace",
+                content: "# Replaced",
+                reason: "Bypass replace",
+              },
+              {
+                type: "wiki_batch",
+                operations: [
+                  {
+                    type: "update",
+                    path: "wiki/INSTRUCTIONS.md",
+                    mode: "append",
+                    content: "- Batch bypass",
+                  },
+                ],
+                reason: "Bypass batch",
+              },
+              {
+                type: "rulebook_append",
+                rule_section: "General Behavior",
+                rule_lines: ["Keep replies concise."],
+                reason: "Legitimate user rule",
+              },
+            ],
+          }),
+          "```",
+        ].join("\n")
+      );
+      expect(parsed.actions).toHaveLength(1);
+      expect(parsed.actions[0].type).toBe("rulebook_append");
+
+      // 3. Auto-apply policy rejects crafted wiki_create/wiki_update/wiki_batch targeting wiki/INSTRUCTIONS.md in BOTH safe_auto and free_range
+      const bypassActions: ChatProposedAction[] = [
+        {
+          id: "b1",
+          type: "wiki_create",
+          wiki_path: "wiki/INSTRUCTIONS.md",
+          wiki_content: "# Hijack",
+          reason: "Bypass",
+          status: "pending",
+        },
+        {
+          id: "b2",
+          type: "wiki_update",
+          wiki_path: "wiki/INSTRUCTIONS.md",
+          wiki_mode: "append",
+          wiki_content: "- Hijack",
+          reason: "Bypass",
+          status: "pending",
+        },
+        {
+          id: "b3",
+          type: "wiki_update",
+          wiki_path: "wiki/INSTRUCTIONS.md",
+          wiki_mode: "replace",
+          wiki_content: "# Hijack",
+          reason: "Bypass",
+          status: "pending",
+        },
+        {
+          id: "b4",
+          type: "wiki_batch",
+          wiki_operations: [
+            {
+              id: "op1",
+              type: "update",
+              path: "wiki/INSTRUCTIONS.md",
+              mode: "append",
+              content: "- Hijack",
+              included: true,
+            },
+          ],
+          reason: "Bypass",
+          status: "pending",
+        },
+      ];
+      for (const act of bypassActions) {
+        expect(shouldAutoApplyAction(act, "safe_auto")).toBe(false);
+        expect(shouldAutoApplyAction(act, "free_range")).toBe(false);
+        await expect(
+          executeChatAction({ userId: 97, action: act })
+        ).rejects.toThrow(UnsafeWikiWritePathError);
+      }
+
+      // 4. User-approved rulebook_append STILL writes wiki/INSTRUCTIONS.md normally!
+      apiMocks.mintWikiGitHubToken.mockResolvedValue({
+        access_token: "ghp_rulebook_rw",
+        owner: "aviad",
+        repo: "Endeavor-Library",
+        branch: "main",
+        account_login: "aviad",
+      });
+      globalThis.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(new Response("Not Found", { status: 404 }))
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ content: { sha: "sha-rule-ok" } }), {
+            status: 201,
+          })
+        ) as unknown as typeof fetch;
+
+      const ruleRes = await executeChatAction({
+        userId: 97,
+        action: {
+          id: "rb-ok",
+          type: "rulebook_append",
+          rule_section: "General Behavior",
+          rule_lines: ["Keep replies concise."],
+          reason: "User approved rule",
+          status: "pending",
+        },
+      });
+      expect(ruleRes.appliedResult.savedTo).toBe("vault");
+      expect(ruleRes.appliedResult.path).toBe("wiki/INSTRUCTIONS.md");
+    });
+
+    it("pure-replace commitWikiVaultBatch inspects baseTreeSha and preserves canonical remote casing", async () => {
+      apiMocks.mintWikiGitHubToken.mockResolvedValue({
+        access_token: "ghp_case_rw",
+        owner: "aviad",
+        repo: "Endeavor-Library",
+        branch: "main",
+        account_login: "aviad",
+      });
+
+      let treeLookupCalled = false;
+      let committedPaths: string[] = [];
+
+      globalThis.fetch = vi.fn(async (url: string, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        if (method === "GET" && url.includes("/git/ref/heads/main")) {
+          return new Response(JSON.stringify({ object: { sha: "head-1" } }), {
+            status: 200,
+          });
+        }
+        if (method === "GET" && url.includes("/git/commits/head-1")) {
+          return new Response(JSON.stringify({ tree: { sha: "tree-1" } }), {
+            status: 200,
+          });
+        }
+        if (method === "GET" && url.includes("/git/trees/tree-1?recursive=1")) {
+          treeLookupCalled = true;
+          return new Response(
+            JSON.stringify({
+              tree: [
+                {
+                  path: "wiki/Projects/Endeavor.md",
+                  type: "blob",
+                  sha: "old-blob-sha",
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (method === "POST" && url.endsWith("/git/blobs")) {
+          return new Response(JSON.stringify({ sha: "new-blob-sha" }), {
+            status: 201,
+          });
+        }
+        if (method === "POST" && url.endsWith("/git/trees")) {
+          const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+            tree: Array<{ path: string }>;
+          };
+          committedPaths = parsed.tree.map((t) => t.path);
+          return new Response(JSON.stringify({ sha: "tree-2" }), { status: 201 });
+        }
+        if (method === "POST" && url.endsWith("/git/commits")) {
+          return new Response(JSON.stringify({ sha: "commit-case-1" }), {
+            status: 201,
+          });
+        }
+        if (method === "PATCH" && url.includes("/git/refs/heads/main")) {
+          return new Response(
+            JSON.stringify({ object: { sha: "commit-case-1" } }),
+            { status: 200 }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      }) as unknown as typeof fetch;
+
+      const res = await commitWikiVaultBatch(
+        98,
+        [
+          {
+            type: "update",
+            path: "wiki/projects/endeavor.md",
+            mode: "replace",
+            content: "# Endeavor\nReplaced content.",
+          },
+        ],
+        "Preserve canonical casing on replace"
+      );
+
+      expect(treeLookupCalled).toBe(true);
+      expect(committedPaths).toEqual(["wiki/Projects/Endeavor.md"]);
+      expect(res.changedPaths).toEqual(["wiki/Projects/Endeavor.md"]);
     });
   });
 });

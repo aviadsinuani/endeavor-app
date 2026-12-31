@@ -38,6 +38,22 @@ export interface MissionsResponse {
   monthly: MissionBucket;
 }
 
+export type UserMissionsManageMode = "add" | "swap" | "replace";
+
+export interface UserMissionItemInput {
+  title: string;
+  reason: string;
+  due_date?: string | null;
+}
+
+export interface UserMissionsManageInput {
+  cadence: MissionCadence;
+  mode: UserMissionsManageMode;
+  period?: string | null;
+  replace_node_id?: number | null;
+  missions: UserMissionItemInput[];
+}
+
 export interface TodoActivityItem {
   id: number;
   title: string;
@@ -179,10 +195,13 @@ export type ChatTheme =
   | "hela"
   | "lantern";
 
+export type ChatAutonomyMode = "review" | "safe_auto" | "free_range";
+
 export interface ChatPreferences {
   theme: ChatTheme;
   stage_collapsed: boolean;
   auto_apply_safe: boolean;
+  autonomy_mode: ChatAutonomyMode;
   fallback_instructions: string;
 }
 
@@ -260,6 +279,8 @@ export interface ChatContextSources {
   calendar: boolean;
 }
 
+export type WikiWorkflowName = "nightly-wiki.yml" | "librarian-routines.yml";
+
 export type ChatProposedActionType =
   | "todo_create"
   | "todo_update"
@@ -267,7 +288,26 @@ export type ChatProposedActionType =
   | "calendar_create"
   | "calendar_update"
   | "calendar_delete"
-  | "rulebook_append";
+  | "rulebook_append"
+  | "wiki_create"
+  | "wiki_update"
+  | "wiki_delete"
+  | "wiki_batch"
+  | "mission_upsert"
+  | "mission_swap"
+  | "journal_append"
+  | "workflow_dispatch";
+
+export type WikiUpdateMode = "append" | "replace";
+
+export interface WikiBatchOperation {
+  id: string;
+  type: "create" | "update" | "delete";
+  path: string;
+  mode?: WikiUpdateMode;
+  content?: string | null;
+  included?: boolean;
+}
 
 export type ChatActionStatus =
   | "pending"
@@ -282,6 +322,21 @@ export interface ChatActionAppliedResult {
   savedTo?: "vault" | "fallback";
   path?: string;
   note?: string;
+  commitSha?: string;
+  commitUrl?: string;
+  changedPaths?: string[];
+  deletedPaths?: string[];
+  missionCadence?: MissionCadence;
+  missionPeriod?: string | null;
+  vaultTrackerSynced?: boolean;
+  journalDate?: string;
+  journalSynced?: boolean;
+  workflow?: WikiWorkflowName;
+  inputValue?: string;
+  dispatchedAt?: string;
+  owner?: string;
+  repo?: string;
+  branch?: string;
 }
 
 export interface ChatProposedAction {
@@ -313,6 +368,30 @@ export interface ChatProposedAction {
   // Shared Vault Rulebook (`wiki/INSTRUCTIONS.md`) fields
   rule_section?: string | null;
   rule_lines?: string[] | null;
+
+  // Direct Library / Wiki write & batch fields
+  wiki_path?: string | null;
+  wiki_mode?: WikiUpdateMode | null;
+  wiki_content?: string | null;
+  wiki_commit_message?: string | null;
+  wiki_batch_summary?: string | null;
+  wiki_operations?: WikiBatchOperation[] | null;
+
+  // Live Missions fields (`mission_upsert`, `mission_swap`)
+  mission_cadence?: MissionCadence | null;
+  mission_mode?: "add" | "replace" | null;
+  mission_period?: string | null;
+  replace_node_id?: number | null;
+  missions?: UserMissionItemInput[] | null;
+
+  // Natural-voice strictly append-only Journal fields (`journal_append`)
+  journal_date?: string | null;
+  journal_text?: string | null;
+
+  // Browser-direct GitHub Actions routine dispatch (`workflow_dispatch`)
+  workflow?: WikiWorkflowName | null;
+  input_value?: string | null;
+  label?: string | null;
 }
 
 export interface ChatMessage {

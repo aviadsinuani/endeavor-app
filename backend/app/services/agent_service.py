@@ -2,6 +2,7 @@ from datetime import date, datetime, timedelta, timezone
 import json
 import logging
 from typing import Any, Literal, Optional, cast
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import HTTPException, status
 from googleapiclient.errors import HttpError
@@ -33,6 +34,7 @@ from ..schemas import (
     MissionCadence,
     MissionsResponse,
     ProposalStatus,
+    UserMissionsManageRequest,
 )
 from .todo_service import (
     build_export_tree,
@@ -287,6 +289,182 @@ def push_agent_missions(
         rotated_count=rotated_count,
         bucket=getattr(missions_resp, payload.cadence),
     )
+
+
+def resolve_default_mission_period(
+    cadence: MissionCadence,
+    tz_name: Optional[str],
+    *,
+    now_utc: Optional[datetime] = None,
+) -> str:
+    """Compute the active mission period string in the user's local timezone.
+
+    Matches the Shabbat-anchored weekly convention used by `compile_wiki.py`:
+      - `daily`   -> `YYYY-MM-DD`
+      - `weekly`  -> `shabbat-YYYY-MM-DD` (most recent Saturday on or before today)
+      - `monthly` -> `YYYY-MM`
+    """
+    utc_now = now_utc if now_utc is not None else _utc_now()
+    if utc_now.tzinfo is None:
+        utc_now = utc_now.replace(tzinfo=timezone.utc)
+    try:
+        tz: Any = ZoneInfo((tz_name or "UTC").strip() or "UTC")
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        tz = timezone.utc
+
+    local_day = utc_now.astimezone(tz).date()
+    if cadence == "daily":
+        return local_day.isoformat()
+    if cadence == "weekly":
+        days_since_shabbat = (local_day.weekday() - 5) % 7
+        shabbat_anchor = local_day - timedelta(days=days_since_shabbat)
+        return f"shabbat-{shabbat_anchor.isoformat()}"
+    return local_day.strftime("%Y-%m")
+
+
+def manage_user_missions(
+    session: Session,
+    user: User,
+    payload: UserMissionsManageRequest,
+    *,
+    now_utc: Optional[datetime] = None,
+) -> MissionsResponse:
+    """User-session mutation for Daily/Weekly/Monthly routine missions (`add`, `swap`, `replace`)."""
+    if user.id is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="User record missing ID",
+        )
+    user_id = user.id
+    now = now_utc if now_utc is not None else _utc_now()
+    resolved_period = payload.period or resolve_default_mission_period(
+        payload.cadence, user.timezone, now_utc=now
+    )
+
+    root = session.exec(
+        select(TodoNode).where(
+            TodoNode.user_id == user_id,
+            TodoNode.is_mission_root == True,  # noqa: E712
+            TodoNode.mission_cadence == payload.cadence,
+        )
+    ).first()
+
+    if payload.mode == "swap":
+        if root is None or root.id is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"No active {payload.cadence} missions list found",
+            )
+        target = (
+            session.get(TodoNode, payload.replace_node_id)
+            if payload.replace_node_id is not None
+            else None
+        )
+        if target is None or target.user_id != user_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Mission item not found",
+            )
+        if target.is_list or target.is_mission_root or target.parent_id != root.id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Target item is not a mission in the selected cadence",
+            )
+
+        replacement = payload.missions[0]
+        target.title = replacement.title
+        target.agent_reason = replacement.reason
+        target.due_date = replacement.due_date
+        target.is_completed = False
+        target.completed_at = None
+        target.created_by = "agent"
+        target.mission_cadence = payload.cadence
+        if payload.period is not None:
+            target.mission_period = resolved_period
+            root.mission_period = resolved_period
+            session.add(root)
+        elif not target.mission_period:
+            target.mission_period = root.mission_period or resolved_period
+        session.add(target)
+        session.commit()
+        return build_missions_response(load_user_nodes(session, user_id))
+
+    # mode == "add" or mode == "replace"
+    if root is None:
+        root = TodoNode(
+            user_id=user_id,
+            parent_id=None,
+            title=MISSION_TITLES[payload.cadence],
+            is_list=True,
+            is_completed=False,
+            position=0,
+            created_at=now,
+            created_by="agent",
+            is_mission_root=True,
+            mission_cadence=payload.cadence,
+            mission_period=resolved_period,
+        )
+        session.add(root)
+        session.flush()
+
+    root_id = require_node_id(root)
+    existing_children = list(
+        session.exec(
+            select(TodoNode).where(
+                TodoNode.user_id == user_id,
+                TodoNode.parent_id == root_id,
+            )
+        ).all()
+    )
+
+    if payload.mode == "replace":
+        existing_ids = [c.id for c in existing_children if c.id is not None]
+        if existing_ids:
+            session.exec(
+                update(TodoNode)
+                .where(TodoNode.user_id == user_id, TodoNode.id.in_(existing_ids))  # type: ignore[union-attr, arg-type]
+                .values(parent_id=None)
+            )
+            session.exec(
+                delete(TodoNode).where(
+                    TodoNode.user_id == user_id,
+                    TodoNode.id.in_(existing_ids),  # type: ignore[union-attr]
+                )
+            )
+        root.mission_period = resolved_period
+        effective_period = resolved_period
+        base_pos = 0
+    else:
+        # mode == "add"
+        if payload.period is not None or not root.mission_period:
+            root.mission_period = resolved_period
+        effective_period = payload.period or root.mission_period or resolved_period
+        base_pos = max((c.position for c in existing_children), default=-1) + 1
+
+    root.created_by = "agent"
+    session.add(root)
+
+    for offset, item in enumerate(payload.missions):
+        session.add(
+            TodoNode(
+                user_id=user_id,
+                parent_id=root_id,
+                title=item.title,
+                is_list=False,
+                is_completed=False,
+                due_date=item.due_date,
+                position=base_pos + offset,
+                created_at=now,
+                created_by="agent",
+                is_mission_root=False,
+                mission_cadence=payload.cadence,
+                mission_period=effective_period,
+                agent_reason=item.reason,
+            )
+        )
+
+    session.commit()
+    return build_missions_response(load_user_nodes(session, user_id))
 
 
 # --- Agent Context ---
