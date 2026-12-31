@@ -1068,6 +1068,23 @@ export async function assembleLibrarianContext(params: {
     );
   }
 
+  const trimmedQuery = query.trim();
+  const hasHebrew = /[\u0590-\u05FF]/.test(trimmedQuery);
+  const hasLatin = /[A-Za-z]/.test(trimmedQuery);
+  if (hasLatin && !hasHebrew) {
+    promptSections.push(
+      "=== RESPONSE LANGUAGE FOR THIS TURN ===\nThe user's latest message is in English. Unless the user explicitly asked for another language, you MUST write your entire conversational reply in English — do NOT reply in Hebrew, even if the Vault, Journal, Tasks, or Calendar context above is in Hebrew."
+    );
+  } else if (hasHebrew && !hasLatin) {
+    promptSections.push(
+      "=== RESPONSE LANGUAGE FOR THIS TURN ===\nThe user's latest message is in Hebrew. Unless the user explicitly asked for another language, write your conversational reply in natural Hebrew."
+    );
+  } else if (trimmedQuery) {
+    promptSections.push(
+      "=== RESPONSE LANGUAGE FOR THIS TURN ===\nReply in the primary language of the user's latest message (do not switch languages because of background Vault, Journal, Tasks, or Calendar context)."
+    );
+  }
+
   return {
     systemPrompt: promptSections.join("\n\n"),
     stats: {
