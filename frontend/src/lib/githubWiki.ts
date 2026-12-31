@@ -1161,10 +1161,9 @@ export async function dispatchWikiWorkflow(
   const url = `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/${encodeURIComponent(validated.workflow)}/dispatches`;
   const res = await fetch(url, {
     method: "POST",
-    headers: {
-      ...buildGitHubHeaders(access_token),
+    headers: buildGitHubHeaders(access_token, {
       "Content-Type": "application/json",
-    },
+    }),
     body: JSON.stringify({
       ref: branch,
       inputs: {

@@ -3436,9 +3436,11 @@ describe("Stage 24B — Chat Privacy (#no-wiki), LLM Client, IndexedDB, Vault Wr
       // 1. 204 No Content success
       let capturedUrl = "";
       let capturedBody: Record<string, unknown> = {};
+      let capturedHeaders = new Headers();
       globalThis.fetch = vi.fn(async (url: string, init?: RequestInit) => {
         capturedUrl = String(url);
         capturedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        capturedHeaders = new Headers(init?.headers);
         return new Response(null, { status: 204 });
       }) as unknown as typeof fetch;
 
@@ -3450,6 +3452,10 @@ describe("Stage 24B — Chat Privacy (#no-wiki), LLM Client, IndexedDB, Vault Wr
       expect(capturedUrl).toContain(
         "/repos/aviad/Endeavor-Library/actions/workflows/librarian-routines.yml/dispatches"
       );
+      expect(capturedHeaders.get("Authorization")).toBe("Bearer ghp_actions_pat");
+      expect(capturedHeaders.get("Accept")).toBe("application/vnd.github+json");
+      expect(capturedHeaders.get("X-GitHub-Api-Version")).toBe("2022-11-28");
+      expect(capturedHeaders.get("Content-Type")).toBe("application/json");
       expect(capturedBody).toEqual({
         ref: "main",
         inputs: { routine: "all-morning" },
@@ -4587,6 +4593,57 @@ describe("Stage 24B — Chat Privacy (#no-wiki), LLM Client, IndexedDB, Vault Wr
       expect(saved.path).toBe("wiki/chats/2027-01-01-midnight-reflection.md");
       expect(putPath).toContain("2027-01-01-midnight-reflection.md");
       expect(putContent).toContain("updated: 2027-01-01");
+    });
+
+    it("Stage 26E.R2: assembleLibrarianContext emits turn-level response language guard for English, Hebrew, and mixed Hebrew+Latin queries", async () => {
+      const baseParams = {
+        userId: 101,
+        userTimezone: "Asia/Jerusalem",
+        recentMessages: [],
+        sources: { vault: false, journal: false, tasks: false, calendar: false },
+      };
+
+      const english = await assembleLibrarianContext({
+        ...baseParams,
+        query: "What are my tasks for today?",
+      });
+      expect(english.systemPrompt).toContain(
+        "=== RESPONSE LANGUAGE FOR THIS TURN ===\nThe user's latest message is in English. Unless the user explicitly asked for another language, you MUST write your entire conversational reply in English"
+      );
+      expect(english.systemPrompt).not.toContain(
+        "The user's latest message is in Hebrew."
+      );
+      expect(english.systemPrompt).not.toContain(
+        "Reply in the primary language of the user's latest message"
+      );
+
+      const hebrew = await assembleLibrarianContext({
+        ...baseParams,
+        query: "מה המשימות שלי להיום?",
+      });
+      expect(hebrew.systemPrompt).toContain(
+        "=== RESPONSE LANGUAGE FOR THIS TURN ===\nThe user's latest message is in Hebrew. Unless the user explicitly asked for another language, write your conversational reply in natural Hebrew."
+      );
+      expect(hebrew.systemPrompt).not.toContain(
+        "The user's latest message is in English."
+      );
+      expect(hebrew.systemPrompt).not.toContain(
+        "Reply in the primary language of the user's latest message"
+      );
+
+      const mixed = await assembleLibrarianContext({
+        ...baseParams,
+        query: "עדכן את Endeavor",
+      });
+      expect(mixed.systemPrompt).toContain(
+        "=== RESPONSE LANGUAGE FOR THIS TURN ===\nReply in the primary language of the user's latest message (do not switch languages because of background Vault, Journal, Tasks, or Calendar context)."
+      );
+      expect(mixed.systemPrompt).not.toContain(
+        "The user's latest message is in English."
+      );
+      expect(mixed.systemPrompt).not.toContain(
+        "The user's latest message is in Hebrew."
+      );
     });
   });
 });

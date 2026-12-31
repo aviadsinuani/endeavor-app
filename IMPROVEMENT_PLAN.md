@@ -1710,5 +1710,12 @@ Goal: Strip remaining dead code, reduce bundle bloat, and replace hand-rolled ut
 - [x] **Stage 26E.R1 Verification:**
   - Run `npm.cmd --prefix frontend run test`, `npm.cmd --prefix frontend run build`, and `git diff --check` with zero errors, then check off Stage 26E.R1 in `IMPROVEMENT_PLAN.md`.
 
+### Stage 26E.R2 Review Follow-Up
+- [x] **Fix `dispatchWikiWorkflow` GitHub headers (`frontend/src/lib/githubWiki.ts`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - Already applied in working tree: pass `{ "Content-Type": "application/json" }` as the second argument to `buildGitHubHeaders(access_token, ...)` instead of spreading a `Headers` instance (`{ ...buildGitHubHeaders(access_token) }`), and assert `Authorization`, `Accept`, `X-GitHub-Api-Version`, and `Content-Type` headers in `chatEngine.test.ts`.
+- [x] **Add unit tests for turn-level response language guard (`frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - Add Vitest assertions in `chatEngine.test.ts` verifying `assembleLibrarianContext` emits the expected `=== RESPONSE LANGUAGE FOR THIS TURN ===` instruction for English-only, Hebrew-only, and mixed Hebrew+Latin queries (e.g., `"עדכן את Endeavor"`).
+  - Run `npm.cmd --prefix frontend run test`, `npm.cmd --prefix frontend run build`, and `git diff --check`, then check off this item.
+
 ### Future Polish Backlog
 - [ ] **Iterative Journal Design Improvements:** Ongoing visual refinement of all 5 journal styles (material realism, mobile touch ergonomics, animation polish, contrast tuning, and potential future themes) as daily usage highlights improvements.
