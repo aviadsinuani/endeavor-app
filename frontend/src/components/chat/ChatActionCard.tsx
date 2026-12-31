@@ -159,18 +159,24 @@ export function formatChatActionMeta(
   switch (action.type) {
     case "todo_create": {
       const due = formatShortDueDate(action.due_date);
-      const kind = action.is_list ? "Create List" : "Add Task";
+      const effectiveIsList =
+        action.parent_id == null ? true : Boolean(action.is_list);
+      const coercedToList = action.parent_id == null && !action.is_list;
+      const kind = effectiveIsList ? "Create List" : "Add Task";
       const kickerParts = [style.taskKicker, kind];
       if (due) kickerParts.push(`Due ${due}`);
-      const title = action.title?.trim() || "New Task";
+      const title =
+        action.title?.trim() || (effectiveIsList ? "New List" : "New Task");
       return {
         kicker: kickerParts.join(" · "),
         title,
-        meta: null,
+        meta: coercedToList
+          ? "No parent list selected — will create a top-level List"
+          : null,
         applyLabel: style.applyLabel,
         isDestructive: false,
         canUndo,
-        doneText: action.is_list
+        doneText: effectiveIsList
           ? `Created list "${title}"`
           : `Added task "${title}"`,
       };

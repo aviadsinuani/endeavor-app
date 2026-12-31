@@ -547,6 +547,38 @@ function asMissionCadence(value: unknown): MissionCadence | null {
     : null;
 }
 
+function asValidMissionPeriod(
+  value: unknown,
+  cadence: MissionCadence
+): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  if (cadence === "daily") {
+    return asIsoDate(trimmed) ?? undefined;
+  }
+  if (cadence === "weekly") {
+    const shabbatMatch = trimmed.match(/^shabbat-(\d{4}-\d{2}-\d{2})$/i);
+    if (shabbatMatch) {
+      const validDate = asIsoDate(shabbatMatch[1]);
+      return validDate ? `shabbat-${validDate}` : undefined;
+    }
+    const match = trimmed.match(/^(\d{4})-W(\d{2})$/);
+    if (!match) return undefined;
+    const week = Number.parseInt(match[2], 10);
+    if (week < 1 || week > 53) return undefined;
+    return trimmed;
+  }
+  if (cadence === "monthly") {
+    const match = trimmed.match(/^(\d{4})-(\d{2})$/);
+    if (!match) return undefined;
+    const month = Number.parseInt(match[2], 10);
+    if (month < 1 || month > 12) return undefined;
+    return trimmed;
+  }
+  return undefined;
+}
+
 function generateActionId(index: number): string {
   if (
     typeof crypto !== "undefined" &&
@@ -638,8 +670,11 @@ function normalizeProposedAction(
   if (type === "calendar_create") {
     const summary = asOptionalString(obj.summary, 255);
     const start = asOptionalString(obj.start, 64);
-    const end = asOptionalString(obj.end, 64);
-    if (!summary || !start || !end) return null;
+    if (!summary || !start) return null;
+    const allDay =
+      asOptionalBool(obj.all_day) ?? /^\d{4}-\d{2}-\d{2}$/.test(start);
+    const rawEnd = asOptionalString(obj.end, 64);
+    const end = rawEnd ?? (allDay ? start : null);
     return {
       id: generateActionId(index),
       type,
@@ -650,7 +685,7 @@ function normalizeProposedAction(
       location: asOptionalString(obj.location, 255),
       start,
       end,
-      all_day: asOptionalBool(obj.all_day) ?? /^\d{4}-\d{2}-\d{2}$/.test(start),
+      all_day: allDay,
     };
   }
 
@@ -663,13 +698,15 @@ function normalizeProposedAction(
     const start = asOptionalString(obj.start, 64);
     const end = asOptionalString(obj.end, 64);
     const allDay = asOptionalBool(obj.all_day);
+    const hasEffectiveAllDay =
+      allDay !== null && start !== null && end !== null;
     if (
       summary === null &&
       description === null &&
       location === null &&
       start === null &&
       end === null &&
-      allDay === null
+      !hasEffectiveAllDay
     ) {
       return null;
     }
@@ -843,7 +880,7 @@ function normalizeProposedAction(
       status: "pending",
       mission_cadence: cadence,
       mission_mode: mode,
-      mission_period: asOptionalString(obj.period ?? obj.mission_period, 32),
+      mission_period: asValidMissionPeriod(obj.period ?? obj.mission_period, cadence),
       missions,
     };
   }
@@ -859,7 +896,7 @@ function normalizeProposedAction(
       reason,
       status: "pending",
       mission_cadence: cadence,
-      mission_period: asOptionalString(obj.period ?? obj.mission_period, 32),
+      mission_period: asValidMissionPeriod(obj.period ?? obj.mission_period, cadence),
       replace_node_id: replaceNodeId,
       title,
       due_date: asIsoDate(obj.due_date),

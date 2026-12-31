@@ -914,7 +914,9 @@ export default function LibrarianChatDrawer({
           activeThread.title && activeThread.title !== "New conversation"
             ? activeThread.title
             : "Librarian Chat Note";
-        const saved = await saveChatNoteToWiki(user.id, title, msg.content);
+        const saved = await saveChatNoteToWiki(user.id, title, msg.content, {
+          userTimezone: user.timezone,
+        });
         await queryClient.invalidateQueries({ queryKey: ["wiki"] });
         showDrawerToast(`Saved to Library: ${saved.path}`);
       } catch (err) {
@@ -935,7 +937,14 @@ export default function LibrarianChatDrawer({
         setSavingWikiMsgId(null);
       }
     },
-    [activeThread.title, queryClient, savingWikiMsgId, showDrawerToast, user.id]
+    [
+      activeThread.title,
+      queryClient,
+      savingWikiMsgId,
+      showDrawerToast,
+      user.id,
+      user.timezone,
+    ]
   );
 
   const handleCopyMarkdown = useCallback(

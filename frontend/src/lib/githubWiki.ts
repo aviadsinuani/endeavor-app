@@ -809,7 +809,8 @@ export async function deleteWikiVaultFile(
 export async function commitWikiVaultBatch(
   userId: number,
   operations: WikiBatchOperationInput[],
-  commitMessage: string
+  commitMessage: string,
+  options: { todayDate?: string } = {}
 ): Promise<WikiBatchCommitResult> {
   if (!Array.isArray(operations) || operations.length === 0) {
     throw new Error("Batch commit requires at least one file operation.");
@@ -996,7 +997,11 @@ export async function commitWikiVaultBatch(
           access_token
         );
       }
-      finalContent = appendWikiMarkdownContent(existingRemoteText, op.content);
+      finalContent = appendWikiMarkdownContent(
+        existingRemoteText,
+        op.content,
+        options.todayDate
+      );
     } else {
       finalContent = `${op.content.replace(/\r\n/g, "\n").trimEnd()}\n`;
     }
