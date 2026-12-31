@@ -4878,5 +4878,148 @@ describe("Stage 24B — Chat Privacy (#no-wiki), LLM Client, IndexedDB, Vault Wr
       expect(normalJsonSnippet.droppedActionBlock).toBeFalsy();
       expect(normalJsonSnippet.reply).toContain('"Feature"');
     });
+
+    it("supports clearing missions via mission_upsert(mode='replace', missions=[]), mode='clear', cadence='all', and mission_clear aliases", async () => {
+      const parsed = parseLibrarianResponse(
+        [
+          "Clearing your missions now.",
+          "```endeavor-actions",
+          JSON.stringify({
+            actions: [
+              {
+                type: "mission_upsert",
+                cadence: "daily",
+                mode: "replace",
+                missions: [],
+                reason: "Clear daily missions",
+              },
+              {
+                type: "mission_upsert",
+                cadence: "weekly",
+                mode: "clear",
+                reason: "Clear weekly missions",
+              },
+              {
+                type: "mission_upsert",
+                cadence: "monthly",
+                mode: "add",
+                missions: [],
+                reason: "Invalid add with 0 missions",
+              },
+            ],
+          }),
+          "```",
+        ].join("\n")
+      );
+      expect(parsed.droppedActionBlock).toBeFalsy();
+      expect(parsed.actions).toHaveLength(2);
+      expect(parsed.actions[0]).toMatchObject({
+        type: "mission_upsert",
+        mission_cadence: "daily",
+        mission_mode: "replace",
+        missions: [],
+      });
+      expect(parsed.actions[1]).toMatchObject({
+        type: "mission_upsert",
+        mission_cadence: "weekly",
+        mission_mode: "replace",
+        missions: [],
+      });
+
+      // cadence="all" and type="mission_clear" expand into daily/weekly/monthly clears
+      const expandedAll = parseLibrarianResponse(
+        [
+          "Clearing all missions.",
+          "```endeavor-actions",
+          JSON.stringify({
+            actions: [
+              {
+                type: "mission_clear",
+                cadence: "all",
+                reason: "User asked to clear all missions",
+              },
+            ],
+          }),
+          "```",
+        ].join("\n")
+      );
+      expect(expandedAll.actions.map((a) => a.mission_cadence)).toEqual([
+        "daily",
+        "weekly",
+        "monthly",
+      ]);
+      expect(expandedAll.actions.every((a) => a.mission_mode === "replace" && a.missions?.length === 0)).toBe(true);
+
+      // Omitted/empty cadence on mission_clear also expands to daily/weekly/monthly
+      const expandedOmitted = parseLibrarianResponse(
+        [
+          "Clearing all missions.",
+          "```endeavor-actions",
+          JSON.stringify({
+            actions: [
+              {
+                type: "mission_clear",
+                reason: "Omitted cadence clears all",
+              },
+            ],
+          }),
+          "```",
+        ].join("\n")
+      );
+      expect(expandedOmitted.droppedActionBlock).toBeFalsy();
+      expect(expandedOmitted.actions.map((a) => a.mission_cadence)).toEqual([
+        "daily",
+        "weekly",
+        "monthly",
+      ]);
+
+      // Unrecognized cadence (e.g., "yearly") must be rejected rather than clearing all 3 buckets
+      const invalidCadenceClear = parseLibrarianResponse(
+        [
+          "Clearing yearly missions.",
+          "```endeavor-actions",
+          JSON.stringify({
+            actions: [
+              {
+                type: "mission_clear",
+                cadence: "yearly",
+                reason: "Unknown cadence",
+              },
+            ],
+          }),
+          "```",
+        ].join("\n")
+      );
+      expect(invalidCadenceClear.actions).toEqual([]);
+      expect(invalidCadenceClear.droppedActionBlock).toBe(true);
+
+      // Autonomy gating: clearing missions still asks in review/safe_auto, auto-applies in free_range
+      expect(shouldAutoApplyAction(parsed.actions[0], "review")).toBe(false);
+      expect(shouldAutoApplyAction(parsed.actions[0], "safe_auto")).toBe(false);
+      expect(shouldAutoApplyAction(parsed.actions[0], "free_range")).toBe(true);
+
+      // Executing clear missions calls manageMissions with mode:"replace", missions:[]
+      apiMocks.todoManageMissions.mockResolvedValue({
+        daily: { list_id: 10, mission_period: "2026-12-31", tasks: [] },
+        weekly: { list_id: null, mission_period: null, tasks: [] },
+        monthly: { list_id: null, mission_period: null, tasks: [] },
+      });
+      apiMocks.mintWikiGitHubToken.mockRejectedValue(
+        new ApiError("Wiki not connected", 401)
+      );
+
+      const execRes = await executeChatAction({
+        userId: 101,
+        userTimezone: "Asia/Jerusalem",
+        action: parsed.actions[0],
+      });
+      expect(apiMocks.todoManageMissions).toHaveBeenCalledWith({
+        cadence: "daily",
+        mode: "replace",
+        period: undefined,
+        missions: [],
+      });
+      expect(execRes.summary).toContain("Cleared Daily missions");
+    });
   });
 });

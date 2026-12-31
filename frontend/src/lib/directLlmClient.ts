@@ -901,8 +901,11 @@ function normalizeProposedAction(
         : typeof obj.mission_mode === "string"
           ? obj.mission_mode.trim().toLowerCase()
           : "add";
-    const mode: "add" | "replace" = rawMode === "replace" ? "replace" : "add";
-    const rawMissions = Array.isArray(obj.missions) ? obj.missions : [];
+    const isClearMode = rawMode === "clear" || rawMode === "delete";
+    const mode: "add" | "replace" =
+      rawMode === "replace" || isClearMode ? "replace" : "add";
+    const rawMissions =
+      !isClearMode && Array.isArray(obj.missions) ? obj.missions : [];
     const missions: UserMissionItemInput[] = [];
     for (const item of rawMissions) {
       if (missions.length >= MAX_MISSIONS_PER_ACTION) break;
@@ -918,7 +921,7 @@ function normalizeProposedAction(
         ...(dueDate ? { due_date: dueDate } : {}),
       });
     }
-    if (missions.length === 0) return null;
+    if (missions.length === 0 && mode !== "replace") return null;
     return {
       id: generateActionId(index),
       type: "mission_upsert",
@@ -1136,11 +1139,63 @@ function isStandaloneWikiAction(action: ChatProposedAction): boolean {
  * (`wiki_create` / `wiki_update` / `wiki_delete`) in the same reply into a single
  * atomic `wiki_batch` plan card (respecting max 12 ops, max 3 deletes, unique paths).
  */
+function expandMissionClearAlias(raw: unknown): unknown[] {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [raw];
+  const obj = raw as Record<string, unknown>;
+  const rawType = typeof obj.type === "string" ? obj.type.trim().toLowerCase() : "";
+  const rawCadence =
+    typeof obj.cadence === "string"
+      ? obj.cadence.trim().toLowerCase()
+      : typeof obj.mission_cadence === "string"
+        ? obj.mission_cadence.trim().toLowerCase()
+        : "";
+  const rawMode =
+    typeof obj.mode === "string"
+      ? obj.mode.trim().toLowerCase()
+      : typeof obj.mission_mode === "string"
+        ? obj.mission_mode.trim().toLowerCase()
+        : "";
+
+  const isClearAlias =
+    rawType === "mission_clear" || rawType === "clear_missions";
+  const isAllCadenceClear =
+    rawType === "mission_upsert" &&
+    rawCadence === "all" &&
+    (rawMode === "replace" || rawMode === "clear" || rawMode === "delete") &&
+    (!Array.isArray(obj.missions) || obj.missions.length === 0);
+
+  if (!isClearAlias && !isAllCadenceClear) {
+    return [raw];
+  }
+
+  let targetCadences: MissionCadence[];
+  if (
+    rawCadence === "daily" ||
+    rawCadence === "weekly" ||
+    rawCadence === "monthly"
+  ) {
+    targetCadences = [rawCadence];
+  } else if (rawCadence === "" || rawCadence === "all") {
+    targetCadences = ["daily", "weekly", "monthly"];
+  } else {
+    return [raw];
+  }
+
+  return targetCadences.map((cadence) => ({
+    ...obj,
+    type: "mission_upsert",
+    cadence,
+    mode: "replace",
+    missions: [],
+  }));
+}
+
 function sanitizeActionList(rawList: unknown): ChatProposedAction[] {
   if (!Array.isArray(rawList)) return [];
+  const expanded = rawList.flatMap(expandMissionClearAlias);
   const actions: ChatProposedAction[] = [];
-  for (let i = 0; i < rawList.length && actions.length < MAX_PROPOSED_ACTIONS; i++) {
-    const normalized = normalizeProposedAction(rawList[i], i);
+  for (let i = 0; i < expanded.length && actions.length < MAX_PROPOSED_ACTIONS; i++) {
+    const normalized = normalizeProposedAction(expanded[i], i);
     if (normalized) {
       actions.push(normalized);
     }
@@ -1307,14 +1362,17 @@ export function parseLibrarianResponse(rawText: string): ParsedLibrarianResponse
   }
 
   // 1. Check for dedicated ```endeavor-actions ... ``` fenced block(s)
-  const isKnownActionTypeObj = (item: unknown): boolean =>
-    Boolean(item) &&
-    typeof item === "object" &&
-    !Array.isArray(item) &&
-    typeof (item as Record<string, unknown>).type === "string" &&
-    VALID_ACTION_TYPES.has(
-      ((item as Record<string, unknown>).type as string).trim() as ChatProposedActionType
+  const isKnownActionTypeObj = (item: unknown): boolean => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+    const rawType = (item as Record<string, unknown>).type;
+    if (typeof rawType !== "string") return false;
+    const trimmedType = rawType.trim();
+    return (
+      VALID_ACTION_TYPES.has(trimmedType as ChatProposedActionType) ||
+      trimmedType.toLowerCase() === "mission_clear" ||
+      trimmedType.toLowerCase() === "clear_missions"
     );
+  };
 
   const inspectParsedActionBlock = (
     parsed: unknown,

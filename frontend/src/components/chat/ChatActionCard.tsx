@@ -365,18 +365,29 @@ export function formatChatActionMeta(
       const cadenceLabel = MISSION_CADENCE_LABELS[cadence];
       const count = action.missions?.length ?? 0;
       const isReplace = action.mission_mode === "replace";
+      const isClear = isReplace && count === 0;
       return {
-        kicker: `✦ Missions · ${cadenceLabel} · ${isReplace ? "Replace Missions" : "Add Missions"}`,
-        title: isReplace
-          ? `Replace ${cadenceLabel} missions (${count})`
-          : `Add ${count} ${cadenceLabel} ${count === 1 ? "mission" : "missions"}`,
+        kicker: `✦ Missions · ${cadenceLabel} · ${
+          isClear ? "Clear Missions" : isReplace ? "Replace Missions" : "Add Missions"
+        }`,
+        title: isClear
+          ? `Clear all ${cadenceLabel} missions`
+          : isReplace
+            ? `Replace ${cadenceLabel} missions (${count})`
+            : `Add ${count} ${cadenceLabel} ${count === 1 ? "mission" : "missions"}`,
         meta: action.mission_period ? `Period: ${action.mission_period}` : null,
-        applyLabel: isReplace ? "Replace Missions" : "Add Missions",
-        isDestructive: false,
+        applyLabel: isClear
+          ? "Clear Missions"
+          : isReplace
+            ? "Replace Missions"
+            : "Add Missions",
+        isDestructive: isClear,
         canUndo: false,
-        doneText: isReplace
-          ? `Replaced ${cadenceLabel} missions (${count})`
-          : `Added ${count} ${cadenceLabel} ${count === 1 ? "mission" : "missions"}`,
+        doneText: isClear
+          ? `Cleared ${cadenceLabel} missions`
+          : isReplace
+            ? `Replaced ${cadenceLabel} missions (${count})`
+            : `Added ${count} ${cadenceLabel} ${count === 1 ? "mission" : "missions"}`,
       };
     }
 
@@ -750,7 +761,9 @@ export function ChatActionCard({
             {action.type === "mission_upsert" && (
               <span className="chat-wiki-path-pill">
                 {action.mission_mode === "replace"
-                  ? "Replace active list"
+                  ? (action.missions?.length ?? 0) === 0
+                    ? "Clear active list"
+                    : "Replace active list"
                   : "Append to list"}
               </span>
             )}

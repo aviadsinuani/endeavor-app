@@ -1135,3 +1135,41 @@ def test_user_manage_missions_add_swap_replace_isolation_and_shabbat_period(test
     replaced_daily = replace_res.json()["daily"]
     assert replaced_daily["mission_period"] == "2027-01-01"
     assert [t["title"] for t in replaced_daily["tasks"]] == ["Fresh start"]
+
+    # 5. mode="replace" with empty missions=[] clears the cadence cleanly
+    clear_res = alice.post(
+        "/api/todos/missions",
+        json={
+            "cadence": "daily",
+            "mode": "replace",
+            "missions": [],
+        },
+    )
+    assert clear_res.status_code == 200
+    assert clear_res.json()["daily"]["tasks"] == []
+
+    # Clearing a cadence with no root yet does not create an empty ghost root
+    clear_empty_res = alice.post(
+        "/api/todos/missions",
+        json={
+            "cadence": "monthly",
+            "mode": "replace",
+            "missions": [],
+        },
+    )
+    assert clear_empty_res.status_code == 200
+    assert clear_empty_res.json()["monthly"]["list_id"] is None
+    assert clear_empty_res.json()["monthly"]["tasks"] == []
+
+    # mode="add" with empty missions=[] is still rejected with 422
+    assert (
+        alice.post(
+            "/api/todos/missions",
+            json={
+                "cadence": "daily",
+                "mode": "add",
+                "missions": [],
+            },
+        ).status_code
+        == 422
+    )

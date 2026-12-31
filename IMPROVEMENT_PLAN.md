@@ -1731,5 +1731,14 @@ Goal: Strip remaining dead code, reduce bundle bloat, and replace hand-rolled ut
 - [x] **Stage 26F Verification:**
   - Run `npm.cmd --prefix frontend run test`, `npm.cmd --prefix frontend run build`, and `git diff --check` with zero errors, then check off Stage 26F in `IMPROVEMENT_PLAN.md`.
 
+### Stage 26G: Clear Missions Safety & UI Polish
+- [x] **Reject unknown cadences in `expandMissionClearAlias` (`frontend/src/lib/directLlmClient.ts`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - Only expand `mission_clear` / `clear_missions` into `["daily", "weekly", "monthly"]` when `rawCadence === "" || rawCadence === "all"`. For any other unrecognized cadence string (e.g. `"yearly"` or `"sprint"`), return `[raw]` so `normalizeProposedAction` rejects it (and `droppedActionBlock` triggers when appropriate) instead of destructively clearing all 3 buckets.
+  - Add a Vitest assertion verifying `mission_clear` with an invalid cadence like `"yearly"` is rejected (`actions: []`, `droppedActionBlock: true`), while omitted cadence (`""`) and `"all"` still expand to `daily`/`weekly`/`monthly`.
+- [x] **Match clear-missions preview badge text (`frontend/src/components/chat/ChatActionCard.tsx`):**
+  - When `action.type === "mission_upsert"` has `mission_mode === "replace"` and `(action.missions?.length ?? 0) === 0`, render `"Clear active list"` in the pill badge instead of `"Replace active list"`.
+- [x] **Stage 26G Verification:**
+  - Run `npm.cmd --prefix frontend run test`, `npm.cmd --prefix frontend run build`, and `git diff --check` with zero errors, then check off Stage 26G in `IMPROVEMENT_PLAN.md`.
+
 ### Future Polish Backlog
 - [ ] **Iterative Journal Design Improvements:** Ongoing visual refinement of all 5 journal styles (material realism, mobile touch ergonomics, animation polish, contrast tuning, and potential future themes) as daily usage highlights improvements.
