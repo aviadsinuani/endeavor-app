@@ -1,3 +1,4 @@
+import { TZDate } from "@date-fns/tz";
 import type { QueryClient } from "@tanstack/react-query";
 import { calendarApi, todosApi } from "../api";
 import type {
@@ -379,6 +380,7 @@ export async function appendVaultInstructions(
   ruleLines: string[],
   options: {
     section?: string | null;
+    todayDate?: string;
     currentFallbackInstructions?: string;
     saveFallbackInstructions?: (nextText: string) => void | Promise<void>;
   } = {}
@@ -407,7 +409,8 @@ export async function appendVaultInstructions(
         buildInstructionsUpdateContent(
           remoteContent ?? cachedContent,
           cleanedRules,
-          options.section
+          options.section,
+          options.todayDate
         ),
       "Update Librarian instructions (wiki/INSTRUCTIONS.md)",
       { allowInstructions: true }
@@ -481,10 +484,11 @@ export async function saveChatNoteToWiki(
   userId: number,
   title: string,
   markdown: string,
-  options: { date?: string; slug?: string } = {}
+  options: { date?: string; slug?: string; userTimezone?: string } = {}
 ): Promise<{ path: string; sha: string }> {
   const cleanTitle = title.trim() || "Librarian Chat Note";
-  const dateStr = options.date ?? todayIsoDate();
+  const dateStr =
+    options.date ?? getLocalDateKey(new Date(), options.userTimezone || "UTC");
   const hasExplicitSlug = Boolean(options.slug?.trim());
   const rawSlug =
     options.slug?.trim() || slugifyWikiChatTitle(cleanTitle, dateStr);
@@ -709,6 +713,186 @@ function dispatchJournalLocalUpdated(userId: number, date: string): void {
   );
 }
 
+const ISO_DATE_PREFIX_RE = /^(\d{4})-(\d{2})-(\d{2})(?:$|T)/;
+const DATE_ONLY_ISO_RE = /^\d{4}-\d{2}-\d{2}$/;
+const EXPLICIT_TZ_SUFFIX_RE = /(?:[Zz]|[+-]\d{2}:?\d{2})$/;
+const NAIVE_LOCAL_ISO_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(\.\d+)?)?$/;
+
+function resolveEffectiveTimezone(timezone?: string): string {
+  const candidate = timezone?.trim() || "UTC";
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: candidate });
+    return candidate;
+  } catch {
+    return "UTC";
+  }
+}
+
+function formatOffsetSuffix(offsetMinutesEastOfUtc: number): string {
+  const sign = offsetMinutesEastOfUtc >= 0 ? "+" : "-";
+  const absMin = Math.abs(offsetMinutesEastOfUtc);
+  const hh = String(Math.floor(absMin / 60)).padStart(2, "0");
+  const mm = String(absMin % 60).padStart(2, "0");
+  return `${sign}${hh}:${mm}`;
+}
+
+export function normalizeTimedIsoWithTimezone(
+  rawIso: string,
+  timezone?: string
+): string {
+  const trimmed = rawIso.trim();
+  if (!trimmed) return "";
+  if (EXPLICIT_TZ_SUFFIX_RE.test(trimmed)) {
+    return trimmed.endsWith("z") ? `${trimmed.slice(0, -1)}Z` : trimmed;
+  }
+  const match = trimmed.match(NAIVE_LOCAL_ISO_RE);
+  if (!match) return trimmed;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = match[6] ? Number(match[6]) : 0;
+  const fractional = match[7] ?? "";
+
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
+    return trimmed;
+  }
+  const calCheck = new Date(Date.UTC(year, month - 1, day));
+  if (
+    calCheck.getUTCFullYear() !== year ||
+    calCheck.getUTCMonth() + 1 !== month ||
+    calCheck.getUTCDate() !== day
+  ) {
+    return trimmed;
+  }
+
+  const effectiveTz = resolveEffectiveTimezone(timezone);
+  const tzDt = new TZDate(
+    year,
+    month - 1,
+    day,
+    hour,
+    minute,
+    second,
+    effectiveTz
+  );
+  if (Number.isNaN(tzDt.getTime())) {
+    return trimmed;
+  }
+  const offsetSuffix = formatOffsetSuffix(-tzDt.getTimezoneOffset());
+  const secStr = String(second).padStart(2, "0");
+  return `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${secStr}${fractional}${offsetSuffix}`;
+}
+
+function addMinutesPreservingOffset(
+  awareIso: string,
+  minutes: number
+): string | null {
+  const trimmed = awareIso.trim();
+  const ms = Date.parse(trimmed);
+  if (Number.isNaN(ms)) return null;
+  const targetMs = ms + minutes * 60_000;
+
+  if (/Z$/i.test(trimmed)) {
+    return new Date(targetMs).toISOString().replace(/\.000Z$/, "Z");
+  }
+  const offMatch = trimmed.match(/([+-])(\d{2}):?(\d{2})$/);
+  if (offMatch) {
+    const sign = offMatch[1] === "-" ? -1 : 1;
+    const offH = Number(offMatch[2]);
+    const offM = Number(offMatch[3]);
+    const offsetMinutes = sign * (offH * 60 + offM);
+    const shifted = new Date(targetMs + offsetMinutes * 60_000);
+    const y = String(shifted.getUTCFullYear()).padStart(4, "0");
+    const mo = String(shifted.getUTCMonth() + 1).padStart(2, "0");
+    const d = String(shifted.getUTCDate()).padStart(2, "0");
+    const h = String(shifted.getUTCHours()).padStart(2, "0");
+    const mi = String(shifted.getUTCMinutes()).padStart(2, "0");
+    const s = String(shifted.getUTCSeconds()).padStart(2, "0");
+    return `${y}-${mo}-${d}T${h}:${mi}:${s}${offMatch[1]}${offMatch[2]}:${offMatch[3]}`;
+  }
+  return new Date(targetMs).toISOString().replace(/\.000Z$/, "Z");
+}
+
+function normalizeTimedCalendarBounds(
+  rawStart: string,
+  rawEnd: string | undefined,
+  timezone?: string
+): { start: string; end: string } {
+  const start = normalizeTimedIsoWithTimezone(rawStart, timezone);
+  let end = rawEnd ? normalizeTimedIsoWithTimezone(rawEnd, timezone) : "";
+  const startMs = Date.parse(start);
+  const endMs = end ? Date.parse(end) : Number.NaN;
+  if (
+    !end ||
+    (!Number.isNaN(startMs) && (Number.isNaN(endMs) || endMs <= startMs))
+  ) {
+    const bumped = addMinutesPreservingOffset(start, 60);
+    if (bumped) {
+      end = bumped;
+    }
+  }
+  return { start, end };
+}
+
+function addOneIsoCalendarDay(isoDate: string): string | null {
+  const m = isoDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() + 1 !== month ||
+    dt.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  dt.setUTCDate(dt.getUTCDate() + 1);
+  const y = String(dt.getUTCFullYear()).padStart(4, "0");
+  const mo = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(dt.getUTCDate()).padStart(2, "0");
+  return `${y}-${mo}-${d}`;
+}
+
+function normalizeAllDayCalendarBounds(
+  rawStart: string,
+  rawEnd: string | undefined,
+  allDay: boolean
+): { start: string; end: string } {
+  if (!allDay) {
+    return { start: rawStart, end: rawEnd ?? "" };
+  }
+  const startMatch = rawStart.match(ISO_DATE_PREFIX_RE);
+  const startDate = startMatch
+    ? `${startMatch[1]}-${startMatch[2]}-${startMatch[3]}`
+    : rawStart;
+  const endMatch = rawEnd?.match(ISO_DATE_PREFIX_RE);
+  let endDate = endMatch
+    ? `${endMatch[1]}-${endMatch[2]}-${endMatch[3]}`
+    : (rawEnd ?? "");
+
+  if (!endDate || endDate <= startDate) {
+    const nextDay = addOneIsoCalendarDay(startDate);
+    if (nextDay) {
+      endDate = nextDay;
+    }
+  }
+  return { start: startDate, end: endDate };
+}
+
 /**
  * Executes an approved inline Chat action directly via Endeavor's existing
  * `todosApi`, `calendarApi`, local IndexedDB journal + active cloud provider,
@@ -807,8 +991,15 @@ export async function executeChatAction(params: {
 
     case "calendar_create": {
       const summary = action.summary?.trim();
-      const start = action.start?.trim();
-      const end = action.end?.trim();
+      const rawStart = action.start?.trim();
+      const rawEnd = action.end?.trim();
+      const allDay =
+        action.all_day ?? (rawStart ? DATE_ONLY_ISO_RE.test(rawStart) : false);
+      const { start, end } = rawStart
+        ? allDay
+          ? normalizeAllDayCalendarBounds(rawStart, rawEnd, true)
+          : normalizeTimedCalendarBounds(rawStart, rawEnd, params.userTimezone)
+        : { start: "", end: "" };
       if (!summary || !start || !end) {
         throw new Error("Calendar event requires summary, start, and end.");
       }
@@ -816,7 +1007,7 @@ export async function executeChatAction(params: {
         summary,
         start,
         end,
-        all_day: Boolean(action.all_day),
+        all_day: allDay,
         ...(action.description ? { description: action.description } : {}),
         ...(action.location ? { location: action.location } : {}),
       };
@@ -852,6 +1043,67 @@ export async function executeChatAction(params: {
       if (action.all_day !== undefined && action.all_day !== null) {
         patch.all_day = action.all_day;
       }
+
+      const trimmedStart = patch.start?.trim();
+      const trimmedEnd = patch.end?.trim();
+      const startIsDateOnly = Boolean(
+        trimmedStart && DATE_ONLY_ISO_RE.test(trimmedStart)
+      );
+      const endIsDateOnly = Boolean(
+        trimmedEnd && DATE_ONLY_ISO_RE.test(trimmedEnd)
+      );
+      const dateOnlyBounds =
+        startIsDateOnly && (!trimmedEnd || endIsDateOnly);
+      const isAllDayUpdate = patch.all_day === true || dateOnlyBounds;
+
+      if (isAllDayUpdate && trimmedStart) {
+        const normalized = normalizeAllDayCalendarBounds(
+          trimmedStart,
+          trimmedEnd,
+          true
+        );
+        patch.start = normalized.start;
+        if (normalized.end) {
+          patch.end = normalized.end;
+        }
+        if (dateOnlyBounds && patch.all_day !== undefined) {
+          patch.all_day = true;
+        }
+      } else if (!isAllDayUpdate) {
+        if (trimmedStart && !startIsDateOnly) {
+          patch.start = normalizeTimedIsoWithTimezone(
+            trimmedStart,
+            params.userTimezone
+          );
+        }
+        if (trimmedEnd && !endIsDateOnly) {
+          patch.end = normalizeTimedIsoWithTimezone(
+            trimmedEnd,
+            params.userTimezone
+          );
+        }
+        if (patch.start && patch.end && !startIsDateOnly && !endIsDateOnly) {
+          const sMs = Date.parse(patch.start);
+          const eMs = Date.parse(patch.end);
+          if (!Number.isNaN(sMs) && !Number.isNaN(eMs) && eMs <= sMs) {
+            const bumped = addMinutesPreservingOffset(patch.start, 60);
+            if (bumped) {
+              patch.end = bumped;
+            }
+          }
+        }
+      }
+
+      if (!(patch.start && patch.end)) {
+        delete patch.all_day;
+      }
+
+      if (Object.keys(patch).length === 0) {
+        throw new Error(
+          "Calendar update requires at least one field to change (summary, description, location, or start/end)."
+        );
+      }
+
       const updated = await calendarApi.updateEvent(eventId, patch);
       await queryClient?.invalidateQueries({ queryKey: ["calendar"] });
       return {
@@ -877,8 +1129,13 @@ export async function executeChatAction(params: {
 
     case "rulebook_append": {
       const ruleLines = action.rule_lines ?? [];
+      const localToday = getLocalDateKey(
+        new Date(),
+        params.userTimezone || "UTC"
+      );
       const res = await appendVaultInstructions(userId, ruleLines, {
         section: action.rule_section,
+        todayDate: localToday,
         currentFallbackInstructions: params.currentFallbackInstructions,
         saveFallbackInstructions: params.saveFallbackInstructions,
       });
@@ -899,12 +1156,16 @@ export async function executeChatAction(params: {
       if (!rawPath || !content) {
         throw new Error("Wiki page creation requires a path and Markdown content.");
       }
+      const localToday = getLocalDateKey(
+        new Date(),
+        params.userTimezone || "UTC"
+      );
       const commitMsg =
         action.wiki_commit_message?.trim() || `Create ${rawPath} via Librarian Chat`;
       const written = await writeWikiVaultFile(
         userId,
         rawPath,
-        stampWikiUpdatedDate(content, todayIsoDate()),
+        stampWikiUpdatedDate(content, localToday),
         commitMsg,
         { createOnly: true }
       );
@@ -925,6 +1186,10 @@ export async function executeChatAction(params: {
       if (!rawPath || !content) {
         throw new Error("Wiki page update requires a path and Markdown content.");
       }
+      const localToday = getLocalDateKey(
+        new Date(),
+        params.userTimezone || "UTC"
+      );
       const mode = action.wiki_mode === "replace" ? "replace" : "append";
       const commitMsg =
         action.wiki_commit_message?.trim() ||
@@ -934,8 +1199,8 @@ export async function executeChatAction(params: {
         rawPath,
         mode === "append"
           ? (existingRemote) =>
-              appendWikiMarkdownContent(existingRemote, content, todayIsoDate())
-          : stampWikiUpdatedDate(content, todayIsoDate()),
+              appendWikiMarkdownContent(existingRemote, content, localToday)
+          : stampWikiUpdatedDate(content, localToday),
         commitMsg
       );
       await queryClient?.invalidateQueries({ queryKey: ["wiki"] });
@@ -978,6 +1243,10 @@ export async function executeChatAction(params: {
       if (selectedOps.length === 0) {
         throw new Error("Select at least one Library file operation to commit.");
       }
+      const localToday = getLocalDateKey(
+        new Date(),
+        params.userTimezone || "UTC"
+      );
       const batchInputs: WikiBatchOperationInput[] = selectedOps.map((op) => {
         if (op.type === "delete") {
           return { type: "delete", path: op.path };
@@ -986,7 +1255,7 @@ export async function executeChatAction(params: {
           return {
             type: "create",
             path: op.path,
-            content: stampWikiUpdatedDate(op.content ?? "", todayIsoDate()),
+            content: stampWikiUpdatedDate(op.content ?? "", localToday),
           };
         }
         const mode = op.mode === "replace" ? "replace" : "append";
@@ -996,7 +1265,7 @@ export async function executeChatAction(params: {
           mode,
           content:
             mode === "replace"
-              ? stampWikiUpdatedDate(op.content ?? "", todayIsoDate())
+              ? stampWikiUpdatedDate(op.content ?? "", localToday)
               : (op.content ?? ""),
         };
       });
@@ -1004,7 +1273,9 @@ export async function executeChatAction(params: {
       const commitMsg =
         action.wiki_commit_message?.trim() ||
         `Librarian vault update (${batchInputs.length} files)`;
-      const res = await commitWikiVaultBatch(userId, batchInputs, commitMsg);
+      const res = await commitWikiVaultBatch(userId, batchInputs, commitMsg, {
+        todayDate: localToday,
+      });
       await queryClient?.invalidateQueries({ queryKey: ["wiki"] });
       const total = res.changedPaths.length + res.deletedPaths.length;
       return {

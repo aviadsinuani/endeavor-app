@@ -155,11 +155,14 @@ import {
   executeChatAction,
   isSafeForAutoApply,
   mergeFallbackInstructions,
+  normalizeTimedIsoWithTimezone,
   saveChatNoteToWiki,
   shouldAutoApplyAction,
   syncLibraryAfterWorkflowRun,
   undoChatAction,
 } from "../chatActions";
+import { formatChatActionMeta } from "../../components/chat/ChatActionCard";
+import { MESSENGER_STYLES } from "../../components/chat/messengerCatalog";
 
 const originalFetch = globalThis.fetch;
 
@@ -1140,6 +1143,34 @@ describe("Stage 24B — Chat Privacy (#no-wiki), LLM Client, IndexedDB, Vault Wr
       expect(invalidateQueries).toHaveBeenCalledWith({
         queryKey: ["calendar"],
       });
+
+      // All-day event where LLM emits inclusive start === end should auto-advance end by +1 day
+      apiMocks.calendarCreateEvent.mockResolvedValueOnce({
+        id: "evt-100",
+        summary: "test event",
+      });
+      const allDayAction: ChatProposedAction = {
+        id: "act-3",
+        type: "calendar_create",
+        summary: "test event",
+        start: "2026-12-31",
+        end: "2026-12-31",
+        all_day: true,
+        reason: "Requested",
+        status: "pending",
+      };
+      const execAllDay = await executeChatAction({
+        userId: 7,
+        action: allDayAction,
+        queryClient: mockQc,
+      });
+      expect(execAllDay.appliedResult.createdEventId).toBe("evt-100");
+      expect(apiMocks.calendarCreateEvent).toHaveBeenLastCalledWith({
+        summary: "test event",
+        start: "2026-12-31",
+        end: "2027-01-01",
+        all_day: true,
+      });
     });
   });
 
@@ -1410,7 +1441,7 @@ describe("Stage 24B — Chat Privacy (#no-wiki), LLM Client, IndexedDB, Vault Wr
 
       expect(apiMocks.calendarListEvents).toHaveBeenCalledTimes(1);
       expect(ctx.stats.calendarEvents).toBe(1);
-      expect(ctx.systemPrompt).toContain("(timezone: UTC)");
+      expect(ctx.systemPrompt).toContain("(timezone: UTC (UTC+00:00))");
       expect(ctx.systemPrompt).toContain("Team Sync");
     });
 
@@ -3862,6 +3893,700 @@ describe("Stage 24B — Chat Privacy (#no-wiki), LLM Client, IndexedDB, Vault Wr
       expect(treeLookupCalled).toBe(true);
       expect(committedPaths).toEqual(["wiki/Projects/Endeavor.md"]);
       expect(res.changedPaths).toEqual(["wiki/Projects/Endeavor.md"]);
+    });
+  });
+
+  describe("Stage 26E — Librarian Chat ↔ Endeavor Service Interface Hardening", () => {
+    beforeEach(() => {
+      idbStore.clear();
+      vi.clearAllMocks();
+      clearLlmChatToken();
+      clearWikiGitHubToken();
+      globalThis.fetch = originalFetch;
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      globalThis.fetch = originalFetch;
+    });
+
+    it("includes live UTC offset and hardened action hints in the assembled system prompt", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-01-15T10:00:00Z"));
+      apiMocks.todoGetView.mockResolvedValue({ items: [] });
+      apiMocks.todoGetMissions.mockResolvedValue({
+        daily: { mission_period: "2026-01-15", items: [] },
+        weekly: { mission_period: "2026-W03", items: [] },
+        monthly: { mission_period: "2026-01", items: [] },
+      });
+      apiMocks.calendarListEvents.mockResolvedValue([]);
+
+      const assembled = await assembleLibrarianContext({
+        userId: 101,
+        userTimezone: "Asia/Jerusalem",
+        query: "Schedule a meeting",
+        recentMessages: [],
+        sources: { vault: false, journal: false, tasks: false, calendar: false },
+      });
+
+      expect(assembled.systemPrompt).toContain(
+        "Today's local date is 2026-01-15 (timezone: Asia/Jerusalem (UTC+02:00))."
+      );
+      expect(assembled.systemPrompt).not.toContain('"period":"optional"');
+      expect(assembled.systemPrompt).toContain('"period":null');
+      expect(assembled.systemPrompt).toContain(
+        'only include "all_day" when providing BOTH "start" and "end"'
+      );
+      expect(assembled.systemPrompt).toContain(
+        "never set is_completed:true on a list ID"
+      );
+    });
+
+    it("normalizes naive local ISO timestamps with DST-aware userTimezone on calendar_create and calendar_update", async () => {
+      expect(
+        normalizeTimedIsoWithTimezone("2026-01-15T10:00", "Asia/Jerusalem")
+      ).toBe("2026-01-15T10:00:00+02:00");
+      expect(
+        normalizeTimedIsoWithTimezone("2026-07-15T10:00:00", "Asia/Jerusalem")
+      ).toBe("2026-07-15T10:00:00+03:00");
+      expect(
+        normalizeTimedIsoWithTimezone("2026-07-15T09:30", "America/New_York")
+      ).toBe("2026-07-15T09:30:00-04:00");
+      expect(
+        normalizeTimedIsoWithTimezone("2026-01-15T10:00:00Z", "Asia/Jerusalem")
+      ).toBe("2026-01-15T10:00:00Z");
+      expect(
+        normalizeTimedIsoWithTimezone("2026-01-15T10:00", "Invalid/Zone")
+      ).toBe("2026-01-15T10:00:00+00:00");
+
+      apiMocks.calendarCreateEvent.mockResolvedValue({
+        id: "ev-dst-1",
+        summary: "Summer Sync",
+      });
+      await executeChatAction({
+        userId: 101,
+        userTimezone: "Asia/Jerusalem",
+        action: {
+          id: "a-dst-create",
+          type: "calendar_create",
+          reason: "Schedule summer sync",
+          status: "pending",
+          summary: "Summer Sync",
+          start: "2026-07-15T14:00",
+          end: "2026-07-15T15:30",
+          all_day: false,
+        },
+      });
+      expect(apiMocks.calendarCreateEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          start: "2026-07-15T14:00:00+03:00",
+          end: "2026-07-15T15:30:00+03:00",
+          all_day: false,
+        })
+      );
+
+      apiMocks.calendarUpdateEvent.mockResolvedValue({
+        id: "ev-dst-1",
+        summary: "Winter Sync",
+      });
+      await executeChatAction({
+        userId: 101,
+        userTimezone: "Asia/Jerusalem",
+        action: {
+          id: "a-dst-update",
+          type: "calendar_update",
+          reason: "Move to winter",
+          status: "pending",
+          event_id: "ev-dst-1",
+          start: "2026-01-20T09:00:00",
+          end: "2026-01-20T10:00:00",
+          all_day: false,
+        },
+      });
+      expect(apiMocks.calendarUpdateEvent).toHaveBeenCalledWith("ev-dst-1", {
+        start: "2026-01-20T09:00:00+02:00",
+        end: "2026-01-20T10:00:00+02:00",
+        all_day: false,
+      });
+    });
+
+    it("strips all_day on title-only calendar_update and normalizes date-only calendar_update even without all_day", async () => {
+      apiMocks.calendarUpdateEvent.mockResolvedValue({
+        id: "ev-title-1",
+        summary: "Renamed Event",
+      });
+
+      await executeChatAction({
+        userId: 101,
+        userTimezone: "Asia/Jerusalem",
+        action: {
+          id: "a-title-only",
+          type: "calendar_update",
+          reason: "Rename event",
+          status: "pending",
+          event_id: "ev-title-1",
+          summary: "Renamed Event",
+          all_day: false,
+        },
+      });
+      expect(apiMocks.calendarUpdateEvent).toHaveBeenCalledWith("ev-title-1", {
+        summary: "Renamed Event",
+      });
+      expect(
+        "all_day" in apiMocks.calendarUpdateEvent.mock.calls[0][1]
+      ).toBe(false);
+
+      apiMocks.calendarUpdateEvent.mockClear();
+      await executeChatAction({
+        userId: 101,
+        userTimezone: "Asia/Jerusalem",
+        action: {
+          id: "a-date-only",
+          type: "calendar_update",
+          reason: "Move holiday",
+          status: "pending",
+          event_id: "ev-title-1",
+          start: "2027-01-01",
+          end: "2027-01-01",
+        },
+      });
+      expect(apiMocks.calendarUpdateEvent).toHaveBeenCalledWith("ev-title-1", {
+        start: "2027-01-01",
+        end: "2027-01-02",
+      });
+    });
+
+    it("parses and executes calendar_create when end is omitted (all-day & timed) or timed end === start", async () => {
+      const parsed = parseLibrarianResponse(
+        [
+          "Done!",
+          "```endeavor-actions",
+          JSON.stringify({
+            actions: [
+              {
+                type: "calendar_create",
+                summary: "Holiday",
+                start: "2027-03-10",
+                all_day: true,
+                reason: "All-day without end",
+              },
+              {
+                type: "calendar_create",
+                summary: "Quick Call",
+                start: "2026-12-31T23:30:00+02:00",
+                all_day: false,
+                reason: "Timed without end",
+              },
+              {
+                type: "calendar_create",
+                summary: "Reminder Ping",
+                start: "2026-01-15T12:00",
+                end: "2026-01-15T12:00",
+                all_day: false,
+                reason: "Zero-length reminder",
+              },
+            ],
+          }),
+          "```",
+        ].join("\n")
+      );
+
+      expect(parsed.actions).toHaveLength(3);
+      expect(parsed.actions[0]).toMatchObject({
+        type: "calendar_create",
+        summary: "Holiday",
+        start: "2027-03-10",
+        all_day: true,
+      });
+      expect(parsed.actions[1]).toMatchObject({
+        type: "calendar_create",
+        summary: "Quick Call",
+        start: "2026-12-31T23:30:00+02:00",
+        end: null,
+        all_day: false,
+      });
+
+      apiMocks.calendarCreateEvent.mockResolvedValue({
+        id: "ev-resilient",
+        summary: "Test",
+      });
+
+      await executeChatAction({
+        userId: 101,
+        userTimezone: "Asia/Jerusalem",
+        action: parsed.actions[0],
+      });
+      expect(apiMocks.calendarCreateEvent).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          summary: "Holiday",
+          start: "2027-03-10",
+          end: "2027-03-11",
+          all_day: true,
+        })
+      );
+
+      await executeChatAction({
+        userId: 101,
+        userTimezone: "Asia/Jerusalem",
+        action: parsed.actions[1],
+      });
+      expect(apiMocks.calendarCreateEvent).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          summary: "Quick Call",
+          start: "2026-12-31T23:30:00+02:00",
+          end: "2027-01-01T00:30:00+02:00",
+          all_day: false,
+        })
+      );
+
+      await executeChatAction({
+        userId: 101,
+        userTimezone: "Asia/Jerusalem",
+        action: parsed.actions[2],
+      });
+      expect(apiMocks.calendarCreateEvent).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          summary: "Reminder Ping",
+          start: "2026-01-15T12:00:00+02:00",
+          end: "2026-01-15T13:00:00+02:00",
+          all_day: false,
+        })
+      );
+    });
+
+    it("sanitizes placeholder/invalid mission_period values while preserving valid cadence periods", () => {
+      const parsed = parseLibrarianResponse(
+        [
+          "Updated missions.",
+          "```endeavor-actions",
+          JSON.stringify({
+            actions: [
+              {
+                type: "mission_upsert",
+                cadence: "daily",
+                mode: "add",
+                period: "optional",
+                missions: [{ title: "Walk 20 min" }],
+              },
+              {
+                type: "mission_upsert",
+                cadence: "weekly",
+                mode: "add",
+                period: "this week",
+                missions: [{ title: "Plan Shabbat" }],
+              },
+              {
+                type: "mission_upsert",
+                cadence: "monthly",
+                mode: "add",
+                period: "2026-13",
+                missions: [{ title: "Budget check" }],
+              },
+              {
+                type: "mission_upsert",
+                cadence: "daily",
+                mode: "add",
+                period: "2026-12-31",
+                missions: [{ title: "Read 15 pages" }],
+              },
+              {
+                type: "mission_upsert",
+                cadence: "weekly",
+                mode: "add",
+                period: "2026-W53",
+                missions: [{ title: "Deep clean" }],
+              },
+              {
+                type: "mission_swap",
+                cadence: "monthly",
+                period: "2026-12",
+                replace_node_id: 42,
+                title: "Ship Phase 26E",
+              },
+              {
+                type: "mission_swap",
+                cadence: "daily",
+                period: "2026-02-30",
+                replace_node_id: 43,
+                title: "Invalid Feb 30",
+              },
+            ],
+          }),
+          "```",
+        ].join("\n")
+      );
+
+      expect(parsed.actions).toHaveLength(7);
+      expect(parsed.actions[0].mission_period).toBeUndefined();
+      expect(parsed.actions[1].mission_period).toBeUndefined();
+      expect(parsed.actions[2].mission_period).toBeUndefined();
+      expect(parsed.actions[3].mission_period).toBe("2026-12-31");
+      expect(parsed.actions[4].mission_period).toBe("2026-W53");
+      expect(parsed.actions[5].mission_period).toBe("2026-12");
+      expect(parsed.actions[6].mission_period).toBeUndefined();
+    });
+
+    it("surfaces top-level List coercion clearly in ChatActionCard preview and creates a root list", async () => {
+      const coercedAction: ChatProposedAction = {
+        id: "a-coerced-todo",
+        type: "todo_create",
+        reason: "Forgot parent_id",
+        status: "pending",
+        parent_id: null,
+        title: "Buy milk",
+        is_list: false,
+      };
+      const coercedMeta = formatChatActionMeta(
+        coercedAction,
+        MESSENGER_STYLES.default
+      );
+      expect(coercedMeta.kicker).toContain("Create List");
+      expect(coercedMeta.meta).toBe(
+        "No parent list selected — will create a top-level List"
+      );
+      expect(coercedMeta.doneText).toBe('Created list "Buy milk"');
+
+      const childTaskMeta = formatChatActionMeta(
+        { ...coercedAction, parent_id: 12 },
+        MESSENGER_STYLES.default
+      );
+      expect(childTaskMeta.kicker).toContain("Add Task");
+      expect(childTaskMeta.meta).toBeNull();
+      expect(childTaskMeta.doneText).toBe('Added task "Buy milk"');
+
+      apiMocks.todoCreate.mockResolvedValue({
+        id: 500,
+        title: "Buy milk",
+        is_list: true,
+        parent_id: null,
+      });
+      const res = await executeChatAction({
+        userId: 101,
+        action: coercedAction,
+      });
+      expect(apiMocks.todoCreate).toHaveBeenCalledWith({
+        parent_id: null,
+        title: "Buy milk",
+        is_list: true,
+        due_date: null,
+      });
+      expect(res.summary).toBe('Created list "Buy milk"');
+    });
+
+    it("stamps Wiki frontmatter updated: dates using userTimezone in wiki_create, wiki_update, and wiki_batch", async () => {
+      vi.useFakeTimers();
+      // 23:30 UTC on Dec 31 is already 01:30 Jan 1 in Asia/Jerusalem (+02:00)
+      vi.setSystemTime(new Date("2026-12-31T23:30:00Z"));
+
+      apiMocks.mintWikiGitHubToken.mockResolvedValue({
+        access_token: "ghp_tz_test_token_12345",
+        owner: "aviad",
+        repo: "endeavor-wiki",
+        branch: "main",
+      });
+
+      const uploadedContents: Array<{ kind: string; content: string }> = [];
+
+      globalThis.fetch = vi.fn(async (url: string, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        if (method === "GET" && url.includes("/contents/wiki/topics/tz-create.md")) {
+          return new Response("Not Found", { status: 404 });
+        }
+        if (method === "GET" && url.includes("/contents/wiki/topics/tz-update.md")) {
+          return new Response(
+            JSON.stringify({
+              sha: "upd-sha-1",
+              content: encodeUtf8Base64(
+                "---\ntype: concept\nupdated: 2026-12-01\n---\n\n# Existing\n"
+              ),
+              encoding: "base64",
+            }),
+            { status: 200 }
+          );
+        }
+        if (method === "PUT" && url.includes("/contents/")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as {
+            content: string;
+          };
+          uploadedContents.push({
+            kind: url.includes("tz-create.md") ? "create" : "update",
+            content: decodeUtf8Base64(body.content),
+          });
+          return new Response(
+            JSON.stringify({ content: { sha: "written-sha" } }),
+            { status: 200 }
+          );
+        }
+        if (method === "GET" && url.includes("/git/ref/heads/main")) {
+          return new Response(JSON.stringify({ object: { sha: "head-tz" } }), {
+            status: 200,
+          });
+        }
+        if (method === "GET" && url.includes("/git/commits/head-tz")) {
+          return new Response(JSON.stringify({ tree: { sha: "tree-tz" } }), {
+            status: 200,
+          });
+        }
+        if (method === "GET" && url.includes("/git/trees/tree-tz?recursive=1")) {
+          return new Response(
+            JSON.stringify({
+              tree: [
+                {
+                  path: "wiki/topics/tz-batch-append.md",
+                  type: "blob",
+                  sha: "batch-append-sha",
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (method === "GET" && url.includes("/git/blobs/batch-append-sha")) {
+          return new Response(
+            JSON.stringify({
+              content: encodeUtf8Base64(
+                "---\ntype: concept\nupdated: 2026-11-11\n---\n\n# Batch Append\n"
+              ),
+              encoding: "base64",
+            }),
+            { status: 200 }
+          );
+        }
+        if (method === "POST" && url.endsWith("/git/blobs")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as {
+            content: string;
+          };
+          uploadedContents.push({ kind: "batch-blob", content: body.content });
+          return new Response(JSON.stringify({ sha: "new-tz-blob" }), {
+            status: 201,
+          });
+        }
+        if (method === "POST" && url.endsWith("/git/trees")) {
+          return new Response(JSON.stringify({ sha: "tree-tz-2" }), {
+            status: 201,
+          });
+        }
+        if (method === "POST" && url.endsWith("/git/commits")) {
+          return new Response(JSON.stringify({ sha: "commit-tz" }), {
+            status: 201,
+          });
+        }
+        if (method === "PATCH" && url.includes("/git/refs/heads/main")) {
+          return new Response(
+            JSON.stringify({ object: { sha: "commit-tz" } }),
+            { status: 200 }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      }) as unknown as typeof fetch;
+
+      await executeChatAction({
+        userId: 101,
+        userTimezone: "Asia/Jerusalem",
+        action: {
+          id: "a-wiki-tz-create",
+          type: "wiki_create",
+          reason: "Create page",
+          status: "pending",
+          wiki_path: "wiki/topics/tz-create.md",
+          wiki_content: "---\ntype: concept\nupdated: 2026-12-31\n---\n\n# New\n",
+        },
+      });
+
+      await executeChatAction({
+        userId: 101,
+        userTimezone: "Asia/Jerusalem",
+        action: {
+          id: "a-wiki-tz-update",
+          type: "wiki_update",
+          reason: "Append page",
+          status: "pending",
+          wiki_path: "wiki/topics/tz-update.md",
+          wiki_mode: "append",
+          wiki_content: "Added after midnight local time.",
+        },
+      });
+
+      await executeChatAction({
+        userId: 101,
+        userTimezone: "Asia/Jerusalem",
+        action: {
+          id: "a-wiki-tz-batch",
+          type: "wiki_batch",
+          reason: "Batch update",
+          status: "pending",
+          wiki_operations: [
+            {
+              id: "op-tz-create",
+              type: "create",
+              path: "wiki/topics/tz-batch-create.md",
+              content: "---\ntype: concept\n---\n\n# Batch Create\n",
+            },
+            {
+              id: "op-tz-append",
+              type: "update",
+              path: "wiki/topics/tz-batch-append.md",
+              mode: "append",
+              content: "Appended in batch.",
+            },
+          ],
+        },
+      });
+
+      expect(uploadedContents).toHaveLength(4);
+      for (const item of uploadedContents) {
+        expect(item.content).toContain("updated: 2027-01-01");
+      }
+    });
+
+    it("Stage 26E.R1: accepts valid shabbat-YYYY-MM-DD weekly mission periods and rejects invalid Shabbat dates", async () => {
+      const parsed = parseLibrarianResponse(
+        [
+          "Updated Shabbat missions.",
+          "```endeavor-actions",
+          JSON.stringify({
+            actions: [
+              {
+                type: "mission_upsert",
+                cadence: "weekly",
+                mode: "add",
+                period: "shabbat-2027-01-02",
+                missions: [{ title: "Prepare Shabbat dinner" }],
+              },
+              {
+                type: "mission_swap",
+                cadence: "weekly",
+                period: "shabbat-2026-02-30",
+                replace_node_id: 77,
+                title: "Invalid Shabbat date",
+              },
+            ],
+          }),
+          "```",
+        ].join("\n")
+      );
+
+      expect(parsed.actions).toHaveLength(2);
+      expect(parsed.actions[0].mission_period).toBe("shabbat-2027-01-02");
+      expect(parsed.actions[1].mission_period).toBeUndefined();
+
+      const assembled = await assembleLibrarianContext({
+        userId: 101,
+        userTimezone: "Asia/Jerusalem",
+        query: "Plan weekly missions",
+        recentMessages: [],
+        sources: { vault: false, journal: false, tasks: false, calendar: false },
+      });
+      expect(assembled.systemPrompt).toContain("shabbat-YYYY-MM-DD");
+    });
+
+    it("Stage 26E.R1: drops all_day-only calendar_update, blocks empty patches, and coerces date-only bounds with all_day:false", async () => {
+      const parsed = parseLibrarianResponse(
+        [
+          "Updated event.",
+          "```endeavor-actions",
+          JSON.stringify({
+            actions: [
+              {
+                type: "calendar_update",
+                event_id: "ev-empty-1",
+                all_day: false,
+                reason: "No-op all_day flag only",
+              },
+            ],
+          }),
+          "```",
+        ].join("\n")
+      );
+      expect(parsed.actions).toHaveLength(0);
+
+      await expect(
+        executeChatAction({
+          userId: 101,
+          userTimezone: "Asia/Jerusalem",
+          action: {
+            id: "a-empty-patch",
+            type: "calendar_update",
+            reason: "Only all_day set",
+            status: "pending",
+            event_id: "ev-empty-1",
+            all_day: false,
+          },
+        })
+      ).rejects.toThrow(/requires at least one field/i);
+      expect(apiMocks.calendarUpdateEvent).not.toHaveBeenCalled();
+
+      apiMocks.calendarUpdateEvent.mockResolvedValue({
+        id: "ev-date-coerced",
+        summary: "Holiday",
+      });
+      await executeChatAction({
+        userId: 101,
+        userTimezone: "Asia/Jerusalem",
+        action: {
+          id: "a-date-allday-false",
+          type: "calendar_update",
+          reason: "Date-only with copied all_day: false",
+          status: "pending",
+          event_id: "ev-date-coerced",
+          start: "2027-01-01",
+          end: "2027-01-01",
+          all_day: false,
+        },
+      });
+      expect(apiMocks.calendarUpdateEvent).toHaveBeenCalledWith(
+        "ev-date-coerced",
+        {
+          start: "2027-01-01",
+          end: "2027-01-02",
+          all_day: true,
+        }
+      );
+    });
+
+    it("Stage 26E.R1: saveChatNoteToWiki uses userTimezone local date in both path and frontmatter updated:", async () => {
+      vi.useFakeTimers();
+      // 23:30 UTC on Dec 31 is already 01:30 Jan 1 in Asia/Jerusalem (+02:00)
+      vi.setSystemTime(new Date("2026-12-31T23:30:00Z"));
+
+      apiMocks.mintWikiGitHubToken.mockResolvedValue({
+        access_token: "ghp_save_note_tz_token_123",
+        owner: "aviad",
+        repo: "endeavor-wiki",
+        branch: "main",
+      });
+
+      let putPath = "";
+      let putContent = "";
+      globalThis.fetch = vi.fn(async (url: string, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        if (method === "GET" && url.includes("/contents/")) {
+          return new Response("Not Found", { status: 404 });
+        }
+        if (method === "PUT" && url.includes("/contents/")) {
+          putPath = url;
+          const body = JSON.parse(String(init?.body ?? "{}")) as {
+            content: string;
+          };
+          putContent = decodeUtf8Base64(body.content);
+          return new Response(
+            JSON.stringify({ content: { sha: "saved-note-sha" } }),
+            { status: 200 }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      }) as unknown as typeof fetch;
+
+      const saved = await saveChatNoteToWiki(
+        101,
+        "Midnight Reflection",
+        "Notes captured after midnight local time.",
+        { userTimezone: "Asia/Jerusalem" }
+      );
+
+      expect(saved.path).toBe("wiki/chats/2027-01-01-midnight-reflection.md");
+      expect(putPath).toContain("2027-01-01-midnight-reflection.md");
+      expect(putContent).toContain("updated: 2027-01-01");
     });
   });
 });

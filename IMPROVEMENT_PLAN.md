@@ -1663,5 +1663,52 @@ Goal: Strip remaining dead code, reduce bundle bloat, and replace hand-rolled ut
   - Wrap the 4 shared themed typography selectors (lines 1621–1634) in zero-specificity `:where(.chat-drawer:not(.chat-world-default))` so their specificity drops from `(0,3,0)` to `(0,1,0)` and no longer overrides `.chat-world-crane .chat-act-kicker` (`font-family: var(--font-sans)`) or `.chat-world-monk .chat-bot-prose` (`line-height: 1.68`).
   - Re-run `npm.cmd --prefix frontend run build` and `git diff --check`, then check off this item.
 
+### Stage 26E: Librarian Chat ↔ Endeavor Service Interface Hardening
+- [x] **All-day calendar inclusive `end` date normalization (`frontend/src/lib/chatActions.ts`, `frontend/src/lib/chatContext.ts`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - Already applied in working tree: `addOneIsoCalendarDay` + `normalizeAllDayCalendarBounds` automatically converts inclusive all-day dates (`end <= start` or missing `end`) to Google Calendar's exclusive next-day `end` (`YYYY-MM-DD`), and `chatContext.ts` documents exclusive next-day `end` for `all_day: true`. Keep this intact while implementing the items below.
+- [x] **Timed calendar timezone-offset normalization & live offset in prompt (`frontend/src/lib/chatActions.ts`, `frontend/src/lib/chatContext.ts`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - In `chatContext.ts`, include the user's current live UTC offset alongside their IANA timezone (e.g., `Asia/Jerusalem (UTC+02:00)`) so the LLM emits timezone-aware ISO-8601 timestamps directly.
+  - In `chatActions.ts`, add a helper (using `@date-fns/tz`'s `TZDate` or `Intl.DateTimeFormat` with `params.userTimezone || "UTC"`) that detects naive local ISO timestamps (`YYYY-MM-DDTHH:MM` or `YYYY-MM-DDTHH:MM:SS` without `Z` or `±HH:MM`) on `calendar_create` and `calendar_update` and attaches the correct offset for that date in `userTimezone` before calling `/api/calendar/events` (preventing Pydantic `AwareDatetime` `422` errors).
+  - Add Vitest coverage for naive local timestamps (both standard time and DST-aware offsets) on `calendar_create` and `calendar_update`.
+- [x] **`calendar_update` `all_day` & date-only guard (`frontend/src/lib/chatActions.ts`, `frontend/src/lib/chatContext.ts`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - In `chatActions.ts`, only include `patch.all_day` in the `PATCH /api/calendar/events/{id}` payload when **both** `patch.start` and `patch.end` are present (preventing backend `422: Both start and end must be provided when changing all_day` when the LLM copies `"all_day": false` during a title/location/description-only edit).
+  - Also run `normalizeAllDayCalendarBounds` on `calendar_update` whenever `patch.start` is a date-only `YYYY-MM-DD` string (even if `patch.all_day` was omitted).
+  - Update the `calendar_update` example in `chatContext.ts` so it doesn't nudge the LLM to emit `"all_day": false` on non-time edits.
+  - Add Vitest coverage for title-only `calendar_update` with `all_day: false` (verifying `all_day` is stripped) and date-only `calendar_update` with `start === end` and omitted `all_day`.
+- [x] **`calendar_create` missing `end` / `end <= start` resilience (`frontend/src/lib/directLlmClient.ts`, `frontend/src/lib/chatActions.ts`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - In `directLlmClient.ts` (`normalizeProposedAction` for `calendar_create`), compute `allDay` before checking required fields and allow `end` to be omitted when `start` is present (so all-day or timed events without `end` are not silently dropped):
+    - For all-day events with missing `end`, default `end` to `start` (or `start + 1 day`, normalized by `chatActions.ts`).
+    - For timed events with missing `end` or `end <= start`, default `end` to `start + 60 minutes` (preserving the timezone offset) so reminder-style events don't fail with `422: end time must be after start time`.
+  - Add Vitest coverage for `calendar_create` parsing & execution when `end` is omitted (both all-day and timed) and when timed `end === start`.
+- [x] **Validate & sanitize `mission_period` on `mission_upsert` / `mission_swap` (`frontend/src/lib/directLlmClient.ts`, `frontend/src/lib/chatContext.ts`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - In `chatContext.ts`, replace `"period":"optional"` in the `mission_upsert` schema example with `null` (or omit it with a brief format note) so LLMs don't copy the literal word `"optional"`.
+  - In `directLlmClient.ts`, validate `mission_period` against the strict pattern for its `cadence` (`daily`: `/^\d{4}-\d{2}-\d{2}$/`, `weekly`: `/^\d{4}-W\d{2}$/`, `monthly`: `/^\d{4}-\d{2}$/`), coercing any invalid or placeholder string (e.g. `"optional"`, `"this week"`) to `undefined`/`null` so the backend auto-resolves the real period in `user.timezone`.
+  - Add Vitest coverage verifying `"optional"` / invalid strings are stripped to `undefined` while valid cadence periods pass through.
+- [x] **Prevent accidental top-level List creation & invalid targets on `todo_create` / `todo_update` (`frontend/src/lib/chatContext.ts`, `frontend/src/lib/chatActions.ts`, `frontend/src/components/chat/ChatActionCard.tsx`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - Clarify in `chatContext.ts` that `todo_create` for a task (`is_list: false`) MUST specify an existing list's `parent_id` (and `parent_id: null` is strictly for creating a new top-level List folder), and that `todo_update` must never set `is_completed: true` on a list ID.
+  - In `chatActions.ts` (and/or `ChatActionCard.tsx` preview), if an action has `todo_create` with `parent_id == null` and `is_list === false`, surface a clear label/warning (e.g. showing that it will create a top-level List unless a parent list is chosen) rather than silently hiding the coercion, or allow picking an existing list in edit mode if straightforward without bloating `ChatActionCard.tsx`.
+  - Add Vitest coverage for the `todo_create` coercion/guard behavior.
+- [x] **Use `userTimezone` consistently for Wiki frontmatter `updated:` dates (`frontend/src/lib/chatActions.ts`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - In `chatActions.ts`, replace `todayIsoDate()` calls in `wiki_create`, `wiki_update`, and `wiki_batch` with `getLocalDateKey(new Date(), params.userTimezone || "UTC")` so frontmatter `updated:` dates match the user's configured Endeavor timezone (consistent with `mission_upsert` and `journal_append`).
+- [x] **Stage 26E Verification & Doc Sync:**
+  - Run `npm.cmd --prefix frontend run test`, `npm.cmd --prefix frontend run build`, and `git diff --check` with zero errors (and backend `pytest -v` if any backend file is touched).
+  - Check off Stage 26E in `IMPROVEMENT_PLAN.md` and update `AGENTS.md` / `.agents/brain/active-context.md` if any new conventions were added.
+
+### Stage 26E.R1 Review Fixes
+- [x] **Accept `shabbat-YYYY-MM-DD` weekly mission periods (`frontend/src/lib/directLlmClient.ts`, `frontend/src/lib/chatContext.ts`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - Update `asValidMissionPeriod` for `cadence === "weekly"` to accept both `shabbat-YYYY-MM-DD` (validated via `asIsoDate`) and `YYYY-W##` (`01`–`53`) so valid Shabbat-anchored weekly periods echoed from `### Routine Missions` (or targeting a specific Shabbat week) are not stripped to `undefined`.
+  - Mention `shabbat-YYYY-MM-DD` in the `mission_upsert` format hint in `chatContext.ts` and add a Vitest assertion verifying `shabbat-2027-01-02` passes through while invalid `shabbat-2026-02-30` is rejected.
+- [x] **Harden `calendar_update` against empty `{}` patches and date-only bounds paired with `all_day: false` (`frontend/src/lib/directLlmClient.ts`, `frontend/src/lib/chatActions.ts`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - In `directLlmClient.ts` (`normalizeProposedAction` for `calendar_update`), do not treat `allDay !== null` alone as a valid non-empty update when `start` or `end` is missing (drop `all_day`-only updates at parse time).
+  - In `chatActions.ts` (`executeChatAction` for `calendar_update`):
+    - When `startIsDateOnly && (!trimmedEnd || endIsDateOnly)`, treat the update as all-day (`normalizeAllDayCalendarBounds`) and coerce `patch.all_day = true` if `patch.all_day` was set, preventing backend `422` errors when an LLM emits date-only strings alongside a copied `"all_day": false`.
+    - Before calling `calendarApi.updateEvent(eventId, patch)`, guard `if (Object.keys(patch).length === 0)` with a clear error instead of firing a no-op `{}` PATCH.
+  - Add Vitest coverage for `all_day`-only `calendar_update` rejection and date-only `calendar_update` with `all_day: false`.
+- [x] **Use `user.timezone` in `saveChatNoteToWiki` (`frontend/src/lib/chatActions.ts`, `frontend/src/components/chat/LibrarianChatDrawer.tsx`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - Accept optional `userTimezone?: string` in `saveChatNoteToWiki` (falling back to `getLocalDateKey(new Date(), options.userTimezone || "UTC")` when `options.date` is omitted) and pass `{ userTimezone: user.timezone }` from `handleSaveToWiki` in `LibrarianChatDrawer.tsx`.
+  - Add a post-midnight Vitest assertion verifying `saveChatNoteToWiki` stamps the local date in both path (`wiki/chats/YYYY-MM-DD-*.md`) and frontmatter `updated:`.
+- [x] **Stage 26E.R1 Verification:**
+  - Run `npm.cmd --prefix frontend run test`, `npm.cmd --prefix frontend run build`, and `git diff --check` with zero errors, then check off Stage 26E.R1 in `IMPROVEMENT_PLAN.md`.
+
 ### Future Polish Backlog
 - [ ] **Iterative Journal Design Improvements:** Ongoing visual refinement of all 5 journal styles (material realism, mobile touch ergonomics, animation polish, contrast tuning, and potential future themes) as daily usage highlights improvements.
