@@ -849,7 +849,7 @@ class UserMissionsManageRequest(BaseModel):
     mode: UserMissionsManageMode
     period: Optional[str] = Field(default=None, min_length=1, max_length=32)
     replace_node_id: Optional[int] = None
-    missions: list[AgentMissionItem] = Field(min_length=1, max_length=7)
+    missions: list[AgentMissionItem] = Field(default_factory=list, max_length=7)
 
     @field_validator("period", mode="before")
     @classmethod
@@ -865,6 +865,9 @@ class UserMissionsManageRequest(BaseModel):
                 raise ValueError("mode='swap' requires replace_node_id")
             if len(self.missions) != 1:
                 raise ValueError("mode='swap' requires exactly 1 replacement mission")
+        elif self.mode == "add":
+            if len(self.missions) < 1:
+                raise ValueError("mode='add' requires at least 1 mission")
         return self
 
 

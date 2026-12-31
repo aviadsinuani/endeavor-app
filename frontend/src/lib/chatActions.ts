@@ -113,8 +113,9 @@ function isMissionActionValid(action: ChatProposedAction): boolean {
   }
   if (action.type === "mission_upsert") {
     const items = action.missions ?? [];
+    const minItems = action.mission_mode === "replace" ? 0 : 1;
     return (
-      items.length >= 1 &&
+      items.length >= minItems &&
       items.length <= 7 &&
       items.every((m) => Boolean(m.title?.trim()))
     );
@@ -1293,11 +1294,11 @@ export async function executeChatAction(params: {
 
     case "mission_upsert": {
       const cadence = action.mission_cadence;
+      const mode = action.mission_mode === "replace" ? "replace" : "add";
       const items = (action.missions ?? []).filter((m) => m.title?.trim());
-      if (!cadence || items.length === 0) {
+      if (!cadence || (mode !== "replace" && items.length === 0)) {
         throw new Error("Mission update requires a cadence and at least one mission.");
       }
-      const mode = action.mission_mode === "replace" ? "replace" : "add";
       const updatedMissions = await todosApi.manageMissions({
         cadence,
         mode,
@@ -1322,9 +1323,11 @@ export async function executeChatAction(params: {
       }
       const label = MISSION_CADENCE_LABELS[cadence];
       const baseSummary =
-        mode === "replace"
-          ? `Replaced ${label} missions (${items.length})`
-          : `Added ${items.length} ${label} ${items.length === 1 ? "mission" : "missions"}`;
+        mode === "replace" && items.length === 0
+          ? `Cleared ${label} missions`
+          : mode === "replace"
+            ? `Replaced ${label} missions (${items.length})`
+            : `Added ${items.length} ${label} ${items.length === 1 ? "mission" : "missions"}`;
       return {
         appliedResult: {
           missionCadence: cadence,

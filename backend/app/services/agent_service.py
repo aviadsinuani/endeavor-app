@@ -390,6 +390,9 @@ def manage_user_missions(
         return build_missions_response(load_user_nodes(session, user_id))
 
     # mode == "add" or mode == "replace"
+    if payload.mode == "replace" and len(payload.missions) == 0 and root is None:
+        return build_missions_response(load_user_nodes(session, user_id))
+
     if root is None:
         root = TodoNode(
             user_id=user_id,
