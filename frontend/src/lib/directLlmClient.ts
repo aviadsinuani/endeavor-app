@@ -5,7 +5,18 @@ import type {
   ChatProviderEntryToken,
   ChatProviderToken,
   LlmProvider,
+  MissionCadence,
+  UserMissionItemInput,
+  WikiBatchOperation,
+  WikiUpdateMode,
 } from "../types";
+import {
+  MAX_WIKI_BATCH_DELETES,
+  MAX_WIKI_BATCH_OPS,
+  validateWikiDeletePath,
+  validateWikiWorkflowDispatch,
+  validateWikiWritePath,
+} from "./githubWiki";
 import { registerJournalTokenClearer } from "./journalTokenCache";
 
 const GEMINI_DEFAULT_BASE = "https://generativelanguage.googleapis.com/v1beta";
@@ -37,7 +48,22 @@ const VALID_ACTION_TYPES = new Set<ChatProposedActionType>([
   "calendar_update",
   "calendar_delete",
   "rulebook_append",
+  "wiki_create",
+  "wiki_update",
+  "wiki_delete",
+  "wiki_batch",
+  "mission_upsert",
+  "mission_swap",
+  "journal_append",
+  "workflow_dispatch",
 ]);
+const VALID_MISSION_CADENCES = new Set<MissionCadence>([
+  "daily",
+  "weekly",
+  "monthly",
+]);
+const MAX_MISSIONS_PER_ACTION = 7;
+const MAX_READ_REQUEST_PATHS = 4;
 
 export class LlmChatNotConfiguredError extends Error {
   constructor(
@@ -80,6 +106,7 @@ export interface LlmChatTurn {
 export interface ParsedLibrarianResponse {
   reply: string;
   actions: ChatProposedAction[];
+  readRequests: string[];
 }
 
 export interface LibrarianLlmResult extends ParsedLibrarianResponse {
@@ -512,6 +539,14 @@ function asIsoDate(value: unknown): string | null {
   return trimmed;
 }
 
+function asMissionCadence(value: unknown): MissionCadence | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim().toLowerCase();
+  return VALID_MISSION_CADENCES.has(trimmed as MissionCadence)
+    ? (trimmed as MissionCadence)
+    : null;
+}
+
 function generateActionId(index: number): string {
   if (
     typeof crypto !== "undefined" &&
@@ -667,33 +702,322 @@ function normalizeProposedAction(
     };
   }
 
-  // rulebook_append
-  let rawLines: unknown[] = [];
-  if (Array.isArray(obj.rule_lines)) {
-    rawLines = obj.rule_lines;
-  } else if (typeof obj.rule_lines === "string") {
-    rawLines = obj.rule_lines.split(/\r?\n/);
-  } else if (typeof obj.rule === "string") {
-    rawLines = [obj.rule];
-  } else if (typeof obj.rule_line === "string") {
-    rawLines = [obj.rule_line];
+  if (type === "rulebook_append") {
+    let rawLines: unknown[] = [];
+    if (Array.isArray(obj.rule_lines)) {
+      rawLines = obj.rule_lines;
+    } else if (typeof obj.rule_lines === "string") {
+      rawLines = obj.rule_lines.split(/\r?\n/);
+    } else if (typeof obj.rule === "string") {
+      rawLines = [obj.rule];
+    } else if (typeof obj.rule_line === "string") {
+      rawLines = [obj.rule_line];
+    }
+    const ruleLines = rawLines
+      .map((line) =>
+        typeof line === "string" ? line.trim().replace(/^[-*]\s+/, "") : ""
+      )
+      .filter(Boolean)
+      .slice(0, 10);
+    if (ruleLines.length === 0) return null;
+
+    return {
+      id: generateActionId(index),
+      type: "rulebook_append",
+      reason,
+      status: "pending",
+      rule_section: asOptionalString(obj.rule_section ?? obj.section, 120),
+      rule_lines: ruleLines,
+    };
   }
-  const ruleLines = rawLines
-    .map((line) => (typeof line === "string" ? line.trim().replace(/^[-*]\s+/, "") : ""))
-    .filter(Boolean)
-    .slice(0, 10);
-  if (ruleLines.length === 0) return null;
+
+  if (type === "wiki_create") {
+    const rawPath = asOptionalString(obj.path ?? obj.wiki_path, 300);
+    const content = asOptionalString(obj.content ?? obj.wiki_content, 100_000);
+    if (!rawPath || !content) return null;
+    let safePath: string;
+    try {
+      safePath = validateWikiWritePath(rawPath);
+    } catch {
+      return null;
+    }
+    return {
+      id: generateActionId(index),
+      type: "wiki_create",
+      reason,
+      status: "pending",
+      wiki_path: safePath,
+      wiki_content: content,
+      wiki_commit_message: asOptionalString(
+        obj.commit_message ?? obj.wiki_commit_message,
+        240
+      ),
+    };
+  }
+
+  if (type === "wiki_update") {
+    const rawPath = asOptionalString(obj.path ?? obj.wiki_path, 300);
+    const content = asOptionalString(obj.content ?? obj.wiki_content, 100_000);
+    if (!rawPath || !content) return null;
+    let safePath: string;
+    try {
+      safePath = validateWikiWritePath(rawPath);
+    } catch {
+      return null;
+    }
+    const rawMode =
+      typeof obj.mode === "string"
+        ? obj.mode.trim().toLowerCase()
+        : typeof obj.wiki_mode === "string"
+          ? obj.wiki_mode.trim().toLowerCase()
+          : "append";
+    const mode: WikiUpdateMode = rawMode === "replace" ? "replace" : "append";
+    return {
+      id: generateActionId(index),
+      type: "wiki_update",
+      reason,
+      status: "pending",
+      wiki_path: safePath,
+      wiki_mode: mode,
+      wiki_content: content,
+      wiki_commit_message: asOptionalString(
+        obj.commit_message ?? obj.wiki_commit_message,
+        240
+      ),
+    };
+  }
+
+  if (type === "wiki_delete") {
+    const rawPath = asOptionalString(obj.path ?? obj.wiki_path, 300);
+    if (!rawPath) return null;
+    let safePath: string;
+    try {
+      safePath = validateWikiDeletePath(rawPath);
+    } catch {
+      return null;
+    }
+    return {
+      id: generateActionId(index),
+      type: "wiki_delete",
+      reason,
+      status: "pending",
+      wiki_path: safePath,
+      wiki_commit_message: asOptionalString(
+        obj.commit_message ?? obj.wiki_commit_message,
+        240
+      ),
+    };
+  }
+
+  if (type === "mission_upsert") {
+    const cadence = asMissionCadence(obj.cadence ?? obj.mission_cadence);
+    if (!cadence) return null;
+    const rawMode =
+      typeof obj.mode === "string"
+        ? obj.mode.trim().toLowerCase()
+        : typeof obj.mission_mode === "string"
+          ? obj.mission_mode.trim().toLowerCase()
+          : "add";
+    const mode: "add" | "replace" = rawMode === "replace" ? "replace" : "add";
+    const rawMissions = Array.isArray(obj.missions) ? obj.missions : [];
+    const missions: UserMissionItemInput[] = [];
+    for (const item of rawMissions) {
+      if (missions.length >= MAX_MISSIONS_PER_ACTION) break;
+      if (!item || typeof item !== "object") continue;
+      const mObj = item as Record<string, unknown>;
+      const title = asOptionalString(mObj.title, 1000);
+      if (!title) continue;
+      const itemReason = asOptionalString(mObj.reason, 1000) ?? reason;
+      const dueDate = asIsoDate(mObj.due_date);
+      missions.push({
+        title,
+        reason: itemReason,
+        ...(dueDate ? { due_date: dueDate } : {}),
+      });
+    }
+    if (missions.length === 0) return null;
+    return {
+      id: generateActionId(index),
+      type: "mission_upsert",
+      reason,
+      status: "pending",
+      mission_cadence: cadence,
+      mission_mode: mode,
+      mission_period: asOptionalString(obj.period ?? obj.mission_period, 32),
+      missions,
+    };
+  }
+
+  if (type === "mission_swap") {
+    const cadence = asMissionCadence(obj.cadence ?? obj.mission_cadence);
+    const replaceNodeId = asOptionalInt(obj.replace_node_id ?? obj.node_id);
+    const title = asOptionalString(obj.title, 1000);
+    if (!cadence || replaceNodeId === null || !title) return null;
+    return {
+      id: generateActionId(index),
+      type: "mission_swap",
+      reason,
+      status: "pending",
+      mission_cadence: cadence,
+      mission_period: asOptionalString(obj.period ?? obj.mission_period, 32),
+      replace_node_id: replaceNodeId,
+      title,
+      due_date: asIsoDate(obj.due_date),
+    };
+  }
+
+  if (type === "journal_append") {
+    const text = asOptionalString(
+      obj.text ?? obj.journal_text ?? obj.content,
+      20_000
+    );
+    if (!text) return null;
+    return {
+      id: generateActionId(index),
+      type: "journal_append",
+      reason,
+      status: "pending",
+      journal_date: asIsoDate(obj.date ?? obj.journal_date),
+      journal_text: text,
+    };
+  }
+
+  if (type === "workflow_dispatch") {
+    const rawWorkflow = asOptionalString(obj.workflow, 120);
+    const rawInput = asOptionalString(
+      obj.input_value ?? obj.mode ?? obj.routine,
+      80
+    );
+    if (!rawWorkflow || !rawInput) return null;
+    let validated: ReturnType<typeof validateWikiWorkflowDispatch>;
+    try {
+      validated = validateWikiWorkflowDispatch(rawWorkflow, rawInput);
+    } catch {
+      return null;
+    }
+    return {
+      id: generateActionId(index),
+      type: "workflow_dispatch",
+      reason,
+      status: "pending",
+      workflow: validated.workflow,
+      input_value: validated.inputValue,
+      label: asOptionalString(obj.label, 120),
+    };
+  }
+
+  // wiki_batch
+  const rawOps = Array.isArray(obj.operations)
+    ? obj.operations
+    : Array.isArray(obj.wiki_operations)
+      ? obj.wiki_operations
+      : null;
+  if (!rawOps || rawOps.length === 0) return null;
+
+  const ops: WikiBatchOperation[] = [];
+  const seenLower = new Set<string>();
+  let deleteCount = 0;
+
+  for (let i = 0; i < rawOps.length && ops.length < MAX_WIKI_BATCH_OPS; i++) {
+    const item = rawOps[i];
+    if (!item || typeof item !== "object") continue;
+    const opObj = item as Record<string, unknown>;
+    const opTypeRaw = typeof opObj.type === "string" ? opObj.type.trim().toLowerCase() : "";
+    const opType =
+      opTypeRaw === "create" || opTypeRaw === "wiki_create"
+        ? "create"
+        : opTypeRaw === "update" || opTypeRaw === "wiki_update"
+          ? "update"
+          : opTypeRaw === "delete" || opTypeRaw === "wiki_delete"
+            ? "delete"
+            : null;
+    if (!opType) continue;
+
+    const rawOpPath = asOptionalString(opObj.path ?? opObj.wiki_path, 300);
+    if (!rawOpPath) continue;
+
+    let safePath: string;
+    try {
+      safePath =
+        opType === "delete"
+          ? validateWikiDeletePath(rawOpPath)
+          : validateWikiWritePath(rawOpPath);
+    } catch {
+      continue;
+    }
+
+    const lower = safePath.toLowerCase();
+    if (seenLower.has(lower)) continue;
+
+    if (opType === "delete") {
+      if (deleteCount >= MAX_WIKI_BATCH_DELETES) continue;
+      deleteCount += 1;
+      seenLower.add(lower);
+      ops.push({
+        id: generateActionId(index * 100 + i),
+        type: "delete",
+        path: safePath,
+        included: true,
+      });
+      continue;
+    }
+
+    const content = asOptionalString(opObj.content ?? opObj.wiki_content, 100_000);
+    if (!content) continue;
+    seenLower.add(lower);
+    if (opType === "create") {
+      ops.push({
+        id: generateActionId(index * 100 + i),
+        type: "create",
+        path: safePath,
+        content,
+        included: true,
+      });
+    } else {
+      const rawMode =
+        typeof opObj.mode === "string" ? opObj.mode.trim().toLowerCase() : "append";
+      ops.push({
+        id: generateActionId(index * 100 + i),
+        type: "update",
+        path: safePath,
+        mode: rawMode === "replace" ? "replace" : "append",
+        content,
+        included: true,
+      });
+    }
+  }
+
+  if (ops.length === 0) return null;
 
   return {
     id: generateActionId(index),
-    type: "rulebook_append",
+    type: "wiki_batch",
     reason,
     status: "pending",
-    rule_section: asOptionalString(obj.rule_section ?? obj.section, 120),
-    rule_lines: ruleLines,
+    wiki_batch_summary:
+      asOptionalString(obj.summary ?? obj.wiki_batch_summary, 300) ??
+      `Update ${ops.length} Library ${ops.length === 1 ? "page" : "pages"}`,
+    wiki_commit_message: asOptionalString(
+      obj.commit_message ?? obj.wiki_commit_message,
+      240
+    ),
+    wiki_operations: ops,
   };
 }
 
+function isStandaloneWikiAction(action: ChatProposedAction): boolean {
+  return (
+    action.type === "wiki_create" ||
+    action.type === "wiki_update" ||
+    action.type === "wiki_delete"
+  );
+}
+
+/**
+ * Normalizes action items and automatically groups 2+ standalone wiki write actions
+ * (`wiki_create` / `wiki_update` / `wiki_delete`) in the same reply into a single
+ * atomic `wiki_batch` plan card (respecting max 12 ops, max 3 deletes, unique paths).
+ */
 function sanitizeActionList(rawList: unknown): ChatProposedAction[] {
   if (!Array.isArray(rawList)) return [];
   const actions: ChatProposedAction[] = [];
@@ -703,20 +1027,165 @@ function sanitizeActionList(rawList: unknown): ChatProposedAction[] {
       actions.push(normalized);
     }
   }
-  return actions;
+
+  const standaloneWiki = actions.filter(isStandaloneWikiAction);
+  if (standaloneWiki.length < 2) {
+    return actions;
+  }
+
+  const ops: WikiBatchOperation[] = [];
+  const seenLower = new Set<string>();
+  let deleteCount = 0;
+  const reasons: string[] = [];
+
+  for (let i = 0; i < standaloneWiki.length && ops.length < MAX_WIKI_BATCH_OPS; i++) {
+    const act = standaloneWiki[i];
+    const path = act.wiki_path;
+    if (!path) continue;
+    const lower = path.toLowerCase();
+    if (seenLower.has(lower)) continue;
+
+    if (act.type === "wiki_delete") {
+      if (deleteCount >= MAX_WIKI_BATCH_DELETES) continue;
+      deleteCount += 1;
+      seenLower.add(lower);
+      ops.push({
+        id: act.id,
+        type: "delete",
+        path,
+        included: true,
+      });
+    } else if (act.type === "wiki_create" && act.wiki_content) {
+      seenLower.add(lower);
+      ops.push({
+        id: act.id,
+        type: "create",
+        path,
+        content: act.wiki_content,
+        included: true,
+      });
+    } else if (act.type === "wiki_update" && act.wiki_content) {
+      seenLower.add(lower);
+      ops.push({
+        id: act.id,
+        type: "update",
+        path,
+        mode: act.wiki_mode === "replace" ? "replace" : "append",
+        content: act.wiki_content,
+        included: true,
+      });
+    }
+
+    if (
+      act.reason &&
+      act.reason !== "Proposed by Librarian Chat" &&
+      !reasons.includes(act.reason)
+    ) {
+      reasons.push(act.reason);
+    }
+  }
+
+  if (ops.length < 2) {
+    return actions;
+  }
+
+  const firstWikiIdx = actions.findIndex(isStandaloneWikiAction);
+  const grouped: ChatProposedAction = {
+    id: generateActionId(firstWikiIdx),
+    type: "wiki_batch",
+    reason: reasons.slice(0, 2).join(" · ") || "Grouped Library vault updates",
+    status: "pending",
+    wiki_batch_summary: `Update ${ops.length} Library pages in 1 atomic commit`,
+    wiki_commit_message:
+      standaloneWiki[0].wiki_commit_message ||
+      `Librarian vault update (${ops.length} files)`,
+    wiki_operations: ops,
+  };
+
+  const result: ChatProposedAction[] = [];
+  let inserted = false;
+  for (const act of actions) {
+    if (isStandaloneWikiAction(act)) {
+      if (!inserted) {
+        result.push(grouped);
+        inserted = true;
+      }
+      continue;
+    }
+    result.push(act);
+  }
+  return result;
+}
+
+function validateOnDemandReadPath(rawPath: unknown): string | null {
+  if (typeof rawPath !== "string") return null;
+  const trimmed = rawPath.trim();
+  if (!trimmed || /[\0-\x1f\x7f\\]/.test(trimmed)) return null;
+  if (trimmed.startsWith("/") || trimmed.endsWith("/")) return null;
+  const segments = trimmed.split("/");
+  if (segments.length < 2 || segments[0].toLowerCase() !== "wiki") return null;
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === ".." || seg.startsWith(".")) return null;
+  }
+  const normalized = ["wiki", ...segments.slice(1)].join("/");
+  const lower = normalized.toLowerCase();
+  if (lower.startsWith("wiki/skills/")) return null;
+  if (!lower.endsWith(".md")) return null;
+  return normalized;
+}
+
+function sanitizeReadRequestList(rawList: unknown): string[] {
+  if (!Array.isArray(rawList)) return [];
+  const valid: string[] = [];
+  const seen = new Set<string>();
+  for (const item of rawList) {
+    const safe = validateOnDemandReadPath(item);
+    if (!safe) continue;
+    const lower = safe.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    valid.push(safe);
+    if (valid.length >= MAX_READ_REQUEST_PATHS) break;
+  }
+  return valid;
 }
 
 /**
- * Parses Librarian LLM output into `{ reply, actions }`:
+ * Parses Librarian LLM output into `{ reply, actions, readRequests }`:
+ * 0. Extracts any fenced ```endeavor-read``` block (`{ "paths": ["wiki/..."] }`).
  * 1. Accepts whole-response JSON (`{ "reply": "...", "actions": [...] }`), bare or fenced.
  * 2. Accepts natural Markdown prose paired with a fenced ```endeavor-actions``` or
  *    ```json``` block containing `{ "actions": [...] }` (or an action array).
- * 3. Gracefully falls back to plain Markdown `{ reply, actions: [] }` on free-form replies.
+ * 3. Gracefully falls back to plain Markdown `{ reply, actions: [], readRequests }` on free-form replies.
  */
 export function parseLibrarianResponse(rawText: string): ParsedLibrarianResponse {
-  const trimmed = rawText.trim();
+  const initialTrimmed = rawText.trim();
+  if (!initialTrimmed) {
+    return { reply: "", actions: [], readRequests: [] };
+  }
+
+  // 0. Extract fenced ```endeavor-read ... ``` block(s) for bounded 2-step vault reading
+  const endeavorReadRe = /```endeavor-read[ \t]*\r?\n([\s\S]*?)```/gi;
+  const extractedReads: string[] = [];
+  const withoutRead = initialTrimmed
+    .replace(endeavorReadRe, (_match, inner: string) => {
+      const parsed = tryParseJsonLoose(inner);
+      if (Array.isArray(parsed)) {
+        extractedReads.push(...sanitizeReadRequestList(parsed));
+      } else if (parsed && typeof parsed === "object") {
+        const obj = parsed as Record<string, unknown>;
+        if (Array.isArray(obj.paths)) {
+          extractedReads.push(...sanitizeReadRequestList(obj.paths));
+        }
+      }
+      return "";
+    })
+    .trim();
+  const readRequests = sanitizeReadRequestList(extractedReads);
+
+  const trimmed = withoutRead;
   if (!trimmed) {
-    return { reply: "", actions: [] };
+    return { reply: "", actions: [], readRequests };
   }
 
   // 1. Check for dedicated ```endeavor-actions ... ``` fenced block(s)
@@ -748,6 +1217,7 @@ export function parseLibrarianResponse(rawText: string): ParsedLibrarianResponse
           ? "I prepared the following action(s) for you."
           : ""),
       actions: extractedActions.slice(0, MAX_PROPOSED_ACTIONS),
+      readRequests,
     };
   }
 
@@ -770,6 +1240,7 @@ export function parseLibrarianResponse(rawText: string): ParsedLibrarianResponse
         return {
           reply: obj.reply.trim(),
           actions: sanitizeActionList(obj.actions),
+          readRequests,
         };
       }
     }
@@ -794,6 +1265,7 @@ export function parseLibrarianResponse(rawText: string): ParsedLibrarianResponse
                 ? obj.reply.trim()
                 : "I prepared the following action(s) for you."),
             actions,
+            readRequests,
           };
         }
       }
@@ -801,7 +1273,7 @@ export function parseLibrarianResponse(rawText: string): ParsedLibrarianResponse
   }
 
   // 4. Plain Markdown fallback
-  return { reply: trimmed, actions: [] };
+  return { reply: trimmed, actions: [], readRequests };
 }
 
 function isAbortError(err: unknown): boolean {

@@ -123,6 +123,12 @@ def update_chat_preferences(
 
     current_prefs = resolve_chat_prefs(current_user.chat_prefs).model_dump()
     updates = payload.model_dump(exclude_unset=True, exclude_none=True)
+    if "autonomy_mode" in updates:
+        updates["auto_apply_safe"] = updates["autonomy_mode"] != "review"
+    elif "auto_apply_safe" in updates:
+        updates["autonomy_mode"] = (
+            "safe_auto" if updates["auto_apply_safe"] else "review"
+        )
     merged = ChatPreferences.model_validate({**current_prefs, **updates})
     current_user.chat_prefs = merged.model_dump_json()
 

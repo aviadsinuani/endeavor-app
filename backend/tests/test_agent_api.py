@@ -913,3 +913,225 @@ def test_proposal_transient_calendar_revert_atomic_lock_and_soft_revoke(test_env
         prop_row = session.get(AgentActionProposal, proposal_id)
         assert key_row is not None and key_row.is_revoked is True
         assert prop_row is not None and prop_row.agent_key_id == key_id
+
+
+def test_user_manage_missions_add_swap_replace_isolation_and_shabbat_period(test_env):
+    from datetime import datetime, timezone
+    from app.services.agent_service import resolve_default_mission_period
+
+    make_client, _engine = test_env
+    alice = make_client()
+    bob = make_client()
+    _register(alice, "missions-alice@example.com")
+    _register(bob, "missions-bob@example.com")
+
+    # 1. Verify Shabbat-anchored Saturday week & timezone period resolution
+    assert (
+        resolve_default_mission_period(
+            "daily",
+            "Asia/Jerusalem",
+            now_utc=datetime(2026, 12, 30, 22, 30, tzinfo=timezone.utc),
+        )
+        == "2026-12-31"
+    )
+    assert (
+        resolve_default_mission_period(
+            "weekly",
+            "UTC",
+            now_utc=datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc),  # Wednesday
+        )
+        == "shabbat-2026-12-26"
+    )
+    assert (
+        resolve_default_mission_period(
+            "weekly",
+            "UTC",
+            now_utc=datetime(2026, 12, 26, 9, 0, tzinfo=timezone.utc),  # Saturday
+        )
+        == "shabbat-2026-12-26"
+    )
+    assert (
+        resolve_default_mission_period(
+            "weekly",
+            "UTC",
+            now_utc=datetime(2026, 12, 25, 18, 0, tzinfo=timezone.utc),  # Friday
+        )
+        == "shabbat-2026-12-19"
+    )
+    assert (
+        resolve_default_mission_period(
+            "monthly",
+            "UTC",
+            now_utc=datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc),
+        )
+        == "2026-12"
+    )
+
+    # 2. mode="add" creates cadence root, auto-resolves period, and appends without deleting
+    add_res = alice.post(
+        "/api/todos/missions",
+        json={
+            "cadence": "daily",
+            "mode": "add",
+            "missions": [
+                {"title": "Morning stretch", "reason": "Energy"},
+                {"title": "Review inbox", "reason": "Clarity", "due_date": "2026-12-31"},
+            ],
+        },
+    )
+    assert add_res.status_code == 200
+    assert add_res.headers.get("cache-control") == "no-store"
+    daily = add_res.json()["daily"]
+    assert daily["total_tasks"] == 2
+    assert daily["mission_period"] is not None
+    assert [t["title"] for t in daily["tasks"]] == ["Morning stretch", "Review inbox"]
+
+    # Root /api/todos must still hide system mission roots
+    assert alice.get("/api/todos").json()["items"] == []
+
+    # Second add appends to existing list
+    add_more = alice.post(
+        "/api/todos/missions",
+        json={
+            "cadence": "daily",
+            "mode": "add",
+            "missions": [{"title": "Evening walk", "reason": "Wind down"}],
+        },
+    )
+    assert add_more.status_code == 200
+    daily_tasks = add_more.json()["daily"]["tasks"]
+    assert [t["title"] for t in daily_tasks] == [
+        "Morning stretch",
+        "Review inbox",
+        "Evening walk",
+    ]
+    second_id = daily_tasks[1]["id"]
+    second_pos = daily_tasks[1]["position"]
+
+    # Complete the second mission, then swap it -> resets is_completed/completed_at & preserves position
+    assert alice.patch(f"/api/todos/{second_id}", json={"is_completed": True}).status_code == 200
+    swap_res = alice.post(
+        "/api/todos/missions",
+        json={
+            "cadence": "daily",
+            "mode": "swap",
+            "replace_node_id": second_id,
+            "missions": [{"title": "Deep work block", "reason": "Higher leverage"}],
+        },
+    )
+    assert swap_res.status_code == 200
+    swapped_tasks = swap_res.json()["daily"]["tasks"]
+    swapped_item = next(t for t in swapped_tasks if t["id"] == second_id)
+    assert swapped_item["title"] == "Deep work block"
+    assert swapped_item["agent_reason"] == "Higher leverage"
+    assert swapped_item["position"] == second_pos
+    assert swapped_item["is_completed"] is False
+    assert swapped_item["completed_at"] is None
+
+    # 3. Swap validation & tenant isolation
+    # Regular non-mission task rejected with 400
+    reg_list = alice.post("/api/todos", json={"title": "Work", "is_list": True}).json()
+    reg_task = alice.post(
+        "/api/todos", json={"parent_id": reg_list["id"], "title": "Normal task"}
+    ).json()
+    assert (
+        alice.post(
+            "/api/todos/missions",
+            json={
+                "cadence": "daily",
+                "mode": "swap",
+                "replace_node_id": reg_task["id"],
+                "missions": [{"title": "Hijack", "reason": "Nope"}],
+            },
+        ).status_code
+        == 400
+    )
+
+    # Wrong cadence rejected with 400 (after creating weekly root)
+    weekly_add = alice.post(
+        "/api/todos/missions",
+        json={
+            "cadence": "weekly",
+            "mode": "add",
+            "missions": [{"title": "Plan Shabbat", "reason": "Routine"}],
+        },
+    )
+    assert weekly_add.status_code == 200
+    assert (weekly_add.json()["weekly"]["mission_period"] or "").startswith("shabbat-")
+    assert (
+        alice.post(
+            "/api/todos/missions",
+            json={
+                "cadence": "weekly",
+                "mode": "swap",
+                "replace_node_id": second_id,
+                "missions": [{"title": "Wrong cadence", "reason": "Nope"}],
+            },
+        ).status_code
+        == 400
+    )
+
+    # Cross-user swap rejected with 404
+    bob.post(
+        "/api/todos/missions",
+        json={
+            "cadence": "daily",
+            "mode": "add",
+            "missions": [{"title": "Bob mission", "reason": "Bob"}],
+        },
+    )
+    assert (
+        bob.post(
+            "/api/todos/missions",
+            json={
+                "cadence": "daily",
+                "mode": "swap",
+                "replace_node_id": second_id,
+                "missions": [{"title": "Cross tenant", "reason": "Nope"}],
+            },
+        ).status_code
+        == 404
+    )
+
+    # Missing replace_node_id or >1 mission on swap rejected with 422
+    assert (
+        alice.post(
+            "/api/todos/missions",
+            json={
+                "cadence": "daily",
+                "mode": "swap",
+                "missions": [{"title": "Missing ID", "reason": "Err"}],
+            },
+        ).status_code
+        == 422
+    )
+    assert (
+        alice.post(
+            "/api/todos/missions",
+            json={
+                "cadence": "daily",
+                "mode": "swap",
+                "replace_node_id": second_id,
+                "missions": [
+                    {"title": "One", "reason": "r1"},
+                    {"title": "Two", "reason": "r2"},
+                ],
+            },
+        ).status_code
+        == 422
+    )
+
+    # 4. mode="replace" atomically replaces all items in that cadence
+    replace_res = alice.post(
+        "/api/todos/missions",
+        json={
+            "cadence": "daily",
+            "mode": "replace",
+            "period": "2027-01-01",
+            "missions": [{"title": "Fresh start", "reason": "New year"}],
+        },
+    )
+    assert replace_res.status_code == 200
+    replaced_daily = replace_res.json()["daily"]
+    assert replaced_daily["mission_period"] == "2027-01-01"
+    assert [t["title"] for t in replaced_daily["tasks"]] == ["Fresh start"]

@@ -1,14 +1,7 @@
-import { Suspense } from "react";
 import { MessageSquare } from "lucide-react";
-import { createRetryableLazy } from "../../lib/lazyRetry";
 import type { ChatTheme } from "../../types";
-import { ChunkErrorBoundary } from "../ui/ChunkErrorBoundary";
-import type { MessengerArtProps } from "./messengerArt";
+import { LazyMessengerArt } from "./LazyMessengerArt";
 import { getMessengerStyle } from "./messengerCatalog";
-
-const lazyMessengerArt = createRetryableLazy<MessengerArtProps>(
-  () => import("./messengerArt")
-);
 
 interface LibrarianFabProps {
   theme: ChatTheme;
@@ -24,7 +17,6 @@ export function LibrarianFab({
   onOpen,
 }: LibrarianFabProps) {
   const styleMeta = getMessengerStyle(theme);
-  const MessengerArt = styleMeta.isThemed ? lazyMessengerArt.get() : null;
 
   return (
     <button
@@ -45,16 +37,12 @@ export function LibrarianFab({
       }`}
     >
       <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center">
-        {MessengerArt ? (
-          <ChunkErrorBoundary
-            resetKey={`fab-${theme}`}
+        {styleMeta.isThemed ? (
+          <LazyMessengerArt
+            theme={theme}
+            variant="fab"
             fallback={<MessageSquare className="h-5 w-5" />}
-            onError={() => lazyMessengerArt.reset()}
-          >
-            <Suspense fallback={<MessageSquare className="h-5 w-5" />}>
-              <MessengerArt theme={theme} variant="fab" />
-            </Suspense>
-          </ChunkErrorBoundary>
+          />
         ) : (
           <MessageSquare className="h-5 w-5" />
         )}

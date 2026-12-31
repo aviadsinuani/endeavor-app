@@ -75,7 +75,9 @@ Open the **Actions** tab in `endeavor-wiki` -> **Nightly AI Wiki Librarian** -> 
 
 1. On GitHub, open **Settings -> Developer settings -> Personal access tokens -> Fine-grained tokens -> Generate new token**.
 2. Set **Repository access** to **Only select repositories** -> pick **`endeavor-wiki`** *(keep it separate from `endeavor-journal`!)*.
-3. Under **Repository permissions**, grant **Contents: Read and write** (recommended so **Direct Librarian Chat** can also commit updates to your shared `wiki/INSTRUCTIONS.md` rulebook and save chat notes to `wiki/chats/*.md` directly from your browser; **Read-only** works if you only plan to browse, with chat rules falling back gracefully to your synced account preferences).
+3. Under **Repository permissions**, grant:
+   - **Contents: Read and write** *(recommended)* — lets **Direct Librarian Chat** read, create, update, delete, and atomically batch-commit wiki pages, update your shared `wiki/INSTRUCTIONS.md` rulebook, sync `wiki/missions/*.md`, and save chat notes to `wiki/chats/*.md` directly from your browser (**Read-only** works if you only plan to browse, with chat rules falling back gracefully to your synced account preferences).
+   - **Actions: Read and write** *(optional — recommended for on-demand Chat routines)* — lets you trigger allowlisted workflows (`nightly-wiki.yml` and `librarian-routines.yml`) and track live run status directly from inside **Direct Librarian Chat** without leaving Endeavor.
 4. In Endeavor, open **Account -> Integrations -> Wiki Vault (GitHub)** and enter your token, repository name (`endeavor-wiki`), and branch (`main`).
 5. Your token is Fernet-encrypted at rest on the backend and held strictly in browser RAM while reading or updating your vault.
 

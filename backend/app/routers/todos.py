@@ -1,13 +1,14 @@
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy import delete
 from sqlmodel import Session, select
 
 from ..auth import get_current_user, require_user_id
 from ..database import get_session
 from ..models import TodoNode, User
+from ..rate_limit import limiter
 from ..schemas import (
     MissionsResponse,
     TodoActivityItem,
@@ -17,8 +18,9 @@ from ..schemas import (
     TodoNodeUpdate,
     TodoReorderRequest,
     TodoViewResponse,
+    UserMissionsManageRequest,
 )
-from ..services.agent_service import build_missions_response
+from ..services.agent_service import build_missions_response, manage_user_missions
 from ..services.todo_service import (
     build_breadcrumbs,
     build_list_path,
@@ -87,6 +89,21 @@ def get_missions(
     user_id = require_user_id(current_user)
     all_nodes = load_user_nodes(session, user_id)
     return build_missions_response(all_nodes)
+
+
+@router.post("/missions", response_model=MissionsResponse)
+@limiter.limit("30/minute")
+def manage_missions(
+    payload: UserMissionsManageRequest,
+    request: Request,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> MissionsResponse:
+    """Add, swap, or replace Daily/Weekly/Monthly routine missions for the signed-in user."""
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    return manage_user_missions(session, current_user, payload)
 
 
 @router.get("/activity", response_model=TodoActivityResponse)
