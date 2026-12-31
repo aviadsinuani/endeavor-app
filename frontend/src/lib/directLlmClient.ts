@@ -1,5 +1,6 @@
 import { ApiError, chatApi } from "../api";
 import type {
+  ChatMessage,
   ChatProposedAction,
   ChatProposedActionType,
   ChatProviderEntryToken,
@@ -103,10 +104,55 @@ export interface LlmChatTurn {
   content: string;
 }
 
+function summarizeActionForHistory(action: ChatProposedAction): string {
+  const target =
+    action.type === "workflow_dispatch" && action.workflow
+      ? ` (${action.workflow}/${action.input_value ?? ""})`
+      : action.wiki_path
+        ? ` (${action.wiki_path})`
+        : action.title
+          ? ` (${action.title.slice(0, 60)})`
+          : action.summary
+            ? ` (${action.summary.slice(0, 60)})`
+            : "";
+  const statusDetail =
+    action.status === "failed" && action.error
+      ? `failed: ${action.error.slice(0, 120)}`
+      : action.status === "pending"
+        ? "pending approval"
+        : action.status;
+  return `${action.type}${target}: ${statusDetail}`;
+}
+
+/**
+ * Formats stored thread messages into LLM conversation turns with ground-truth
+ * `[Action status: ...]` annotations on assistant replies so the model never
+ * hallucinates that an unexecuted or dropped action already ran.
+ */
+export function formatChatHistoryForLlm(
+  messages: Pick<ChatMessage, "role" | "content" | "actions">[]
+): LlmChatTurn[] {
+  return messages.map((msg) => {
+    if (msg.role !== "assistant") {
+      return { role: "user", content: msg.content };
+    }
+    const actions = msg.actions ?? [];
+    const statusLine =
+      actions.length > 0
+        ? `[Action status: ${actions.map(summarizeActionForHistory).join("; ")}]`
+        : "[Action status: none — no actions were proposed or executed on this turn]";
+    return {
+      role: "assistant",
+      content: `${msg.content.trimEnd()}\n\n${statusLine}`,
+    };
+  });
+}
+
 export interface ParsedLibrarianResponse {
   reply: string;
   actions: ChatProposedAction[];
   readRequests: string[];
+  droppedActionBlock?: boolean;
 }
 
 export interface LibrarianLlmResult extends ParsedLibrarianResponse {
@@ -920,15 +966,50 @@ function normalizeProposedAction(
   }
 
   if (type === "workflow_dispatch") {
-    const rawWorkflow = asOptionalString(obj.workflow, 120);
-    const rawInput = asOptionalString(
-      obj.input_value ?? obj.mode ?? obj.routine,
+    const rawWorkflowField = asOptionalString(
+      obj.workflow ?? obj.workflow_file ?? obj.workflow_id,
+      120
+    );
+    const inputsObj =
+      obj.inputs && typeof obj.inputs === "object" && !Array.isArray(obj.inputs)
+        ? (obj.inputs as Record<string, unknown>)
+        : null;
+    const rawInputField = asOptionalString(
+      obj.input_value ??
+        obj.mode ??
+        obj.routine ??
+        obj.input ??
+        inputsObj?.mode ??
+        inputsObj?.routine ??
+        inputsObj?.input_value,
       80
     );
-    if (!rawWorkflow || !rawInput) return null;
+    if (!rawWorkflowField || !rawInputField) return null;
+
+    const cleanWorkflowBase = rawWorkflowField
+      .trim()
+      .replace(/^\.github\/workflows\//i, "");
+    const normalizedWorkflow =
+      /^nightly-wiki(?:\.ya?ml)?$/i.test(cleanWorkflowBase)
+        ? "nightly-wiki.yml"
+        : /^librarian-routines(?:\.ya?ml)?$/i.test(cleanWorkflowBase)
+          ? "librarian-routines.yml"
+          : cleanWorkflowBase;
+
+    const normalizedInput =
+      normalizedWorkflow === "nightly-wiki.yml" &&
+      (/^(?:ingest[\s_+,|&-]+(?:and[\s_+-]+)?enrich|enrich[\s_+,|&-]+(?:and[\s_+-]+)?ingest)$/i.test(
+        rawInputField.trim()
+      ))
+        ? "ingest"
+        : rawInputField;
+
     let validated: ReturnType<typeof validateWikiWorkflowDispatch>;
     try {
-      validated = validateWikiWorkflowDispatch(rawWorkflow, rawInput);
+      validated = validateWikiWorkflowDispatch(
+        normalizedWorkflow,
+        normalizedInput
+      );
     } catch {
       return null;
     }
@@ -1226,36 +1307,124 @@ export function parseLibrarianResponse(rawText: string): ParsedLibrarianResponse
   }
 
   // 1. Check for dedicated ```endeavor-actions ... ``` fenced block(s)
+  const isKnownActionTypeObj = (item: unknown): boolean =>
+    Boolean(item) &&
+    typeof item === "object" &&
+    !Array.isArray(item) &&
+    typeof (item as Record<string, unknown>).type === "string" &&
+    VALID_ACTION_TYPES.has(
+      ((item as Record<string, unknown>).type as string).trim() as ChatProposedActionType
+    );
+
+  const inspectParsedActionBlock = (
+    parsed: unknown,
+    strictActionTypeForBareObjects: boolean
+  ): {
+    actions: ChatProposedAction[];
+    rawActionCount: number;
+    recognizedContainer: boolean;
+  } => {
+    if (Array.isArray(parsed)) {
+      if (
+        strictActionTypeForBareObjects &&
+        !parsed.some((item) => isKnownActionTypeObj(item))
+      ) {
+        return { actions: [], rawActionCount: 0, recognizedContainer: false };
+      }
+      return {
+        actions: sanitizeActionList(parsed),
+        rawActionCount: parsed.length,
+        recognizedContainer: true,
+      };
+    }
+    if (parsed && typeof parsed === "object") {
+      const obj = parsed as Record<string, unknown>;
+      if (Array.isArray(obj.actions)) {
+        return {
+          actions: sanitizeActionList(obj.actions),
+          rawActionCount: obj.actions.length,
+          recognizedContainer: true,
+        };
+      }
+      if (
+        typeof obj.type === "string" &&
+        (!strictActionTypeForBareObjects || isKnownActionTypeObj(obj))
+      ) {
+        return {
+          actions: sanitizeActionList([obj]),
+          rawActionCount: 1,
+          recognizedContainer: true,
+        };
+      }
+    }
+    return { actions: [], rawActionCount: 0, recognizedContainer: false };
+  };
+
   const endeavorFenceRe = /```endeavor-actions[ \t]*\r?\n([\s\S]*?)```/gi;
   const extractedActions: ChatProposedAction[] = [];
   let foundDedicatedFence = false;
-  const withoutDedicated = trimmed.replace(endeavorFenceRe, (_match, inner: string) => {
-    foundDedicatedFence = true;
-    const parsed = tryParseJsonLoose(inner);
-    if (Array.isArray(parsed)) {
-      extractedActions.push(...sanitizeActionList(parsed));
-    } else if (parsed && typeof parsed === "object") {
-      const obj = parsed as Record<string, unknown>;
-      if (Array.isArray(obj.actions)) {
-        extractedActions.push(...sanitizeActionList(obj.actions));
-      } else if (typeof obj.type === "string") {
-        extractedActions.push(...sanitizeActionList([obj]));
+  let dedicatedParseFailed = false;
+  let dedicatedRawActionCount = 0;
+  let withoutDedicated = trimmed.replace(
+    endeavorFenceRe,
+    (_match, inner: string) => {
+      foundDedicatedFence = true;
+      const parsed = tryParseJsonLoose(inner);
+      if (parsed === null) {
+        dedicatedParseFailed = true;
+        return "";
       }
+      const inspected = inspectParsedActionBlock(parsed, false);
+      if (!inspected.recognizedContainer) {
+        dedicatedParseFailed = true;
+      }
+      dedicatedRawActionCount += inspected.rawActionCount;
+      extractedActions.push(...inspected.actions);
+      return "";
     }
-    return "";
-  });
+  );
+
+  // Also handle an unclosed trailing ```endeavor-actions fence (common on lite models)
+  if (!foundDedicatedFence) {
+    const unclosedFenceMatch = withoutDedicated.match(
+      /```endeavor-actions[ \t]*\r?\n([\s\S]+)$/i
+    );
+    if (unclosedFenceMatch && unclosedFenceMatch.index !== undefined) {
+      foundDedicatedFence = true;
+      const parsed = tryParseJsonLoose(unclosedFenceMatch[1]);
+      if (parsed === null) {
+        dedicatedParseFailed = true;
+      } else {
+        const inspected = inspectParsedActionBlock(parsed, false);
+        if (!inspected.recognizedContainer) {
+          dedicatedParseFailed = true;
+        }
+        dedicatedRawActionCount += inspected.rawActionCount;
+        extractedActions.push(...inspected.actions);
+      }
+      withoutDedicated = withoutDedicated.slice(0, unclosedFenceMatch.index);
+    }
+  }
 
   if (foundDedicatedFence) {
     const cleanReply = withoutDedicated.trim();
-    return {
+    const cappedActions = extractedActions.slice(0, MAX_PROPOSED_ACTIONS);
+    const result: ParsedLibrarianResponse = {
       reply:
         cleanReply ||
-        (extractedActions.length > 0
+        (cappedActions.length > 0
           ? "I prepared the following action(s) for you."
           : ""),
-      actions: extractedActions.slice(0, MAX_PROPOSED_ACTIONS),
+      actions: cappedActions,
       readRequests,
     };
+    if (
+      cappedActions.length === 0 &&
+      (dedicatedParseFailed || dedicatedRawActionCount > 0)
+    ) {
+      result.droppedActionBlock = true;
+    }
+    return result;
   }
 
   // 2. Check whole-response JSON (bare `{ ... }` or wrapped in a single ```json ... ``` fence)
@@ -1274,37 +1443,53 @@ export function parseLibrarianResponse(rawText: string): ParsedLibrarianResponse
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       const obj = parsed as Record<string, unknown>;
       if (typeof obj.reply === "string") {
-        return {
+        const rawActionCount = Array.isArray(obj.actions)
+          ? obj.actions.length
+          : 0;
+        const actions = sanitizeActionList(obj.actions);
+        const result: ParsedLibrarianResponse = {
           reply: obj.reply.trim(),
-          actions: sanitizeActionList(obj.actions),
+          actions,
           readRequests,
         };
+        if (rawActionCount > 0 && actions.length === 0) {
+          result.droppedActionBlock = true;
+        }
+        return result;
       }
     }
   }
 
-  // 3. Check trailing ```json ... ``` fence containing `{ "actions": [...] }`
+  // 3. Check trailing ```json ... ``` fence containing `{ "actions": [...] }`, a single action, or an action array
   const trailingJsonMatch = trimmed.match(/```json[ \t]*\r?\n([\s\S]*?)```\s*$/i);
   if (trailingJsonMatch) {
     const parsed = tryParseJsonLoose(trailingJsonMatch[1]);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      const obj = parsed as Record<string, unknown>;
-      if (Array.isArray(obj.actions)) {
-        const actions = sanitizeActionList(obj.actions);
-        const replyWithoutFence = trimmed
-          .slice(0, trailingJsonMatch.index)
-          .trim();
-        if (replyWithoutFence || actions.length > 0) {
-          return {
-            reply:
-              replyWithoutFence ||
-              (typeof obj.reply === "string"
-                ? obj.reply.trim()
-                : "I prepared the following action(s) for you."),
-            actions,
-            readRequests,
-          };
+    const inspected = inspectParsedActionBlock(parsed, true);
+    if (inspected.recognizedContainer) {
+      const replyWithoutFence = trimmed
+        .slice(0, trailingJsonMatch.index)
+        .trim();
+      const obj =
+        parsed && typeof parsed === "object" && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>)
+          : null;
+      const cappedActions = inspected.actions.slice(0, MAX_PROPOSED_ACTIONS);
+      if (replyWithoutFence || cappedActions.length > 0 || inspected.rawActionCount > 0) {
+        const result: ParsedLibrarianResponse = {
+          reply:
+            replyWithoutFence ||
+            (typeof obj?.reply === "string"
+              ? obj.reply.trim()
+              : cappedActions.length > 0
+                ? "I prepared the following action(s) for you."
+                : ""),
+          actions: cappedActions,
+          readRequests,
+        };
+        if (inspected.rawActionCount > 0 && cappedActions.length === 0) {
+          result.droppedActionBlock = true;
         }
+        return result;
       }
     }
   }

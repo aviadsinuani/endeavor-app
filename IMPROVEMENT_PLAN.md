@@ -1717,5 +1717,19 @@ Goal: Strip remaining dead code, reduce bundle bloat, and replace hand-rolled ut
   - Add Vitest assertions in `chatEngine.test.ts` verifying `assembleLibrarianContext` emits the expected `=== RESPONSE LANGUAGE FOR THIS TURN ===` instruction for English-only, Hebrew-only, and mixed Hebrew+Latin queries (e.g., `"עדכן את Endeavor"`).
   - Run `npm.cmd --prefix frontend run test`, `npm.cmd --prefix frontend run build`, and `git diff --check`, then check off this item.
 
+### Stage 26F: Action Honesty & Parser Consistency Fixes
+- [x] **Keep `[Action status: ...]` annotations out of `rankWikiFilesForQuery` (`frontend/src/components/chat/LibrarianChatDrawer.tsx`):**
+  - Pass raw unannotated message turns (`activeThread.messages.map((m) => ({ role: m.role, content: m.content })).slice(-(MAX_HISTORY_TURNS - 1))`) into `assembleLibrarianContext({ recentMessages })` so synthetic `[Action status: ...]` boilerplate never biases wiki page ranking, while still sending `formatChatHistoryForLlm(...)` (`historyTurns`) to `sendLibrarianChatMessage`.
+- [x] **Make `droppedActionBlock` consistent across all action-extraction paths and avoid false positives on valid empty `{"actions": []}` (`frontend/src/lib/directLlmClient.ts`, `frontend/src/lib/__tests__/chatEngine.test.ts`):**
+  - In `parseLibrarianResponse`:
+    - Path 1 (```` ```endeavor-actions ````): set `droppedActionBlock: true` only when JSON parsing failed (`parsed === null`) OR at least one raw action item was present and rejected (`rawActionCount > 0 && cappedActions.length === 0`), so an explicitly valid empty `{"actions": []}` block does NOT trigger the invalid-action warning.
+    - Path 2 (whole-response JSON `{ "reply": "...", "actions": [...] }`) and Path 3 (trailing ```` ```json ```` block with `{ "actions": [...] }`, a single action, or an action array): when raw actions were present (`rawActionCount > 0`) and `sanitizeActionList` rejected all of them (`actions.length === 0`), set `droppedActionBlock: true` just like Path 1.
+  - Add Vitest coverage in `frontend/src/lib/__tests__/chatEngine.test.ts` for:
+    1. valid empty ```` ```endeavor-actions\n{"actions": []}\n``` ```` (`droppedActionBlock` is falsy),
+    2. malformed ```` ```endeavor-actions ```` JSON (`droppedActionBlock: true`), and
+    3. trailing ```` ```json ```` / whole-response JSON with all-invalid actions (`droppedActionBlock: true`).
+- [x] **Stage 26F Verification:**
+  - Run `npm.cmd --prefix frontend run test`, `npm.cmd --prefix frontend run build`, and `git diff --check` with zero errors, then check off Stage 26F in `IMPROVEMENT_PLAN.md`.
+
 ### Future Polish Backlog
 - [ ] **Iterative Journal Design Improvements:** Ongoing visual refinement of all 5 journal styles (material realism, mobile touch ergonomics, animation polish, contrast tuning, and potential future themes) as daily usage highlights improvements.

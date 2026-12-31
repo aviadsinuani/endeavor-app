@@ -43,6 +43,7 @@ import {
 } from "../../lib/chatDb";
 import {
   LlmChatNotConfiguredError,
+  formatChatHistoryForLlm,
   sendLibrarianChatMessage,
 } from "../../lib/directLlmClient";
 import {
@@ -636,11 +637,15 @@ export default function LibrarianChatDrawer({
         createdAt: nowIso,
       };
 
-      const historyTurns = [
-        ...activeThread.messages.map((m) => ({
+      const recentRawMessages = activeThread.messages
+        .map((m) => ({
           role: m.role,
           content: m.content,
-        })),
+        }))
+        .slice(-(MAX_HISTORY_TURNS - 1));
+
+      const historyTurns = [
+        ...formatChatHistoryForLlm(activeThread.messages),
         { role: "user" as const, content: prompt },
       ].slice(-MAX_HISTORY_TURNS);
 
@@ -668,7 +673,7 @@ export default function LibrarianChatDrawer({
           userId: user.id,
           userTimezone: user.timezone || "UTC",
           query: prompt,
-          recentMessages: historyTurns.slice(0, -1),
+          recentMessages: recentRawMessages,
           sources,
           fallbackInstructions: fallbackInstructionsRef.current,
           queryClient,
@@ -724,15 +729,20 @@ export default function LibrarianChatDrawer({
           }
         }
 
+        const droppedNotice =
+          result.droppedActionBlock && result.actions.length === 0
+            ? "\n\n*(Note: The model emitted an invalid action block that could not be executed — nothing was dispatched or modified. Please try again.)*"
+            : "";
+        const baseReply =
+          result.reply ||
+          (result.actions.length > 0
+            ? "Here are the actions I prepared for you:"
+            : "Done.");
         const botMsgId = generateMessageId();
         const botMsg: ChatMessage = {
           id: botMsgId,
           role: "assistant",
-          content:
-            result.reply ||
-            (result.actions.length > 0
-              ? "Here are the actions I prepared for you:"
-              : "Done."),
+          content: `${baseReply}${droppedNotice}`,
           createdAt: new Date().toISOString(),
           actions: result.actions,
           modelUsed: result.modelUsed,
