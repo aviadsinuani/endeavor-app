@@ -114,6 +114,7 @@ import {
   LlmProviderApiError,
   buildProviderRequest,
   clearLlmChatToken,
+  formatChatHistoryForLlm,
   getLlmChatToken,
   normalizeModelForProvider,
   parseLibrarianResponse,
@@ -4644,6 +4645,238 @@ describe("Stage 24B — Chat Privacy (#no-wiki), LLM Client, IndexedDB, Vault Wr
       expect(mixed.systemPrompt).not.toContain(
         "The user's latest message is in Hebrew."
       );
+    });
+
+    it("workflow_dispatch parser tolerates ingest+enrich aliases, nested inputs, extensionless names, and unclosed fences while flagging dropped blocks", () => {
+      const variants = parseLibrarianResponse(
+        [
+          "Dispatching your pipelines now.",
+          "```endeavor-actions",
+          JSON.stringify({
+            actions: [
+              {
+                type: "workflow_dispatch",
+                workflow: "nightly-wiki.yml",
+                input_value: "ingest_and_enrich",
+                label: "Ingest & Enrich",
+              },
+              {
+                type: "workflow_dispatch",
+                workflow: "nightly-wiki",
+                inputs: { mode: "ingest + enrich" },
+                label: "Ingest & Enrich (nested)",
+              },
+              {
+                type: "workflow_dispatch",
+                workflow_id: "librarian-routines",
+                inputs: { routine: "all-morning" },
+              },
+              {
+                type: "workflow_dispatch",
+                workflow: "nightly-wiki.yml",
+                input_value: "ingest_and_delete",
+              },
+            ],
+          }),
+          "```",
+        ].join("\n")
+      );
+
+      expect(variants.droppedActionBlock).toBeUndefined();
+      expect(variants.actions).toHaveLength(3);
+      expect(variants.actions[0]).toMatchObject({
+        type: "workflow_dispatch",
+        workflow: "nightly-wiki.yml",
+        input_value: "ingest",
+      });
+      expect(variants.actions[1]).toMatchObject({
+        type: "workflow_dispatch",
+        workflow: "nightly-wiki.yml",
+        input_value: "ingest",
+      });
+      expect(variants.actions[2]).toMatchObject({
+        type: "workflow_dispatch",
+        workflow: "librarian-routines.yml",
+        input_value: "all-morning",
+      });
+
+      // Unclosed trailing ```endeavor-actions fence (common on lite models)
+      const unclosed = parseLibrarianResponse(
+        [
+          "I am sending the workflow dispatch command now",
+          "```endeavor-actions",
+          '{"actions":[{"type":"workflow_dispatch","workflow":"nightly-wiki.yml","input_value":"ingest"}]}',
+        ].join("\n")
+      );
+      expect(unclosed.reply).toBe("I am sending the workflow dispatch command now");
+      expect(unclosed.actions).toHaveLength(1);
+      expect(unclosed.actions[0]).toMatchObject({
+        type: "workflow_dispatch",
+        workflow: "nightly-wiki.yml",
+        input_value: "ingest",
+      });
+
+      // Invalid action block sets droppedActionBlock so UI never fails silently
+      const allDropped = parseLibrarianResponse(
+        [
+          "Running it now.",
+          "```endeavor-actions",
+          '{"actions":[{"type":"workflow_dispatch","workflow":"evil.yml","input_value":"pwn"}]}',
+          "```",
+        ].join("\n")
+      );
+      expect(allDropped.actions).toHaveLength(0);
+      expect(allDropped.droppedActionBlock).toBe(true);
+    });
+
+    it("formatChatHistoryForLlm annotates assistant turns with ground-truth action status and prompt includes Action Honesty Rule", async () => {
+      const history = formatChatHistoryForLlm([
+        { role: "user", content: "run ingest and enrich pipline" },
+        {
+          role: "assistant",
+          content: "I am dispatching the nightly workflow.",
+          actions: [],
+        },
+        { role: "user", content: "did you do it already?" },
+        {
+          role: "assistant",
+          content: "Prepared the workflow dispatch.",
+          actions: [
+            {
+              id: "act-1",
+              type: "workflow_dispatch",
+              workflow: "nightly-wiki.yml",
+              input_value: "ingest",
+              reason: "User request",
+              status: "pending",
+            },
+          ],
+        },
+      ]);
+
+      expect(history[0]).toEqual({
+        role: "user",
+        content: "run ingest and enrich pipline",
+      });
+      expect(history[1].content).toContain(
+        "[Action status: none — no actions were proposed or executed on this turn]"
+      );
+      expect(history[3].content).toContain(
+        "[Action status: workflow_dispatch (nightly-wiki.yml/ingest): pending approval]"
+      );
+
+      const ctx = await assembleLibrarianContext({
+        userId: 101,
+        userTimezone: "Asia/Jerusalem",
+        query: "run ingest and enrich pipeline",
+        recentMessages: [],
+        sources: { vault: false, journal: false, tasks: false, calendar: false },
+      });
+      expect(ctx.systemPrompt).toContain("Action Honesty Rule:");
+      expect(ctx.systemPrompt).toContain("Run ingest and enrich pipeline");
+    });
+
+    it("Stage 26F: droppedActionBlock avoids false positives on valid empty actions and triggers consistently across all 3 parser paths", () => {
+      // 1. Valid empty ```endeavor-actions {"actions": []} must NOT flag droppedActionBlock
+      const validEmpty = parseLibrarianResponse(
+        ["Nothing to change.", "```endeavor-actions", '{"actions": []}', "```"].join(
+          "\n"
+        )
+      );
+      expect(validEmpty.reply).toBe("Nothing to change.");
+      expect(validEmpty.actions).toEqual([]);
+      expect(validEmpty.droppedActionBlock).toBeFalsy();
+
+      // 2. Malformed ```endeavor-actions JSON MUST flag droppedActionBlock
+      const malformedFence = parseLibrarianResponse(
+        [
+          "Trying to dispatch.",
+          "```endeavor-actions",
+          '{"actions": [{"type": "workflow_dispatch", broken',
+          "```",
+        ].join("\n")
+      );
+      expect(malformedFence.reply).toBe("Trying to dispatch.");
+      expect(malformedFence.actions).toEqual([]);
+      expect(malformedFence.droppedActionBlock).toBe(true);
+
+      // 3a. Whole-response JSON with all-invalid actions MUST flag droppedActionBlock
+      const wholeJsonInvalid = parseLibrarianResponse(
+        JSON.stringify({
+          reply: "Dispatched it.",
+          actions: [
+            {
+              type: "workflow_dispatch",
+              workflow: "evil.yml",
+              input_value: "pwn",
+            },
+          ],
+        })
+      );
+      expect(wholeJsonInvalid.reply).toBe("Dispatched it.");
+      expect(wholeJsonInvalid.actions).toEqual([]);
+      expect(wholeJsonInvalid.droppedActionBlock).toBe(true);
+
+      // Whole-response JSON with valid empty actions must NOT flag droppedActionBlock
+      const wholeJsonEmpty = parseLibrarianResponse(
+        JSON.stringify({
+          reply: "All clear.",
+          actions: [],
+        })
+      );
+      expect(wholeJsonEmpty.actions).toEqual([]);
+      expect(wholeJsonEmpty.droppedActionBlock).toBeFalsy();
+
+      // 3b. Trailing ```json block with all-invalid actions MUST flag droppedActionBlock
+      const trailingJsonInvalid = parseLibrarianResponse(
+        [
+          "Dispatching workflow.",
+          "```json",
+          JSON.stringify({
+            actions: [
+              {
+                type: "workflow_dispatch",
+                workflow: "evil.yml",
+                input_value: "pwn",
+              },
+            ],
+          }),
+          "```",
+        ].join("\n")
+      );
+      expect(trailingJsonInvalid.reply).toBe("Dispatching workflow.");
+      expect(trailingJsonInvalid.actions).toEqual([]);
+      expect(trailingJsonInvalid.droppedActionBlock).toBe(true);
+
+      // Trailing ```json single invalid action object MUST also flag droppedActionBlock
+      const trailingSingleInvalid = parseLibrarianResponse(
+        [
+          "Dispatching workflow.",
+          "```json",
+          JSON.stringify({
+            type: "workflow_dispatch",
+            workflow: "evil.yml",
+            input_value: "pwn",
+          }),
+          "```",
+        ].join("\n")
+      );
+      expect(trailingSingleInvalid.reply).toBe("Dispatching workflow.");
+      expect(trailingSingleInvalid.actions).toEqual([]);
+      expect(trailingSingleInvalid.droppedActionBlock).toBe(true);
+
+      // Trailing ```json non-action code snippet must remain intact in prose
+      const normalJsonSnippet = parseLibrarianResponse(
+        [
+          "Here is an example GeoJSON feature:",
+          "```json",
+          '{"type": "Feature", "geometry": null}',
+          "```",
+        ].join("\n")
+      );
+      expect(normalJsonSnippet.actions).toEqual([]);
+      expect(normalJsonSnippet.droppedActionBlock).toBeFalsy();
+      expect(normalJsonSnippet.reply).toContain('"Feature"');
     });
   });
 });
